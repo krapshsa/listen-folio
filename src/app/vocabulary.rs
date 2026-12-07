@@ -82,9 +82,7 @@ struct SyncOutcome {
 impl Workspace {
     pub(super) fn dictionary_word(&self, row: usize, column: usize) -> Option<&str> {
         let text = &self.transcript.as_ref()?.word_at(row, column)?.text;
-        text.bytes()
-            .any(|byte| byte.is_ascii_alphabetic())
-            .then_some(text)
+        dictionary::normalize_term(text).is_some().then_some(text)
     }
 
     pub(super) fn lookup_word(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {

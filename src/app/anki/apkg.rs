@@ -79,19 +79,27 @@ fn build_sqlite_collection(
         ],
     )?;
 
-    for (index, card) in cards.iter().enumerate() {
-        let offset = index as i64;
-        let note_id = now_millis + offset * 2;
-        let card_id = note_id + 1;
-        let deck_id = deck_ids.get(&card.deck_name).copied().unwrap_or(1);
-        let fields = format_note_fields(card, settings);
-        let checksum = field_checksum(&card.word);
-        let tags = format_tags(&card.tags);
-
-        tx.execute(
+    {
+        let mut insert_note = tx.prepare(
             "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
              VALUES (?1, ?2, ?3, ?4, -1, ?5, ?6, ?7, ?8, 0, '')",
-            params![
+        )?;
+        let mut insert_card = tx.prepare(
+            "INSERT INTO cards
+             (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
+             VALUES (?1, ?2, ?3, 0, ?4, -1, 0, 0, ?5, 0, 0, 0, 0, 0, 0, 0, 0, '{}')",
+        )?;
+
+        for (index, card) in cards.iter().enumerate() {
+            let offset = index as i64;
+            let note_id = now_millis + offset * 2;
+            let card_id = note_id + 1;
+            let deck_id = deck_ids.get(&card.deck_name).copied().unwrap_or(1);
+            let fields = format_note_fields(card, settings);
+            let checksum = field_checksum(&card.word);
+            let tags = format_tags(&card.tags);
+
+            insert_note.execute(params![
                 note_id,
                 card.guid,
                 MODEL_ID,
@@ -100,15 +108,9 @@ fn build_sqlite_collection(
                 fields,
                 card.word,
                 checksum,
-            ],
-        )?;
-
-        tx.execute(
-            "INSERT INTO cards
-             (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
-             VALUES (?1, ?2, ?3, 0, ?4, -1, 0, 0, ?5, 0, 0, 0, 0, 0, 0, 0, 0, '{}')",
-            params![card_id, note_id, deck_id, now_secs, offset + 1],
-        )?;
+            ])?;
+            insert_card.execute(params![card_id, note_id, deck_id, now_secs, offset + 1])?;
+        }
     }
 
     tx.commit()?;
@@ -203,9 +205,14 @@ fn collect_deck_ids(cards: &[ExportCard]) -> BTreeMap<String, i64> {
                 prefix.push_str("::");
             }
             prefix.push_str(segment);
-            decks
-                .entry(prefix.clone())
-                .or_insert_with(|| stable_deck_id(&prefix));
+            if !decks.contains_key(&prefix) {
+                let id = if prefix == "Default" {
+                    1
+                } else {
+                    stable_deck_id(&prefix)
+                };
+                decks.insert(prefix.clone(), id);
+            }
         }
     }
     decks
@@ -274,7 +281,9 @@ fn build_decks_json(now_secs: i64, deck_ids: &BTreeMap<String, i64>) -> Result<S
     let mut map = Map::new();
     map.insert("1".to_owned(), deck_entry(1, "Default", now_secs));
     for (name, &id) in deck_ids {
-        map.insert(id.to_string(), deck_entry(id, name, now_secs));
+        if id != 1 {
+            map.insert(id.to_string(), deck_entry(id, name, now_secs));
+        }
     }
     serde_json::to_string(&map).context("無法序列化 Anki 牌組設定")
 }

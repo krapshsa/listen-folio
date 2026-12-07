@@ -469,6 +469,7 @@ fn build_definition(
         })
         .collect();
     let source_label = match (pack, language) {
+        (DictionaryPack::WordNet, DictionaryLanguage::English) => "EN · Open English WordNet",
         (DictionaryPack::WordNet, _) => "英英 · Open English WordNet",
         (DictionaryPack::Ecdict, DictionaryLanguage::TraditionalChinese) => "英漢 · ECDICT",
         (DictionaryPack::Ecdict, _) => "英简 · ECDICT",

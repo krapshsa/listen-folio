@@ -60,7 +60,7 @@ enum Model {
 }
 
 enum Message {
-    Checked(ModelKind, anyhow::Result<model::Check>),
+    Checked(ModelKind, u64, anyhow::Result<model::Check>),
     ImportToolChecked(Tool, u64, ToolStatus),
     ImportToolUpdateAvailable(Tool, u64),
     ImportToolProgress(Tool, ToolProgress),
@@ -73,8 +73,8 @@ enum Message {
         u64,
         anyhow::Result<Arc<dictionary::PackIndex>>,
     ),
-    DownloadedBytes(ModelKind, u64),
-    Downloaded(ModelKind, anyhow::Result<PathBuf>),
+    DownloadedBytes(ModelKind, u64, u64),
+    Downloaded(ModelKind, u64, anyhow::Result<PathBuf>),
     Picked(anyhow::Result<Option<PathBuf>>),
     PreviewLoaded(u64, anyhow::Result<import::RemotePreview>),
     Preparing(import::Preparation),
@@ -207,11 +207,11 @@ struct LoadedPreview {
 }
 
 impl LoadedPreview {
-    fn from_remote(preview: import::RemotePreview) -> Self {
+    fn from_remote(mut preview: import::RemotePreview) -> Self {
         let thumbnails = preview
             .items
-            .iter()
-            .map(|item| item.thumbnail.as_ref().map(thumbnail_to_gpui_image))
+            .iter_mut()
+            .map(|item| item.thumbnail.take().map(thumbnail_to_gpui_image))
             .collect();
         let selected_item = preview.selected_index;
         let has_subtitles = preview
@@ -238,13 +238,13 @@ impl LoadedPreview {
     }
 }
 
-fn thumbnail_to_gpui_image(thumbnail: &import::PreviewThumbnail) -> Arc<Image> {
+fn thumbnail_to_gpui_image(thumbnail: import::PreviewThumbnail) -> Arc<Image> {
     let format = match thumbnail.format {
         import::ThumbnailFormat::Jpeg => ImageFormat::Jpeg,
         import::ThumbnailFormat::Png => ImageFormat::Png,
         import::ThumbnailFormat::Webp => ImageFormat::Webp,
     };
-    Arc::new(Image::from_bytes(format, thumbnail.bytes.clone()))
+    Arc::new(Image::from_bytes(format, thumbnail.bytes))
 }
 
 pub struct Workspace {
@@ -252,6 +252,7 @@ pub struct Workspace {
     hardware: Hardware,
     selected_model: ModelKind,
     model: Model,
+    model_check_generation: u64,
     import_tools: [ToolStatus; Tool::ALL.len()],
     tool_check_generation: [u64; Tool::ALL.len()],
     sidebar_status: ui::SidebarStatus,
@@ -371,6 +372,7 @@ impl Workspace {
             .spawn(async move {
                 let _ = check_sender.send(Message::Checked(
                     selected_model,
+                    0,
                     model::check(selected_model),
                 ));
             })
@@ -511,6 +513,7 @@ impl Workspace {
             hardware,
             selected_model,
             model: Model::Checking,
+            model_check_generation: 0,
             import_tools: [ToolStatus::Checking; Tool::ALL.len()],
             tool_check_generation,
             sidebar_status: ui::SidebarStatus::new(cx),
@@ -951,6 +954,8 @@ impl Workspace {
             return;
         }
         self.selected_model = kind;
+        self.model_check_generation = self.model_check_generation.wrapping_add(1);
+        let generation = self.model_check_generation;
         if let Err(error) = model::save_preferred(kind) {
             log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
         }
@@ -960,7 +965,7 @@ impl Workspace {
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let _ = sender.send(Message::Checked(kind, model::check(kind)));
+                let _ = sender.send(Message::Checked(kind, generation, model::check(kind)));
             })
             .detach();
         cx.notify();
@@ -982,6 +987,8 @@ impl Workspace {
             return;
         }
         let kind = self.selected_model;
+        self.model_check_generation = self.model_check_generation.wrapping_add(1);
+        let generation = self.model_check_generation;
         self.model_error = None;
         self.log(format!("正在下載 {}。", kind.label()));
         self.model = Model::Downloading(0);
@@ -989,9 +996,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = model::download(kind, |bytes| {
-                    let _ = sender.send(Message::DownloadedBytes(kind, bytes));
+                    let _ = sender.send(Message::DownloadedBytes(kind, generation, bytes));
                 });
-                let _ = sender.send(Message::Downloaded(kind, result));
+                let _ = sender.send(Message::Downloaded(kind, generation, result));
             })
             .detach();
         cx.notify();
@@ -1270,24 +1277,29 @@ impl Workspace {
                     }
                 }
             }
-            Message::Checked(kind, Ok(model::Check::Missing)) if kind == self.selected_model => {
+            Message::Checked(kind, generation, Ok(model::Check::Missing))
+                if kind == self.selected_model && generation == self.model_check_generation =>
+            {
                 self.model = Model::Missing;
                 self.log(format!("尚未下載 {}。", kind.label()));
             }
-            Message::Checked(kind, Ok(model::Check::Invalid)) if kind == self.selected_model => {
+            Message::Checked(kind, generation, Ok(model::Check::Invalid))
+                if kind == self.selected_model && generation == self.model_check_generation =>
+            {
                 self.model = Model::Invalid;
                 log::warn!(target: "Whisper", "{} 未通過校驗。", kind.label());
             }
-            Message::Checked(kind, Err(error)) | Message::Downloaded(kind, Err(error))
-                if kind == self.selected_model =>
+            Message::Checked(kind, generation, Err(error))
+            | Message::Downloaded(kind, generation, Err(error))
+                if kind == self.selected_model && generation == self.model_check_generation =>
             {
                 self.model = Model::Error;
                 self.model_error = Some(Text::ModelFailed);
                 log::error!(target: "Whisper", "{error:#}");
             }
-            Message::Checked(kind, Ok(model::Check::Verified(path)))
-            | Message::Downloaded(kind, Ok(path))
-                if kind == self.selected_model =>
+            Message::Checked(kind, generation, Ok(model::Check::Verified(path)))
+            | Message::Downloaded(kind, generation, Ok(path))
+                if kind == self.selected_model && generation == self.model_check_generation =>
             {
                 self.model = Model::Ready(path);
                 self.log(format!("{} 已通過校驗。", kind.label()));
@@ -1295,7 +1307,9 @@ impl Workspace {
                     self.start_transcription(cx);
                 }
             }
-            Message::DownloadedBytes(kind, bytes) if kind == self.selected_model => {
+            Message::DownloadedBytes(kind, generation, bytes)
+                if kind == self.selected_model && generation == self.model_check_generation =>
+            {
                 self.model = Model::Downloading(bytes);
             }
             Message::Checked(..) | Message::Downloaded(..) | Message::DownloadedBytes(..) => {}

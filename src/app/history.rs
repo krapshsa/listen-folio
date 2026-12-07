@@ -106,6 +106,13 @@ impl Entry {
     }
 
     pub(super) fn save_edits(&self, transcript: &Transcript) -> Result<()> {
+        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let _lock = lock_history(root)?;
+        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
+        ensure!(
+            metadata.created_at == self.metadata.created_at,
+            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+        );
         write_json(&self.folder.join(TRANSCRIPT), transcript)
     }
 
@@ -240,7 +247,27 @@ fn root() -> Result<PathBuf> {
 }
 
 pub(super) fn load() -> Result<Vec<Entry>> {
-    scan(&root()?)
+    let dir = root()?;
+    cleanup_orphaned_deletions(&dir);
+    scan(&dir)
+}
+
+fn cleanup_orphaned_deletions(root: &Path) {
+    let Ok(entries) = root.read_dir() else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".deleted-"))
+            && let Err(error) = fs::remove_dir_all(&path)
+        {
+            log::warn!(target: "歷史", "無法清理殘留刪除暫存 {}：{error}", path.display());
+        }
+    }
 }
 
 fn scan(root: &Path) -> Result<Vec<Entry>> {
@@ -251,13 +278,36 @@ fn scan(root: &Path) -> Result<Vec<Entry>> {
     };
     let mut entries = Vec::new();
     for folder in folders {
-        let folder = folder?;
-        if !folder.file_type()?.is_dir() {
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error) => {
+                log::warn!(target: "歷史", "略過無法讀取的逐字稿項目：{error}");
+                continue;
+            }
+        };
+        let is_dir = match folder.file_type() {
+            Ok(file_type) => file_type.is_dir(),
+            Err(error) => {
+                log::warn!(target: "歷史", "無法檢查 {}：{error}", folder.path().display());
+                continue;
+            }
+        };
+        if !is_dir {
             continue;
         }
-        let folder = folder.path();
-        match read_json(&folder.join(METADATA)) {
-            Ok(metadata) => entries.push(Entry { folder, metadata }),
+        let path = folder.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".deleted-"))
+        {
+            continue;
+        }
+        match read_json(&path.join(METADATA)) {
+            Ok(metadata) => entries.push(Entry {
+                folder: path,
+                metadata,
+            }),
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()

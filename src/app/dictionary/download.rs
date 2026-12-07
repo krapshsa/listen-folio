@@ -309,7 +309,7 @@ fn parse_ecdict_csv(reader: impl BufRead) -> Result<IndexedPack> {
             continue;
         };
         if let Some(translation) = fields.get(3) {
-            for part in translation.split("\\n").flat_map(|s| s.split('\n')) {
+            for part in translation.split("\\n") {
                 let cleaned = clean_gloss(part);
                 if !cleaned.is_empty() {
                     push_unique(&mut entries, &word, cleaned, MAX_SENSES_PER_WORD);
@@ -355,6 +355,9 @@ fn parse_csv_line(line: &str, out: &mut Vec<String>) {
             read_plain_csv_field(line, &mut cursor)
         };
         out.push(field);
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
         if cursor < bytes.len() && bytes[cursor] == b',' {
             cursor += 1;
             if cursor == bytes.len() {
@@ -492,9 +495,12 @@ fn clean_gloss(text: &str) -> String {
 }
 
 fn push_unique(map: &mut BTreeMap<String, Vec<String>>, key: &str, value: String, limit: usize) {
-    let list = map.entry(key.to_owned()).or_default();
-    if list.len() < limit && !list.iter().any(|existing| existing == &value) {
-        list.push(value);
+    if let Some(list) = map.get_mut(key) {
+        if list.len() < limit && !list.iter().any(|existing| existing == &value) {
+            list.push(value);
+        }
+    } else if limit > 0 {
+        map.insert(key.to_owned(), vec![value]);
     }
 }
 

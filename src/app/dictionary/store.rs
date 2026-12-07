@@ -122,6 +122,8 @@ pub(super) fn write_pack_to_dir(
     fs::create_dir_all(dir).with_context(|| format!("無法建立 {}", dir.display()))?;
     ensure!(!entries.is_empty(), "詞庫索引為空");
 
+    // Invalidate any previous marker before replacing files so partial writes never look ready.
+    remove_if_exists(&meta_path(pack, dir))?;
     write_tsv_atomically(&data_path(pack, dir), entries)?;
     if pack.has_forms_file() {
         let empty = BTreeMap::new();
@@ -173,12 +175,18 @@ fn parse_tsv_spans(data: &str) -> Result<Vec<RowSpan>> {
     );
     let mut rows = Vec::new();
     let mut offset = 0usize;
+    let mut previous_key: Option<&str> = None;
     for raw_line in data.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(tab) = line.find('\t')
             && tab > 0
             && tab + 1 < line.len()
         {
+            let key = &line[..tab];
+            if let Some(prev) = previous_key {
+                ensure!(prev <= key, "詞庫索引鍵值順序異常");
+            }
+            previous_key = Some(key);
             let key_start = offset as u32;
             let key_end = (offset + tab) as u32;
             let value_start = (offset + tab + 1) as u32;
