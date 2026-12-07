@@ -22,7 +22,6 @@ futures-lite = "2"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 image = { version = "0.25.10", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-libc = "0.2"
 listenfolio-transcription = { path = "crates/transcription", features = ["playback"] }
 raw-window-handle = "0.6"
 rusqlite = { version = "0.35", features = ["bundled"] }
@@ -37,10 +36,12 @@ url = "2"
 ferrous-opencc = { version = "0.4", default-features = false, features = ["s2t-conversion"] }
 log = "0.4"
 windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
 ] }

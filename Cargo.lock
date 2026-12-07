@@ -2738,7 +2738,6 @@ dependencies = [
  "gpui",
  "icu_normalizer",
  "image",
- "libc",
  "listenfolio-transcription",
  "log",
  "raw-window-handle",
