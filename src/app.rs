@@ -28,6 +28,7 @@ mod anki;
 mod dictionary;
 mod document;
 mod history;
+mod motion;
 mod subtitles;
 mod text_input;
 mod theme;
@@ -52,6 +53,7 @@ const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
 const TERMINAL_COALESCE_INTERVAL: Duration = Duration::from_millis(80);
+const VOCABULARY_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VideoSize {
@@ -316,7 +318,7 @@ pub struct Workspace {
     sidebar_status: ui::SidebarStatus,
     source: Option<import::Source>,
     theme: theme::Theme,
-    theme_animator: theme::ThemeAnimator,
+    theme_motion: motion::ScalarAnimator,
     locale: Locale,
     language_save_failed: bool,
     radial_style: ui::RadialStyle,
@@ -336,6 +338,7 @@ pub struct Workspace {
     word_copy_bubble_id: u64,
     vocabulary: Vec<vocabulary::Card>,
     vocabulary_open: bool,
+    vocabulary_motion: motion::ScalarAnimator,
     vocabulary_scroll: ScrollHandle,
     vocabulary_error: Option<vocabulary::StorageError>,
     vocabulary_sync: vocabulary::SyncState,
@@ -590,7 +593,7 @@ impl Workspace {
             sidebar_status: ui::SidebarStatus::new(cx),
             source: None,
             theme,
-            theme_animator: theme::ThemeAnimator::new(theme),
+            theme_motion: motion::ScalarAnimator::new(theme.darkness(), theme::TRANSITION_DURATION),
             locale,
             language_save_failed: false,
             radial_style,
@@ -610,6 +613,7 @@ impl Workspace {
             word_copy_bubble_id: 0,
             vocabulary: Vec::new(),
             vocabulary_open: true,
+            vocabulary_motion: motion::ScalarAnimator::new(1., VOCABULARY_TRANSITION_DURATION),
             vocabulary_scroll: ScrollHandle::new(),
             vocabulary_error: None,
             vocabulary_sync: vocabulary::SyncState::default(),
@@ -686,11 +690,19 @@ impl Workspace {
     }
 
     fn palette(&self) -> theme::Palette {
-        self.theme_animator.palette()
+        theme::Theme::palette_for_darkness(self.theme_motion.value())
     }
 
     fn theme_darkness(&self) -> f32 {
-        self.theme_animator.darkness()
+        self.theme_motion.value()
+    }
+
+    fn theme_icon_angle(&self) -> f32 {
+        theme::icon_angle(self.theme_motion.value())
+    }
+
+    fn vocabulary_progress(&self) -> f32 {
+        self.vocabulary_motion.value()
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,36 +710,77 @@ impl Workspace {
         if let Err(error) = self.theme.save() {
             self.log(format!("無法儲存主題偏好：{error}"));
         }
-        if theme::animations_enabled() {
-            self.theme_animator.transition_to(self.theme, Instant::now());
-        } else {
-            self.theme_animator.snap(self.theme);
-        }
-        self.sync_input_palettes(self.theme_animator.palette(), cx);
+        self.theme_motion
+            .animate_to(self.theme.darkness(), Instant::now());
+        self.sync_input_palettes(self.palette(), cx);
         cx.notify();
-        if self.theme_animator.is_animating() {
+        if self.theme_motion.is_animating() {
             self.schedule_theme_frame(window, cx);
         }
     }
 
     fn advance_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_animator.clear_frame_scheduled();
-        self.theme_animator.advance(Instant::now());
-        self.sync_input_palettes(self.theme_animator.palette(), cx);
+        self.theme_motion.clear_frame_scheduled();
+        self.theme_motion.advance(Instant::now());
+        self.sync_input_palettes(self.palette(), cx);
         cx.notify();
-        if self.theme_animator.is_animating() {
+        if self.theme_motion.is_animating() {
             self.schedule_theme_frame(window, cx);
         }
     }
 
     fn schedule_theme_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.theme_animator.is_frame_scheduled() {
+        if self.theme_motion.is_frame_scheduled() {
             return;
         }
-        self.theme_animator.mark_frame_scheduled();
+        self.theme_motion.mark_frame_scheduled();
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |view, cx| view.advance_theme_transition(window, cx));
+        });
+    }
+
+    fn toggle_vocabulary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vocabulary_open = !self.vocabulary_open;
+        if self.vocabulary_open {
+            self.ensure_dictionaries_loaded(cx);
+        }
+        self.animate_vocabulary_panel(window, cx);
+    }
+
+    fn open_vocabulary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vocabulary_open = true;
+        self.animate_vocabulary_panel(window, cx);
+    }
+
+    fn animate_vocabulary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.vocabulary_open { 1. } else { 0. };
+        self.vocabulary_motion.animate_to(target, Instant::now());
+        cx.notify();
+        if self.vocabulary_motion.is_animating() {
+            self.schedule_vocabulary_frame(window, cx);
+        }
+    }
+
+    fn advance_vocabulary_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vocabulary_motion.clear_frame_scheduled();
+        self.vocabulary_motion.advance(Instant::now());
+        cx.notify();
+        if self.vocabulary_motion.is_animating() {
+            self.schedule_vocabulary_frame(window, cx);
+        }
+    }
+
+    fn schedule_vocabulary_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vocabulary_motion.is_frame_scheduled() {
+            return;
+        }
+        self.vocabulary_motion.mark_frame_scheduled();
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |view, cx| {
+                view.advance_vocabulary_transition(window, cx)
+            });
         });
     }
 

@@ -1,12 +1,8 @@
 use crate::app_dirs;
 use gpui::{BoxShadow, Hsla, WindowAppearance, point, px};
-use std::{
-    f32::consts::PI,
-    time::{Duration, Instant},
-};
+use std::{f32::consts::PI, time::Duration};
 
-const TRANSITION_DURATION: Duration = Duration::from_millis(240);
-const MIN_INTERRUPTED_DURATION: Duration = Duration::from_millis(80);
+pub(super) const TRANSITION_DURATION: Duration = Duration::from_millis(240);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -87,141 +83,8 @@ impl Palette {
     }
 }
 
-#[cfg(windows)]
-const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-
-#[cfg(windows)]
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn SystemParametersInfoW(
-        ui_action: u32,
-        ui_param: u32,
-        pv_param: *mut std::ffi::c_void,
-        f_win_ini: u32,
-    ) -> i32;
-}
-
-#[derive(Clone, Copy)]
-struct ThemeTransition {
-    start: f32,
-    target: f32,
-    started_at: Instant,
-    duration: Duration,
-}
-
-impl ThemeTransition {
-    fn sample(self, now: Instant) -> (f32, bool) {
-        let elapsed = now.saturating_duration_since(self.started_at);
-        if elapsed >= self.duration {
-            return (self.target, true);
-        }
-        let linear = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
-        let eased = ease_out_cubic(linear);
-        (self.start + (self.target - self.start) * eased, false)
-    }
-}
-
-pub(super) struct ThemeAnimator {
-    darkness: f32,
-    transition: Option<ThemeTransition>,
-    frame_scheduled: bool,
-}
-
-impl ThemeAnimator {
-    pub(super) fn new(theme: Theme) -> Self {
-        Self {
-            darkness: theme.darkness(),
-            transition: None,
-            frame_scheduled: false,
-        }
-    }
-
-    pub(super) fn darkness(&self) -> f32 {
-        self.darkness
-    }
-
-    pub(super) fn palette(&self) -> Palette {
-        Theme::palette_for_darkness(self.darkness)
-    }
-
-    pub(super) fn icon_angle(&self) -> f32 {
-        self.darkness * PI
-    }
-
-    pub(super) fn is_animating(&self) -> bool {
-        self.transition.is_some()
-    }
-
-    pub(super) fn is_frame_scheduled(&self) -> bool {
-        self.frame_scheduled
-    }
-
-    pub(super) fn snap(&mut self, target: Theme) {
-        self.darkness = target.darkness();
-        self.transition = None;
-    }
-
-    pub(super) fn transition_to(&mut self, target: Theme, now: Instant) {
-        let target_darkness = target.darkness();
-        if let Some(active) = self.transition {
-            let (sampled, _) = active.sample(now);
-            self.darkness = sampled;
-        }
-        let distance = (target_darkness - self.darkness).abs();
-        if distance <= f32::EPSILON {
-            self.snap(target);
-            return;
-        }
-        let duration = TRANSITION_DURATION
-            .mul_f32(distance)
-            .max(MIN_INTERRUPTED_DURATION);
-        self.transition = Some(ThemeTransition {
-            start: self.darkness,
-            target: target_darkness,
-            started_at: now,
-            duration,
-        });
-    }
-
-    pub(super) fn advance(&mut self, now: Instant) {
-        let Some(active) = self.transition else {
-            return;
-        };
-        let (sampled, finished) = active.sample(now);
-        self.darkness = sampled;
-        if finished {
-            self.transition = None;
-        }
-    }
-
-    pub(super) fn mark_frame_scheduled(&mut self) {
-        self.frame_scheduled = true;
-    }
-
-    pub(super) fn clear_frame_scheduled(&mut self) {
-        self.frame_scheduled = false;
-    }
-}
-
-pub(super) fn animations_enabled() -> bool {
-    #[cfg(windows)]
-    {
-        let mut enabled: i32 = 1;
-        // SAFETY: `enabled` is an initialized `i32` matching Win32's `BOOL` out-parameter.
-        let ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&raw mut enabled).cast::<std::ffi::c_void>(),
-                0,
-            )
-        };
-        ok == 0 || enabled != 0
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+pub(super) fn icon_angle(darkness: f32) -> f32 {
+    darkness.clamp(0., 1.) * PI
 }
 
 impl Theme {
@@ -363,11 +226,6 @@ impl Theme {
     }
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let inverse = 1. - t.clamp(0., 1.);
-    1. - inverse * inverse * inverse
-}
-
 fn lerp_channel(from: u8, to: u8, t: f32) -> u8 {
     let from = f32::from(from);
     let to = f32::from(to);
@@ -405,57 +263,9 @@ mod tests {
     }
 
     #[test]
-    fn animator_advances_smoothly_and_finishes_at_target() {
-        let start = Instant::now();
-        let mut animator = ThemeAnimator::new(Theme::Light);
-        animator.transition_to(Theme::Dark, start);
-        assert!(animator.is_animating());
-        assert_eq!(animator.darkness(), 0.);
-        assert_eq!(animator.icon_angle(), 0.);
-
-        animator.advance(start + Duration::from_millis(120));
-        assert!(animator.is_animating());
-        let midpoint = animator.darkness();
-        assert!(midpoint > 0.5 && midpoint < 1.);
-        assert!((animator.icon_angle() - midpoint * PI).abs() < 1e-6);
-
-        animator.advance(start + TRANSITION_DURATION);
-        assert!(!animator.is_animating());
-        assert_eq!(animator.darkness(), 1.);
-        assert!((animator.icon_angle() - PI).abs() < 1e-6);
-        assert_eq!(animator.palette(), Theme::Dark.palette());
-    }
-
-    #[test]
-    fn animator_reverses_from_sampled_value_when_interrupted() {
-        let start = Instant::now();
-        let mut animator = ThemeAnimator::new(Theme::Light);
-        animator.transition_to(Theme::Dark, start);
-
-        let interrupt_at = start + Duration::from_millis(60);
-        animator.transition_to(Theme::Light, interrupt_at);
-        assert!(animator.is_animating());
-        let sampled_at_interrupt = animator.darkness();
-        assert!(sampled_at_interrupt > 0. && sampled_at_interrupt < 1.);
-
-        animator.advance(interrupt_at + Duration::from_millis(30));
-        assert!(animator.is_animating());
-        assert!(animator.darkness() < sampled_at_interrupt);
-
-        animator.advance(interrupt_at + TRANSITION_DURATION);
-        assert!(!animator.is_animating());
-        assert_eq!(animator.darkness(), 0.);
-    }
-
-    #[test]
-    fn animator_snap_updates_immediately_without_animating() {
-        let start = Instant::now();
-        let mut animator = ThemeAnimator::new(Theme::Light);
-        animator.snap(Theme::Dark);
-        assert!(!animator.is_animating());
-        assert_eq!(animator.darkness(), 1.);
-        assert_eq!(animator.palette(), Theme::Dark.palette());
-        animator.advance(start + Duration::from_millis(16));
-        assert!(!animator.is_animating());
+    fn icon_angle_maps_darkness_range_to_half_turn() {
+        assert_eq!(icon_angle(0.), 0.);
+        assert!((icon_angle(0.5) - PI / 2.).abs() < 1e-6);
+        assert!((icon_angle(1.) - PI).abs() < 1e-6);
     }
 }

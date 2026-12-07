@@ -1,5 +1,6 @@
 use super::{
-    button, outline_button, sidebar::SettingsTab, text_tooltip, timestamp, toolbar_icon_button,
+    Palette, button, outline_button, sidebar::SettingsTab, text_tooltip, timestamp,
+    toolbar_icon_button,
 };
 use crate::app::{
     Workspace,
@@ -13,11 +14,49 @@ pub(super) const fn panel_width(compact: bool) -> f32 {
     if compact { 252. } else { 340. }
 }
 
+pub(super) fn drawer_width(compact: bool, progress: f32) -> f32 {
+    (panel_width(compact) * progress.clamp(0., 1.)).round()
+}
+
+fn vocabulary_toggle_icon(palette: Palette, fill_progress: f32) -> Div {
+    let fill_progress = fill_progress.clamp(0., 1.);
+    div()
+        .size(px(16.))
+        .flex()
+        .justify_end()
+        .rounded(px(3.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(palette.ink))
+        .child(
+            div()
+                .w(px(6.5))
+                .h_full()
+                .flex()
+                .justify_end()
+                .border_l_1()
+                .border_color(rgb(palette.ink))
+                .when(fill_progress > 0., |panel| {
+                    panel.child(
+                        div()
+                            .w(relative(fill_progress))
+                            .h_full()
+                            .bg(Hsla::from(rgb(palette.ink)).opacity(0.35 + 0.65 * fill_progress)),
+                    )
+                }),
+        )
+}
+
 impl Workspace {
     pub(super) fn vocabulary_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
         let available = !self.shows_import_page();
         let open = available && self.vocabulary_open;
+        let fill_progress = if available {
+            self.vocabulary_progress()
+        } else {
+            0.
+        };
         let label = self.locale.text(if !available {
             Text::VocabularyNeedsTranscript
         } else if open {
@@ -26,44 +65,35 @@ impl Workspace {
             Text::ShowVocabulary
         });
         toolbar_icon_button(palette, "toggle-vocabulary", label)
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex()
-                    .justify_end()
-                    .rounded(px(3.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(palette.ink))
-                    .child(
-                        div()
-                            .w(px(6.5))
-                            .border_l_1()
-                            .border_color(rgb(palette.ink))
-                            .when(open, |panel| panel.bg(rgb(palette.ink))),
-                    ),
-            )
+            .child(vocabulary_toggle_icon(palette, fill_progress))
             .when(!available, |button| button.opacity(0.5).cursor_default())
             .when(available, |button| {
                 button
                     .track_focus(&self.vocabulary_toggle_focus)
                     .tab_index(0)
-                    .hover(|style| style.bg(rgb(palette.hover)))
-                    .focus(|style| style.border_1().border_color(rgb(palette.ink)))
+                    .hover(move |style| style.bg(rgb(palette.hover)))
+                    .active(move |style| style.bg(rgb(palette.highlight)))
+                    .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
                     .on_click(cx.listener(|view, event, window, cx| {
-                        view.vocabulary_open = !view.vocabulary_open;
-                        if view.vocabulary_open {
-                            view.ensure_dictionaries_loaded(cx);
-                        }
+                        view.toggle_vocabulary_panel(window, cx);
                         if matches!(event, ClickEvent::Mouse(_)) {
                             window.focus(&view.focus);
                         }
-                        cx.notify();
                     }))
             })
     }
 
-    pub(super) fn vocabulary_panel(&self, compact: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn vocabulary_drawer(&self, compact: bool, progress: f32, cx: &Context<Self>) -> Div {
+        div()
+            .w(px(drawer_width(compact, progress)))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .overflow_hidden()
+            .child(self.vocabulary_panel(compact, cx))
+    }
+
+    fn vocabulary_panel(&self, compact: bool, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         let primary_missing = self.primary_dictionary_missing();
         let primary_preparing = self.primary_dictionary_preparing();
@@ -433,5 +463,20 @@ impl Workspace {
                     })),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drawer_width, panel_width};
+
+    #[test]
+    fn drawer_width_scales_and_clamps_panel_width() {
+        assert_eq!(drawer_width(false, 0.), 0.);
+        assert_eq!(drawer_width(false, -0.2), 0.);
+        assert_eq!(drawer_width(false, 0.5), panel_width(false) / 2.);
+        assert_eq!(drawer_width(false, 1.), panel_width(false));
+        assert_eq!(drawer_width(false, 1.4), panel_width(false));
+        assert_eq!(drawer_width(true, 1.), panel_width(true));
     }
 }

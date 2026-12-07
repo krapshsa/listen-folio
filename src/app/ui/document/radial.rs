@@ -545,7 +545,7 @@ impl Workspace {
                 }
             }
             WordDirection::Left => self.start_word_edit(word, window, cx),
-            WordDirection::Right => self.lookup_word(word.row, word.column, cx),
+            WordDirection::Right => self.lookup_word(word.row, word.column, window, cx),
             WordDirection::Down | WordDirection::Outside => {}
         }
     }

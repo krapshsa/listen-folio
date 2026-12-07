@@ -43,15 +43,21 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let show_import = self.shows_import_page();
-        let show_vocabulary = self.vocabulary_open && !show_import;
+        let vocabulary_progress = if show_import {
+            0.
+        } else {
+            self.vocabulary_progress()
+        };
+        let show_vocabulary = !show_import && (self.vocabulary_open || vocabulary_progress > 0.);
         let compact = show_vocabulary && window.viewport_size().width < px(1030.);
+        let vocabulary_width = if show_vocabulary {
+            vocabulary::drawer_width(compact, vocabulary_progress)
+        } else {
+            0.
+        };
         let content_width = (f32::from(window.viewport_size().width)
             - sidebar::sidebar_width(compact)
-            - if show_vocabulary {
-                vocabulary::panel_width(compact)
-            } else {
-                0.
-            }
+            - vocabulary_width
             - document::DOCUMENT_PADDING_X * 2.)
             .max(200.);
         let content = match self.transcript.as_ref().filter(|_| !show_import) {
@@ -123,8 +129,8 @@ impl Render for Workspace {
                             .child(content)
                             .when(self.terminal, |pane| pane.child(self.terminal_panel())),
                     )
-                    .when(show_vocabulary, |body| {
-                        body.child(self.vocabulary_panel(compact, cx))
+                    .when(vocabulary_width > 0., |body| {
+                        body.child(self.vocabulary_drawer(compact, vocabulary_progress, cx))
                     }),
             )
             .when_some(
@@ -185,7 +191,7 @@ impl Workspace {
                 theme_button(
                     palette,
                     self.theme,
-                    self.theme_animator.icon_angle(),
+                    self.theme_icon_angle(),
                     self.locale,
                 )
                 .on_click(cx.listener(|view, _, window, cx| {

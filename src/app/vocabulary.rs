@@ -85,7 +85,13 @@ impl Workspace {
         dictionary::normalize_term(text).is_some().then_some(text)
     }
 
-    pub(super) fn lookup_word(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+    pub(super) fn lookup_word(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ensure_dictionaries_loaded(cx);
         let position = (row, column);
         if self.card_index(position).is_none() {
@@ -111,10 +117,9 @@ impl Workspace {
             self.save_vocabulary(cx);
         }
         if let Some(index) = self.card_index(position) {
-            self.vocabulary_open = true;
             self.vocabulary_selection = Some(position);
             self.vocabulary_scroll.scroll_to_top_of_item(index);
-            cx.notify();
+            self.open_vocabulary_panel(window, cx);
         }
     }
 
