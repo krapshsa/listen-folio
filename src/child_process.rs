@@ -1,5 +1,34 @@
+use crate::diagnostics::ChildLog;
 use anyhow::{Context, Result};
-use std::{io, process::Child};
+use std::{
+    io,
+    process::{Child, ExitStatus},
+    thread,
+    time::Duration,
+};
+
+pub(crate) fn wait_with_log(
+    child: &mut Child,
+    output: &mut ChildLog,
+    interrupted: impl Fn() -> bool,
+    mut on_line: impl FnMut(&str) -> bool,
+) -> Result<Option<ExitStatus>> {
+    let status = loop {
+        output.poll_with(&mut on_line);
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !interrupted() => thread::sleep(Duration::from_millis(60)),
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                outcome?;
+                return Ok(None);
+            }
+        }
+    };
+    output.poll_with(&mut on_line);
+    Ok((!interrupted()).then_some(status))
+}
 
 pub(crate) fn bind_child_to_parent(child: &mut Child) -> Result<std::os::windows::io::OwnedHandle> {
     use std::{

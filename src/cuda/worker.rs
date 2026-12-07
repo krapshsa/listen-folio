@@ -52,22 +52,8 @@ fn wait(
     interrupted: impl Fn() -> bool,
     output: &mut ChildLog,
 ) -> Result<ExitStatus> {
-    loop {
-        output.poll();
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                output.poll();
-                return Ok(status);
-            }
-            Ok(None) if !interrupted() => thread::sleep(Duration::from_millis(60)),
-            outcome => {
-                let _ = child.kill();
-                let _ = child.wait();
-                outcome?;
-                bail!("CUDA 程序已中止");
-            }
-        }
-    }
+    crate::child_process::wait_with_log(child, output, interrupted, |_| true)?
+        .context("CUDA 程序已中止")
 }
 
 pub fn probe(worker: &Worker) -> Result<()> {

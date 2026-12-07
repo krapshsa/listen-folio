@@ -34,7 +34,7 @@ impl Decoder {
             .arg("-ss")
             .arg(format!("{:.6}", start.as_secs_f64()))
             .args(["-f", demuxer(path), "-i"])
-            .arg(path)
+            .arg(std::path::absolute(path)?)
             .args(["-map", "0:V:0", "-an", "-sn", "-dn", "-vf"])
             .arg(format!(
                 "fps={FRAME_RATE}:start_time=0,scale=w='min({WIDTH},{HEIGHT}*dar)':h='min({HEIGHT},{WIDTH}/dar)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"

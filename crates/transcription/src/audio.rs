@@ -32,9 +32,9 @@ pub fn read_for_whisper(path: &Path, cancelled: impl Fn() -> bool) -> Result<Vec
     let rate = decoder.sample_rate() as usize;
     ensure!(channels > 0 && rate > 0, "MP3 的取樣格式無效");
 
-    let mut frames = 0;
+    let mut frames = 0usize;
     let mono = std::iter::from_fn(|| {
-        if frames % 4096 == 0 && cancelled() {
+        if frames.is_multiple_of(4096) && cancelled() {
             return None;
         }
         frames += 1;

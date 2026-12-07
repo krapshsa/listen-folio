@@ -1,4 +1,4 @@
-use super::{Source, classify_x_download_error, wait_for_audio_tool};
+use super::{Source, classify_x_download_error};
 use crate::{diagnostics::ChildLog, i18n::Text, import::Tool};
 use anyhow::{Context, Result, bail, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
@@ -198,7 +198,6 @@ fn run_yt_dlp_metadata(
     command
         .args([
             "--dump-single-json",
-            "--no-download",
             "--skip-download",
             "--no-warnings",
             "--socket-timeout",
@@ -213,7 +212,13 @@ fn run_yt_dlp_metadata(
         .stderr(error_log.writer()?);
     let mut child = command.spawn().context("無法啟動 yt-dlp")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
-    let status = wait_for_audio_tool(&mut child, control, &mut error_log, |_| true)?;
+    let status = crate::child_process::wait_with_log(
+        &mut child,
+        &mut error_log,
+        || control.cancelled(),
+        |_| true,
+    )?
+    .context("已取消預覽")?;
     if !status.success() {
         let details = error_log.tail()?;
         if target.platform == PreviewPlatform::X
@@ -349,7 +354,11 @@ fn detect_language_from_automatic_captions(
 fn detect_language_from_audio_formats(formats: &[YtDlpFormat]) -> Option<String> {
     let mut audio_langs = Vec::new();
     for format in formats {
-        if matches!(format.acodec.as_deref(), Some("none")) {
+        if format
+            .acodec
+            .as_deref()
+            .is_some_and(|codec| !super::is_present_codec(codec))
+        {
             continue;
         }
         let Some(base) = format.language.as_deref().and_then(base_language) else {

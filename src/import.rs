@@ -4,7 +4,6 @@ use listenfolio_transcription::transcript::TranscriptionControl;
 use std::{
     path::{Path, PathBuf},
     process::{Child, ExitStatus},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -235,7 +234,7 @@ fn extract_audio(
     }
     command.arg(&output);
     let mut total_duration = None;
-    let mut last_report = Instant::now() - Duration::from_secs(1);
+    let mut last_report: Option<Instant> = None;
     let status = run_ffmpeg(&mut command, control, &mut output_log, |line| {
         if total_duration.is_none()
             && let Some(duration) = parse_ffmpeg_duration(line)
@@ -248,8 +247,8 @@ fn extract_audio(
             return true;
         }
         if let Some(processed) = parse_ffmpeg_out_time(line) {
-            if last_report.elapsed() >= Duration::from_millis(150) {
-                last_report = Instant::now();
+            if last_report.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(150)) {
+                last_report = Some(Instant::now());
                 on_stage(Preparation::Extracting {
                     processed,
                     total: total_duration,
@@ -339,7 +338,9 @@ fn run_ffmpeg(
 
 pub(crate) fn demuxer(path: &Path) -> &'static str {
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some("webm" | "mkv") => "matroska",
+        Some(ext) if ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("mkv") => {
+            "matroska"
+        }
         _ => "mov",
     }
 }
@@ -348,24 +349,10 @@ fn wait_for_audio_tool(
     child: &mut Child,
     control: &TranscriptionControl,
     output: &mut ChildLog,
-    mut on_line: impl FnMut(&str) -> bool,
+    on_line: impl FnMut(&str) -> bool,
 ) -> Result<ExitStatus> {
-    let status = loop {
-        output.poll_with(&mut on_line);
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if !control.cancelled() => thread::sleep(Duration::from_millis(60)),
-            outcome => {
-                let _ = child.kill();
-                let _ = child.wait();
-                outcome?;
-                bail!("轉錄已停止");
-            }
-        }
-    };
-    output.poll_with(&mut on_line);
-    ensure!(!control.cancelled(), "轉錄已停止");
-    Ok(status)
+    crate::child_process::wait_with_log(child, output, || control.cancelled(), on_line)?
+        .context("轉錄已停止")
 }
 
 fn parse_ffmpeg_duration(line: &str) -> Option<Duration> {
@@ -378,8 +365,11 @@ fn parse_ffmpeg_duration(line: &str) -> Option<Duration> {
     if !seconds.is_finite() || seconds < 0. {
         return None;
     }
-    let total_secs = (hours * 3600 + minutes * 60) as f64 + seconds;
-    (total_secs > 0.).then(|| Duration::from_secs_f64(total_secs))
+    let whole_secs = hours.checked_mul(3600)?.checked_add(minutes.checked_mul(60)?)?;
+    let total_secs = whole_secs as f64 + seconds;
+    (total_secs > 0.)
+        .then(|| Duration::try_from_secs_f64(total_secs).ok())
+        .flatten()
 }
 
 fn parse_ffmpeg_out_time(line: &str) -> Option<Duration> {
