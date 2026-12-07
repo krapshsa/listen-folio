@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use url::Url;
 
@@ -436,6 +436,23 @@ fn lookup_in_pack<'a>(
     stems.iter().find_map(|stem| index.lookup(stem))
 }
 
+fn simplified_to_tw(text: &str) -> String {
+    static CONVERTER: OnceLock<Option<ferrous_opencc::OpenCC>> = OnceLock::new();
+    let converter = CONVERTER.get_or_init(|| {
+        match ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2twp) {
+            Ok(opencc) => Some(opencc),
+            Err(error) => {
+                log::warn!(target: "字典", "Failed to initialize S2TWP OpenCC converter: {error}");
+                None
+            }
+        }
+    });
+    match converter {
+        Some(opencc) => opencc.convert(text),
+        None => text.to_owned(),
+    }
+}
+
 fn build_definition(
     headword: &str,
     glosses: &str,
@@ -449,7 +466,7 @@ fn build_definition(
         .filter(|sense| !sense.is_empty())
         .map(|sense| {
             if convert_to_tw {
-                zhconv::zhconv(sense, zhconv::Variant::ZhTW)
+                simplified_to_tw(sense)
             } else {
                 sense.to_owned()
             }

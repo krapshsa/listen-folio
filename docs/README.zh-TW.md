@@ -54,3 +54,9 @@ cargo run --release
 ```
 
 Workspace 包含主程式 `listenfolio`、共用轉錄與協定 `crates/transcription`，以及 `crates/cuda-worker`。
+
+## 授權與程式碼簽章
+
+本專案以 [Apache License 2.0](../LICENSE) 授權。
+
+Windows 發行檔的免費程式碼簽章由 [SignPath.io](https://signpath.io/) 提供，憑證由 [SignPath Foundation](https://signpath.org/) 簽發，詳見 [Code Signing Policy](CODE_SIGNING_POLICY.md)。

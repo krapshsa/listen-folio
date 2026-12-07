@@ -54,3 +54,9 @@ To build the CUDA worker (requires CUDA Toolkit 12.9.1 with `CUDA_PATH` set) or 
 ```
 
 The workspace consists of the desktop app (`listenfolio`), shared transcription and worker protocol (`crates/transcription`), and the CUDA worker (`crates/cuda-worker`).
+
+## License & Code Signing
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) for details.

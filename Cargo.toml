@@ -2,6 +2,8 @@
 name = "listenfolio"
 version = "0.1.3"
 edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/krapshsa/listen-folio"
 default-run = "listenfolio"
 
 [workspace]
@@ -32,7 +34,7 @@ tempfile = "3"
 unicode-segmentation = "1"
 ureq = { version = "2.12", features = ["gzip"] }
 url = "2"
-zhconv = { version = "0.4", default-features = false, features = ["compress", "opencc-hant", "opencc-tw", "opencc-twp"] }
+ferrous-opencc = "0.4"
 log = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",

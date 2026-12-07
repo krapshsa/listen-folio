@@ -54,3 +54,9 @@ CUDA ワーカーのビルド（CUDA Toolkit 12.9.1 と `CUDA_PATH` の設定が
 ```
 
 ワークスペースはデスクトップアプリ（`listenfolio`）、共通の文字起こし・ワーカープロトコル（`crates/transcription`）、CUDA ワーカー（`crates/cuda-worker`）で構成されています。
+
+## ライセンスとコード署名
+
+[Apache License 2.0](../LICENSE) の下で公開されています。
+
+Windows リリース版の無料コード署名は [SignPath.io](https://signpath.io/) により提供され、証明書は [SignPath Foundation](https://signpath.org/) により発行されます。詳細は [Code Signing Policy](CODE_SIGNING_POLICY.md) を参照してください。
