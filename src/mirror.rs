@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -108,6 +108,11 @@ fn spawn_probes(candidates: &[MirrorCandidate<'_>]) -> mpsc::Receiver<ProbeOutco
     rx
 }
 
+enum StreamError {
+    Read(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
 struct DownloadState<'a> {
     output: &'a mut File,
     hash: Sha256,
@@ -173,19 +178,27 @@ impl<'a> DownloadState<'a> {
         &mut self,
         mut reader: impl Read,
         on_progress: &mut impl FnMut(u64, Option<u64>),
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StreamError> {
         loop {
-            let count = reader.read(&mut self.buffer).context("下載讀取中斷")?;
+            let count = reader
+                .read(&mut self.buffer)
+                .context("下載讀取中斷")
+                .map_err(StreamError::Read)?;
             if count == 0 {
                 return Ok(());
             }
-            self.received += count as u64;
-            if self.received > self.byte_limit {
-                bail!("下載檔案大小超出預期");
+            let next_received = self
+                .received
+                .checked_add(count as u64)
+                .ok_or_else(|| StreamError::Fatal(anyhow!("下載檔案大小超出預期")))?;
+            if next_received > self.byte_limit {
+                return Err(StreamError::Fatal(anyhow!("下載檔案大小超出預期")));
             }
             self.output
                 .write_all(&self.buffer[..count])
-                .context("無法寫入暫存檔，請確認磁碟空間")?;
+                .context("無法寫入暫存檔，請確認磁碟空間")
+                .map_err(StreamError::Fatal)?;
+            self.received = next_received;
             self.hash.update(&self.buffer[..count]);
             if self.last_update.elapsed() >= PROGRESS_INTERVAL {
                 on_progress(self.received, self.known_total);
@@ -276,7 +289,9 @@ fn download_with_resume(
                 );
             }
             Ok(()) => break,
-            Err(error) if made_progress && resume_attempts < MAX_RESUME_ATTEMPTS => {
+            Err(StreamError::Read(error))
+                if made_progress && resume_attempts < MAX_RESUME_ATTEMPTS =>
+            {
                 resume_attempts += 1;
                 log::warn!(
                     target: request.log_target,
@@ -284,7 +299,7 @@ fn download_with_resume(
                     state.received / (1024 * 1024)
                 );
             }
-            Err(error) => return Err(error),
+            Err(StreamError::Read(error) | StreamError::Fatal(error)) => return Err(error),
         }
     }
 
@@ -571,6 +586,38 @@ mod tests {
             updates.last().copied(),
             Some((payload.len() as u64, Some(payload.len() as u64)))
         );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn does_not_retry_when_stream_exceeds_byte_limit() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let (url, handle) = spawn_http_server(
+            move |_headers, stream| {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&[b'x'; 64]);
+            },
+            1,
+        );
+
+        let mut file = tempfile::tempfile().unwrap();
+        let error = download_verified_bounded(
+            VerifiedBoundedDownload {
+                url: &url,
+                byte_limit: 16,
+                expected_sha256: &"0".repeat(64),
+                log_target: "測試",
+            },
+            &mut file,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("超出預期"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         handle.join().unwrap();
     }
 }
