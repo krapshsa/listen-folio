@@ -1,23 +1,24 @@
 use super::{Tool, ToolProgress};
 use crate::app_dirs;
 use anyhow::{Context, Result, ensure};
-use async_zip::base::read::seek::ZipFileReader;
-use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use serde::Deserialize;
+use sevenz_rust2::{Archive, BlockDecoder, Password};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{Read, Seek, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Seek, Write},
     path::Path,
     time::{Duration, Instant},
 };
 
 const USER_AGENT: &str = "ListenFolio";
 const YT_DLP_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
-const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-const FFMPEG_SHA_URL: &str =
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256";
-const FFMPEG_VERSION_URL: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
+const FFMPEG_RELEASE_API: &str =
+    "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
+const FFMPEG_ASSET_PREFIX: &str = "ffmpeg-";
+const FFMPEG_ASSET_SUFFIX: &str = "-essentials_build.7z";
+const FFMPEG_DOWNLOAD_PREFIX: &str =
+    "https://github.com/GyanD/codexffmpeg/releases/download/";
 const QUICKJS_RELEASE_API: &str =
     "https://api.github.com/repos/quickjs-ng/quickjs/releases/latest";
 const QUICKJS_ASSET_NAME: &str = "qjs-windows-x86_64.exe";
@@ -25,6 +26,7 @@ const QUICKJS_DOWNLOAD_PREFIX: &str =
     "https://github.com/quickjs-ng/quickjs/releases/download/";
 const MAX_YT_DLP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FFMPEG_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FFMPEG_DECODER_MEM_KB: usize = 512 * 1024;
 const MAX_QUICKJS_BYTES: u64 = 32 * 1024 * 1024;
 
 struct DownloadSpec<'a> {
@@ -35,6 +37,7 @@ struct DownloadSpec<'a> {
 
 #[derive(Deserialize)]
 struct GitHubRelease {
+    tag_name: Option<String>,
     assets: Vec<GitHubAsset>,
 }
 
@@ -64,10 +67,9 @@ pub(super) fn has_update(tool: Tool, installed: &Path) -> Result<bool> {
             Ok(!local_sha.eq_ignore_ascii_case(&remote_sha))
         }
         Tool::Ffmpeg => {
-            let remote_text = fetch_text_with(&agent, FFMPEG_VERSION_URL)
+            let body = fetch_github_json(&agent, FFMPEG_RELEASE_API)
                 .context("無法取得 FFmpeg 最新版本資訊")?;
-            let remote = parse_remote_release_version(&remote_text)
-                .context("FFmpeg 版本資訊格式無效")?;
+            let remote = parse_ffmpeg_release_version(&body)?;
             let Some(local) = super::ffmpeg_release_version(installed)? else {
                 return Ok(false);
             };
@@ -163,15 +165,16 @@ fn download_ffmpeg(
     destination: &Path,
     progress: &mut impl FnMut(ToolProgress),
 ) -> Result<()> {
-    let sha_text = fetch_text(FFMPEG_SHA_URL).context("無法取得 FFmpeg SHA-256 校驗資訊")?;
-    let expected_sha = parse_single_sha256(&sha_text).context("FFmpeg SHA-256 格式無效")?;
+    let body = fetch_github_json(&http_agent(), FFMPEG_RELEASE_API)
+        .context("無法取得 FFmpeg 最新版本資訊")?;
+    let (url, expected_sha) = parse_ffmpeg_release(&body)?;
 
-    log::info!(target: "匯入檢查", "正在下載 FFmpeg：{FFMPEG_ZIP_URL}");
+    log::info!(target: "匯入檢查", "正在下載 FFmpeg：{url}");
     let mut archive = tempfile::tempfile_in(staging_dir).context("無法建立 FFmpeg 暫存壓縮檔")?;
     stream_verified(
         DownloadSpec {
-            url: FFMPEG_ZIP_URL,
-            expected_sha,
+            url: &url,
+            expected_sha: &expected_sha,
             byte_limit: MAX_FFMPEG_BYTES,
         },
         &mut archive,
@@ -181,8 +184,7 @@ fn download_ffmpeg(
     archive.rewind()?;
 
     progress(ToolProgress::Installing);
-    futures_lite::future::block_on(extract_ffmpeg_binary(archive, destination))
-        .context("解壓縮 FFmpeg 失敗")
+    extract_ffmpeg_binary(archive, destination).context("解壓縮 FFmpeg 失敗")
 }
 
 fn http_agent() -> ureq::Agent {
@@ -199,10 +201,6 @@ fn update_check_agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(12))
         .build()
-}
-
-fn fetch_text(url: &str) -> Result<String> {
-    fetch_text_with(&http_agent(), url)
 }
 
 fn fetch_text_with(agent: &ureq::Agent, url: &str) -> Result<String> {
@@ -318,42 +316,115 @@ fn copy_and_hash(
     Ok((downloaded, format!("{:x}", hash.finalize())))
 }
 
-async fn extract_ffmpeg_binary(archive: File, destination: &Path) -> Result<()> {
-    let reader = AsyncBufReader::new(async_fs::File::from(archive));
-    let mut zip = ZipFileReader::new(reader).await?;
-    let (index, uncompressed_size) = zip
-        .file()
-        .entries()
-        .iter()
-        .enumerate()
-        .find_map(|(index, entry)| {
-            let name = entry.filename().as_str().ok()?;
-            is_ffmpeg_zip_entry(name).then_some((index, entry.uncompressed_size()))
-        })
-        .context("FFmpeg 壓縮檔中找不到 bin/ffmpeg.exe")?;
-
-    ensure!(
-        uncompressed_size > 0 && uncompressed_size <= MAX_FFMPEG_BYTES,
-        "FFmpeg 執行檔大小異常"
+fn extract_ffmpeg_binary(archive: File, destination: &Path) -> Result<()> {
+    let mut reader = BufReader::new(archive);
+    let password = Password::empty();
+    let archive =
+        Archive::read_with_memory_limit(&mut reader, &password, MAX_FFMPEG_DECODER_MEM_KB)?;
+    let (block_index, expected_size) = find_ffmpeg_archive_entry(&archive)?;
+    let thread_count =
+        std::thread::available_parallelism().map_or(1, |count| count.get().min(256) as u32);
+    let decoder = BlockDecoder::new_with_memory_limit(
+        thread_count,
+        MAX_FFMPEG_DECODER_MEM_KB,
+        block_index,
+        &archive,
+        &password,
+        &mut reader,
     );
-    let mut output = async_fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .await?;
-    let stream = zip.reader_without_entry(index).await?;
-    let written = futures_lite::io::copy(stream.take(uncompressed_size + 1), &mut output).await?;
-    ensure!(written == uncompressed_size, "FFmpeg 解壓後大小不符");
+    let mut extracted = false;
+    let mut extract_error = None;
+    decoder.for_each_entries(&mut |entry, stream| {
+        if entry.is_directory() || !is_ffmpeg_archive_entry(entry.name()) {
+            return Ok(true);
+        }
+        match write_extracted_ffmpeg(stream, destination, expected_size) {
+            Ok(()) => extracted = true,
+            Err(error) => extract_error = Some(error),
+        }
+        Ok(false)
+    })?;
+    if let Some(error) = extract_error {
+        return Err(error);
+    }
+    ensure!(extracted, "FFmpeg 壓縮檔中找不到 bin/ffmpeg.exe");
     Ok(())
 }
 
-fn is_ffmpeg_zip_entry(name: &str) -> bool {
+fn find_ffmpeg_archive_entry(archive: &Archive) -> Result<(usize, u64)> {
+    let (file_index, expected_size) = archive
+        .files
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            (!entry.is_directory() && is_ffmpeg_archive_entry(entry.name()))
+                .then_some((index, entry.size()))
+        })
+        .context("FFmpeg 壓縮檔中找不到 bin/ffmpeg.exe")?;
+    ensure!(
+        expected_size > 0 && expected_size <= MAX_FFMPEG_BYTES,
+        "FFmpeg 執行檔大小異常"
+    );
+    let block_index = archive
+        .stream_map
+        .file_block_index
+        .get(file_index)
+        .copied()
+        .flatten()
+        .context("FFmpeg 壓縮檔缺少 bin/ffmpeg.exe 資料區塊")?;
+    Ok((block_index, expected_size))
+}
+
+fn write_extracted_ffmpeg(
+    stream: &mut dyn Read,
+    destination: &Path,
+    expected_size: u64,
+) -> Result<()> {
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let written = io::copy(&mut stream.take(expected_size + 1), &mut output)?;
+    ensure!(written == expected_size, "FFmpeg 解壓後大小不符");
+    output.sync_all()?;
+    Ok(())
+}
+
+fn is_ffmpeg_archive_entry(name: &str) -> bool {
     let mut parts = name.rsplit(['/', '\\']);
     matches!(
         (parts.next(), parts.next()),
         (Some(file), Some(dir))
             if file.eq_ignore_ascii_case("ffmpeg.exe") && dir.eq_ignore_ascii_case("bin")
     )
+}
+
+fn is_ffmpeg_archive_asset(name: &str) -> bool {
+    name.strip_prefix(FFMPEG_ASSET_PREFIX)
+        .and_then(|rest| rest.strip_suffix(FFMPEG_ASSET_SUFFIX))
+        .is_some_and(super::is_release_version)
+}
+
+fn parse_ffmpeg_release_version(json: &str) -> Result<String> {
+    let release: GitHubRelease =
+        serde_json::from_str(json).context("FFmpeg 版本資訊 JSON 格式無效")?;
+    release
+        .tag_name
+        .as_deref()
+        .and_then(parse_remote_release_version)
+        .map(str::to_owned)
+        .context("FFmpeg 版本資訊格式無效")
+}
+
+fn parse_ffmpeg_release(json: &str) -> Result<(String, String)> {
+    let release: GitHubRelease =
+        serde_json::from_str(json).context("FFmpeg 版本資訊 JSON 格式無效")?;
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|asset| is_ffmpeg_archive_asset(&asset.name))
+        .context("FFmpeg 最新版本缺少 Windows essentials 7z 封裝檔")?;
+    verify_github_asset(asset, FFMPEG_DOWNLOAD_PREFIX, "FFmpeg")
 }
 
 fn parse_quickjs_release(json: &str) -> Result<(String, String)> {
@@ -364,23 +435,26 @@ fn parse_quickjs_release(json: &str) -> Result<(String, String)> {
         .into_iter()
         .find(|asset| asset.name == QUICKJS_ASSET_NAME)
         .context("QuickJS 最新版本缺少 Windows x64 執行檔")?;
+    verify_github_asset(asset, QUICKJS_DOWNLOAD_PREFIX, "QuickJS")
+}
+
+fn verify_github_asset(
+    asset: GitHubAsset,
+    download_prefix: &str,
+    label: &str,
+) -> Result<(String, String)> {
     ensure!(
-        asset.browser_download_url.starts_with(QUICKJS_DOWNLOAD_PREFIX),
-        "QuickJS 下載網址不在預期的官方來源"
+        asset.browser_download_url.starts_with(download_prefix),
+        "{label} 下載網址不在預期的官方來源"
     );
     let digest = asset
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
         .filter(|sha| is_sha256_hex(sha))
-        .context("QuickJS 最新版本缺少有效的 SHA-256 校驗值")?
+        .with_context(|| format!("{label} 最新版本缺少有效的 SHA-256 校驗值"))?
         .to_owned();
     Ok((asset.browser_download_url, digest))
-}
-
-fn parse_single_sha256(content: &str) -> Option<&str> {
-    let digest = content.split_whitespace().next()?;
-    is_sha256_hex(digest).then_some(digest)
 }
 
 fn parse_sha256_for_file<'a>(content: &'a str, target_name: &str) -> Option<&'a str> {
@@ -425,25 +499,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_single_sha256() {
-        assert_eq!(parse_single_sha256("not-a-hash"), None);
-        let valid = "f".repeat(64);
-        assert_eq!(
-            parse_single_sha256(&format!("  {valid}\n")),
-            Some(valid.as_str())
-        );
+    fn matches_ffmpeg_binary_inside_versioned_archive() {
+        assert!(is_ffmpeg_archive_entry(
+            "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe"
+        ));
+        assert!(is_ffmpeg_archive_entry("bin/ffmpeg.exe"));
+        assert!(!is_ffmpeg_archive_entry("evilbin/ffmpeg.exe"));
+        assert!(!is_ffmpeg_archive_entry(
+            "ffmpeg-9.1-essentials_build/bin/ffprobe.exe"
+        ));
     }
 
     #[test]
-    fn matches_ffmpeg_binary_inside_versioned_zip() {
-        assert!(is_ffmpeg_zip_entry(
-            "ffmpeg-7.1.1-essentials_build/bin/ffmpeg.exe"
-        ));
-        assert!(is_ffmpeg_zip_entry("bin/ffmpeg.exe"));
-        assert!(!is_ffmpeg_zip_entry("evilbin/ffmpeg.exe"));
-        assert!(!is_ffmpeg_zip_entry(
-            "ffmpeg-7.1.1-essentials_build/bin/ffprobe.exe"
-        ));
+    fn parses_ffmpeg_release_asset_version_and_sha256_digest() {
+        let sha = "835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c";
+        let zip_url =
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
+        let sevenz_url =
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z";
+        let json = format!(
+            r#"{{"tag_name":"9.1","assets":[{{"name":"ffmpeg-9.1-essentials_build.zip","browser_download_url":"{zip_url}","digest":"sha256:{sha}"}},{{"name":"ffmpeg-9.1-essentials_build.7z","browser_download_url":"{sevenz_url}","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert_eq!(parse_ffmpeg_release_version(&json).unwrap(), "9.1");
+        let (parsed_url, parsed_sha) = parse_ffmpeg_release(&json).unwrap();
+        assert_eq!(parsed_url, sevenz_url);
+        assert_eq!(parsed_sha, sha);
+    }
+
+    #[test]
+    fn rejects_ffmpeg_asset_from_unexpected_host_or_wrong_variant() {
+        let sha = "a".repeat(64);
+        let evil = format!(
+            r#"{{"tag_name":"9.1","assets":[{{"name":"ffmpeg-9.1-essentials_build.7z","browser_download_url":"https://evil.example/ffmpeg.7z","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert!(parse_ffmpeg_release(&evil).is_err());
+
+        let full_only = format!(
+            r#"{{"tag_name":"9.1","assets":[{{"name":"ffmpeg-9.1-full_build.7z","browser_download_url":"https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.7z","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert!(parse_ffmpeg_release(&full_only).is_err());
+
+        let snapshot_only = format!(
+            r#"{{"tag_name":"9.1","assets":[{{"name":"ffmpeg-2026-04-01-git-abcdef-essentials_build.7z","browser_download_url":"https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-2026-04-01-git-abcdef-essentials_build.7z","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert!(parse_ffmpeg_release(&snapshot_only).is_err());
     }
 
     #[test]
