@@ -1,13 +1,12 @@
 use super::worker::probe;
+use crate::mirror::{self, VerifiedDownload};
 use anyhow::{Context, Result, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::Seek,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 mod runtime;
@@ -95,44 +94,13 @@ fn finish_install(executable: PathBuf, staging: &Path, runtime_dir: &Path) -> Re
     Ok(installed)
 }
 
-fn request_archive(url: &str) -> Result<ureq::Response> {
-    Ok(ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build()
-        .get(url)
-        .call()?)
-}
-
-fn verified_archive(
-    (mut reader, byte_limit): (impl Read, u64),
-    sha: &str,
+fn download_verified_archive(
+    spec: VerifiedDownload<'_>,
     directory: &Path,
     mut progress: impl FnMut(u64),
 ) -> Result<File> {
     let mut archive = tempfile::tempfile_in(directory)?;
-    let mut hash = Sha256::new();
-    let mut downloaded = 0;
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut last_update = Instant::now();
-    loop {
-        let count = reader.read(&mut buffer).context("下載讀取中斷")?;
-        if count == 0 {
-            break;
-        }
-        downloaded += count as u64;
-        ensure!(downloaded <= byte_limit, "下載檔案過大");
-        archive.write_all(&buffer[..count])?;
-        hash.update(&buffer[..count]);
-        if last_update.elapsed() >= Duration::from_millis(150) {
-            progress(downloaded);
-            last_update = Instant::now();
-        }
-    }
-    ensure!(
-        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(sha),
-        "下載檔案 SHA-256 校驗失敗"
-    );
+    mirror::download_verified_file(spec, &mut archive, &mut progress)?;
     archive.rewind()?;
     Ok(archive)
 }

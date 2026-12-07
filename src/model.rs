@@ -1,15 +1,26 @@
-use crate::app_dirs;
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    app_dirs,
+    mirror::{self, MirrorCandidate, VerifiedDownload},
+};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
-const BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+const MIRRORS: &[(&str, &str)] = &[
+    (
+        "Hugging Face",
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main",
+    ),
+    (
+        "HF Mirror",
+        "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main",
+    ),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelKind {
@@ -176,51 +187,55 @@ pub fn download(kind: ModelKind, mut progress: impl FnMut(u64)) -> Result<PathBu
     let parent = path.parent().context("找不到模型目錄")?;
     fs::create_dir_all(parent).with_context(|| format!("無法建立 {}", parent.display()))?;
     let mut temporary = NamedTempFile::new_in(parent).context("無法建立模型暫存檔")?;
-    let url = format!("{BASE_URL}/{}", kind.file_name());
-    let expected_len = kind.byte_len();
+    let urls: Vec<String> = MIRRORS
+        .iter()
+        .map(|(_, base)| format!("{base}/{}", kind.file_name()))
+        .collect();
+    let candidates: Vec<MirrorCandidate<'_>> = MIRRORS
+        .iter()
+        .zip(&urls)
+        .map(|((label, _), url)| MirrorCandidate { label, url })
+        .collect();
+    let order = mirror::order_by_speed(&candidates, "Whisper");
 
-    let response = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build()
-        .get(&url)
-        .call()
-        .context("無法連線至 Hugging Face 下載模型")?;
-
-    let mut reader = response.into_reader();
-    let mut hash = Sha256::new();
-    let mut received = 0;
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut last_update = Instant::now();
-    loop {
-        let count = reader.read(&mut buffer).context("模型下載中斷")?;
-        if count == 0 {
-            break;
-        }
-        received += count as u64;
-        if received > expected_len {
-            bail!("下載的模型大小與預期不符");
-        }
-        temporary
-            .write_all(&buffer[..count])
-            .context("無法寫入模型，請確認磁碟空間")?;
-        hash.update(&buffer[..count]);
-
-        if last_update.elapsed() >= Duration::from_millis(120) {
-            progress(received);
-            last_update = Instant::now();
+    let mut last_error = None;
+    for index in order {
+        let candidate = candidates[index];
+        log::info!(
+            target: "Whisper",
+            "正在從 {} 下載 {}：{}",
+            candidate.label,
+            kind.label(),
+            candidate.url
+        );
+        let spec = VerifiedDownload {
+            url: candidate.url,
+            expected_len: kind.byte_len(),
+            expected_sha256: kind.sha256(),
+            log_target: "Whisper",
+        };
+        match mirror::download_verified_file(spec, temporary.as_file_mut(), &mut progress) {
+            Ok(_) => {
+                temporary.as_file().sync_all().context("無法儲存模型")?;
+                persist(temporary, &path)?;
+                return Ok(path);
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "Whisper",
+                    "從 {} 下載 {} 失敗：{error:#}",
+                    candidate.label,
+                    kind.label()
+                );
+                last_error = Some(error);
+            }
         }
     }
 
-    ensure!(received == expected_len, "下載的模型不完整");
-    ensure!(
-        format!("{:x}", hash.finalize()) == kind.sha256(),
-        "模型 SHA-256 校驗失敗"
-    );
-    temporary.as_file().sync_all().context("無法儲存模型")?;
-    persist(temporary, &path)?;
-    progress(received);
-    Ok(path)
+    match last_error {
+        Some(error) => Err(error).context("無法下載 Whisper 模型"),
+        None => bail!("找不到可用的模型下載來源"),
+    }
 }
 
 fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {

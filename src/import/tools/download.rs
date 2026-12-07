@@ -1,14 +1,17 @@
 use super::{Tool, ToolProgress};
-use crate::app_dirs;
+use crate::{
+    app_dirs,
+    mirror::{self, VerifiedBoundedDownload},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const USER_AGENT: &str = "ListenFolio";
@@ -28,12 +31,6 @@ const MAX_YT_DLP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FFMPEG_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FFMPEG_DECODER_MEM_KB: usize = 512 * 1024;
 const MAX_QUICKJS_BYTES: u64 = 32 * 1024 * 1024;
-
-struct DownloadSpec<'a> {
-    url: &'a str,
-    expected_sha: &'a str,
-    byte_limit: u64,
-}
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -119,10 +116,11 @@ fn download_yt_dlp(destination: &Path, progress: &mut impl FnMut(ToolProgress)) 
     let url = format!("{YT_DLP_BASE_URL}/yt-dlp.exe");
     log::info!(target: "匯入檢查", "正在下載 yt-dlp：{url}");
     download_binary(
-        DownloadSpec {
+        VerifiedBoundedDownload {
             url: &url,
-            expected_sha: &expected_sha,
             byte_limit: MAX_YT_DLP_BYTES,
+            expected_sha256: &expected_sha,
+            log_target: "匯入檢查",
         },
         destination,
         progress,
@@ -137,10 +135,11 @@ fn download_quickjs(destination: &Path, progress: &mut impl FnMut(ToolProgress))
 
     log::info!(target: "匯入檢查", "正在下載 QuickJS：{url}");
     download_binary(
-        DownloadSpec {
+        VerifiedBoundedDownload {
             url: &url,
-            expected_sha: &expected_sha,
             byte_limit: MAX_QUICKJS_BYTES,
+            expected_sha256: &expected_sha,
+            log_target: "匯入檢查",
         },
         destination,
         progress,
@@ -149,12 +148,14 @@ fn download_quickjs(destination: &Path, progress: &mut impl FnMut(ToolProgress))
 }
 
 fn download_binary(
-    spec: DownloadSpec<'_>,
+    spec: VerifiedBoundedDownload<'_>,
     destination: &Path,
     progress: &mut impl FnMut(ToolProgress),
 ) -> Result<()> {
     let mut output = File::create(destination).context("無法建立工具暫存檔")?;
-    stream_verified(spec, &mut output, progress)?;
+    mirror::download_verified_bounded(spec, &mut output, &mut |downloaded, total| {
+        progress(ToolProgress::Downloading { downloaded, total });
+    })?;
     output.sync_all().context("無法寫入工具暫存檔")?;
     progress(ToolProgress::Installing);
     Ok(())
@@ -171,14 +172,17 @@ fn download_ffmpeg(
 
     log::info!(target: "匯入檢查", "正在下載 FFmpeg：{url}");
     let mut archive = tempfile::tempfile_in(staging_dir).context("無法建立 FFmpeg 暫存壓縮檔")?;
-    stream_verified(
-        DownloadSpec {
+    mirror::download_verified_bounded(
+        VerifiedBoundedDownload {
             url: &url,
-            expected_sha: &expected_sha,
             byte_limit: MAX_FFMPEG_BYTES,
+            expected_sha256: &expected_sha,
+            log_target: "匯入檢查",
         },
         &mut archive,
-        progress,
+        &mut |downloaded, total| {
+            progress(ToolProgress::Downloading { downloaded, total });
+        },
     )
     .context("下載 FFmpeg 失敗")?;
     archive.rewind()?;
@@ -243,77 +247,6 @@ fn sha256_file(path: &Path) -> Result<String> {
 fn parse_remote_release_version(content: &str) -> Option<&str> {
     let version = content.trim().trim_start_matches(['v', 'V']);
     super::is_release_version(version).then_some(version)
-}
-
-fn stream_verified(
-    spec: DownloadSpec<'_>,
-    output: &mut File,
-    progress: &mut impl FnMut(ToolProgress),
-) -> Result<()> {
-    let response = http_agent()
-        .get(spec.url)
-        .call()
-        .context("無法連線下載檔案")?;
-    let total = response
-        .header("Content-Length")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&size| size > 0);
-    if let Some(size) = total {
-        ensure!(size <= spec.byte_limit, "遠端檔案大小超出預期上限");
-    }
-    progress(ToolProgress::Downloading {
-        downloaded: 0,
-        total,
-    });
-
-    let (downloaded, digest) = copy_and_hash(
-        response.into_reader(),
-        output,
-        spec.byte_limit,
-        |downloaded| progress(ToolProgress::Downloading { downloaded, total }),
-    )?;
-    ensure!(downloaded > 0, "下載的檔案為空");
-    if let Some(expected_len) = total {
-        ensure!(downloaded == expected_len, "下載檔案不完整");
-    }
-    ensure!(
-        digest.eq_ignore_ascii_case(spec.expected_sha),
-        "下載檔案 SHA-256 校驗失敗"
-    );
-    progress(ToolProgress::Downloading {
-        downloaded,
-        total: total.or(Some(downloaded)),
-    });
-    Ok(())
-}
-
-fn copy_and_hash(
-    mut reader: impl Read,
-    output: &mut File,
-    byte_limit: u64,
-    mut on_bytes: impl FnMut(u64),
-) -> Result<(u64, String)> {
-    let mut hash = Sha256::new();
-    let mut downloaded = 0u64;
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut last_update = Instant::now();
-    loop {
-        let count = reader.read(&mut buffer).context("下載讀取中斷")?;
-        if count == 0 {
-            break;
-        }
-        downloaded += count as u64;
-        ensure!(downloaded <= byte_limit, "下載檔案大小超出預期上限");
-        output
-            .write_all(&buffer[..count])
-            .context("無法寫入暫存檔，請確認磁碟空間")?;
-        hash.update(&buffer[..count]);
-        if last_update.elapsed() >= Duration::from_millis(120) {
-            on_bytes(downloaded);
-            last_update = Instant::now();
-        }
-    }
-    Ok((downloaded, format!("{:x}", hash.finalize())))
 }
 
 fn extract_ffmpeg_binary(archive: File, destination: &Path) -> Result<()> {

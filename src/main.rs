@@ -12,6 +12,7 @@ mod diagnostics;
 mod hardware;
 mod i18n;
 mod import;
+mod mirror;
 mod model;
 
 fn main() {
