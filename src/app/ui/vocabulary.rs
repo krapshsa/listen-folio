@@ -396,10 +396,7 @@ impl Workspace {
             .when(can_delete, |button| {
                 button.on_click(cx.listener(move |view, _, window, cx| {
                     if view.can_import() {
-                        view.delete_vocabulary(position);
-                        if view.vocabulary_error.is_none() {
-                            window.focus(&view.vocabulary_toggle_focus);
-                        }
+                        view.delete_vocabulary(position, window, cx);
                         cx.notify();
                     }
                 }))
@@ -424,8 +421,8 @@ impl Workspace {
                     .focus(|style| style.bg(rgb(palette.hover)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         match error {
-                            StorageError::Load => view.load_vocabulary(),
-                            StorageError::Save => view.save_vocabulary(),
+                            StorageError::Load => view.load_vocabulary(cx),
+                            StorageError::Save => view.save_vocabulary(cx),
                             StorageError::Delete => {}
                         }
                         cx.notify();

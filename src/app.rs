@@ -278,6 +278,7 @@ pub struct Workspace {
     vocabulary_open: bool,
     vocabulary_scroll: ScrollHandle,
     vocabulary_error: Option<vocabulary::StorageError>,
+    vocabulary_sync: vocabulary::SyncState,
     vocabulary_selection: Option<(usize, usize)>,
     vocabulary_toggle_focus: FocusHandle,
     anki_settings: anki::AnkiSettings,
@@ -536,6 +537,7 @@ impl Workspace {
             vocabulary_open: true,
             vocabulary_scroll: ScrollHandle::new(),
             vocabulary_error: None,
+            vocabulary_sync: vocabulary::SyncState::default(),
             vocabulary_selection: None,
             vocabulary_toggle_focus: cx.focus_handle(),
             anki_settings,
@@ -900,6 +902,7 @@ impl Workspace {
         self.vocabulary.clear();
         self.vocabulary_scroll = ScrollHandle::new();
         self.vocabulary_error = None;
+        self.vocabulary_sync.reset();
         self.vocabulary_selection = None;
         self.saved_subtitle = None;
         self.active_entry = None;
@@ -1421,7 +1424,7 @@ impl Workspace {
                             self.start_video(self.position, cx);
                         }
                         self.active_entry = Some(entry.clone());
-                        self.save_vocabulary();
+                        self.save_vocabulary(cx);
                         self.update_history(vec![entry]);
                     }
                     Err(error) => {

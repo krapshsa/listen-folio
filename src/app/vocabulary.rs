@@ -1,7 +1,23 @@
 use super::{Document, Workspace, dictionary};
-use gpui::Context;
+use gpui::{Context, Window};
 use listenfolio_transcription::transcript::Word;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(super) struct SyncState {
+    generation: u64,
+    in_flight: bool,
+    pending_removals: Vec<(usize, usize)>,
+}
+
+impl SyncState {
+    pub(super) fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        self.pending_removals.clear();
+    }
+}
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Lookup {
@@ -49,6 +65,20 @@ impl Document {
     }
 }
 
+struct SyncRequest {
+    entry: super::history::Entry,
+    pending: Vec<Lookup>,
+    removed: Option<(usize, usize)>,
+    failure: StorageError,
+}
+
+struct SyncOutcome {
+    generation: u64,
+    saved: anyhow::Result<Vec<Lookup>>,
+    failure: StorageError,
+    removed: Option<(usize, usize)>,
+}
+
 impl Workspace {
     pub(super) fn dictionary_word(&self, row: usize, column: usize) -> Option<&str> {
         let text = &self.transcript.as_ref()?.word_at(row, column)?.text;
@@ -80,7 +110,7 @@ impl Workspace {
                 entry,
                 persisted: false,
             });
-            self.save_vocabulary();
+            self.save_vocabulary(cx);
         }
         if let Some(index) = self.card_index(position) {
             self.vocabulary_open = true;
@@ -122,34 +152,159 @@ impl Workspace {
     }
 
     pub(super) fn apply_loaded_vocabulary(&mut self, saved: anyhow::Result<Vec<Lookup>>) {
-        self.update_vocabulary(saved, StorageError::Load);
+        self.vocabulary_sync.reset();
+        self.update_vocabulary(saved, StorageError::Load, None);
     }
 
-    pub(super) fn load_vocabulary(&mut self) {
-        if let Some(entry) = &self.active_entry {
-            self.apply_loaded_vocabulary(entry.load_vocabulary());
+    pub(super) fn load_vocabulary(&mut self, cx: &mut Context<Self>) {
+        if self.vocabulary_sync.in_flight {
+            return;
         }
+        let Some(entry) = self.active_entry.clone() else {
+            return;
+        };
+        self.vocabulary_sync.in_flight = true;
+        let generation = self.vocabulary_sync.generation;
+        let task = cx
+            .background_executor()
+            .spawn(async move { entry.load_vocabulary() });
+        cx.spawn(async move |view, cx| {
+            let saved = task.await;
+            let _ = view.update(cx, |view, cx| {
+                view.finish_vocabulary_sync(
+                    SyncOutcome {
+                        generation,
+                        saved,
+                        failure: StorageError::Load,
+                        removed: None,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn save_vocabulary(&mut self) {
-        if let Some(entry) = &self.active_entry
-            && self.vocabulary.iter().any(|card| !card.persisted)
-        {
-            let saved = entry.update_vocabulary(self.unsaved_lookups(), None);
-            self.update_vocabulary(saved, StorageError::Save);
-        }
+    pub(super) fn save_vocabulary(&mut self, cx: &mut Context<Self>) {
+        self.flush_vocabulary_sync(None, cx);
     }
 
-    pub(super) fn delete_vocabulary(&mut self, position: (usize, usize)) {
-        if let Some(entry) = &self.active_entry {
-            let saved = entry.update_vocabulary(self.unsaved_lookups(), Some(position));
-            self.update_vocabulary(saved, StorageError::Delete);
+    pub(super) fn delete_vocabulary(
+        &mut self,
+        position: (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_entry.is_some() {
+            if !self.vocabulary_sync.pending_removals.contains(&position) {
+                self.vocabulary_sync.pending_removals.push(position);
+            }
+            self.flush_vocabulary_sync(Some(window), cx);
         } else if let Some(index) = self.card_index(position) {
             self.vocabulary.remove(index);
             if self.vocabulary_selection == Some(position) {
                 self.vocabulary_selection = None;
             }
+            window.focus(&self.vocabulary_toggle_focus);
         }
+    }
+
+    fn next_vocabulary_sync(&mut self) -> Option<SyncRequest> {
+        if self.vocabulary_sync.in_flight {
+            return None;
+        }
+        let entry = self.active_entry.clone()?;
+        let removed = if self.vocabulary_sync.pending_removals.is_empty() {
+            None
+        } else {
+            Some(self.vocabulary_sync.pending_removals.remove(0))
+        };
+        let pending: Vec<Lookup> = self.unsaved_lookups().cloned().collect();
+        if removed.is_none() && pending.is_empty() {
+            return None;
+        }
+        let failure = if removed.is_some() {
+            StorageError::Delete
+        } else {
+            StorageError::Save
+        };
+        Some(SyncRequest {
+            entry,
+            pending,
+            removed,
+            failure,
+        })
+    }
+
+    fn flush_vocabulary_sync(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.next_vocabulary_sync() else {
+            return;
+        };
+        self.vocabulary_sync.in_flight = true;
+        let generation = self.vocabulary_sync.generation;
+        let SyncRequest {
+            entry,
+            pending,
+            removed,
+            failure,
+        } = request;
+        let task = cx
+            .background_executor()
+            .spawn(async move { entry.update_vocabulary(pending.iter(), removed) });
+        if let Some(window) = window {
+            cx.spawn_in(window, async move |view, cx| {
+                let saved = task.await;
+                let _ = view.update_in(cx, |view, window, cx| {
+                    let succeeded = saved.is_ok();
+                    view.finish_vocabulary_sync(
+                        SyncOutcome {
+                            generation,
+                            saved,
+                            failure,
+                            removed,
+                        },
+                        cx,
+                    );
+                    if succeeded {
+                        window.focus(&view.vocabulary_toggle_focus);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            cx.spawn(async move |view, cx| {
+                let saved = task.await;
+                let _ = view.update(cx, |view, cx| {
+                    view.finish_vocabulary_sync(
+                        SyncOutcome {
+                            generation,
+                            saved,
+                            failure,
+                            removed,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn finish_vocabulary_sync(&mut self, outcome: SyncOutcome, cx: &mut Context<Self>) {
+        if outcome.generation != self.vocabulary_sync.generation {
+            return;
+        }
+        self.vocabulary_sync.in_flight = false;
+        let succeeded = outcome.saved.is_ok();
+        self.update_vocabulary(outcome.saved, outcome.failure, outcome.removed);
+        if succeeded {
+            self.flush_vocabulary_sync(None, cx);
+        }
+        cx.notify();
     }
 
     fn unsaved_lookups(&self) -> impl Iterator<Item = &Lookup> {
@@ -165,7 +320,12 @@ impl Workspace {
             .position(|card| card.lookup.position() == position)
     }
 
-    fn update_vocabulary(&mut self, saved: anyhow::Result<Vec<Lookup>>, failure: StorageError) {
+    fn update_vocabulary(
+        &mut self,
+        saved: anyhow::Result<Vec<Lookup>>,
+        failure: StorageError,
+        removed: Option<(usize, usize)>,
+    ) {
         let saved = match saved {
             Ok(saved) => saved,
             Err(error) => {
@@ -187,6 +347,17 @@ impl Workspace {
         let Some(document) = &self.transcript else {
             return;
         };
+        let saved_positions: HashSet<(usize, usize)> =
+            saved.iter().map(Lookup::position).collect();
+        let still_unsaved: Vec<Card> = std::mem::take(&mut self.vocabulary)
+            .into_iter()
+            .filter(|card| {
+                let position = card.lookup.position();
+                !card.persisted
+                    && Some(position) != removed
+                    && !saved_positions.contains(&position)
+            })
+            .collect();
         self.vocabulary = saved
             .into_iter()
             .filter_map(|lookup| {
@@ -202,9 +373,29 @@ impl Workspace {
                     persisted: true,
                 })
             })
+            .chain(still_unsaved)
             .collect();
         self.vocabulary_selection = self
             .vocabulary_selection
             .filter(|&position| self.card_index(position).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SyncState;
+
+    #[test]
+    fn sync_state_reset_advances_generation_and_clears_inflight_queue() {
+        let mut sync = SyncState::default();
+        sync.in_flight = true;
+        sync.pending_removals.push((0, 1));
+        let previous = sync.generation;
+
+        sync.reset();
+
+        assert_ne!(sync.generation, previous);
+        assert!(!sync.in_flight);
+        assert!(sync.pending_removals.is_empty());
     }
 }
