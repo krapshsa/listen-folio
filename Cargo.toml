@@ -18,7 +18,6 @@ whisper-rs = { version = "=0.16.0", features = ["log_backend"] }
 anyhow = "1"
 async-fs = "2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
-directories = "6"
 futures-lite = "2"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 image = { version = "0.25.10", default-features = false }
@@ -39,9 +38,11 @@ ferrous-opencc = { version = "0.4", default-features = false, features = ["s2t-c
 log = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
 ] }
 
 [build-dependencies]

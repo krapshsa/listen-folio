@@ -16,7 +16,7 @@ use listenfolio_transcription::{
     transcript::{Transcript, TranscriptionControl},
 };
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender},
@@ -1782,11 +1782,7 @@ impl Workspace {
             .as_ref()
             .map(|entry| entry.folder.clone())
             .filter(|path| path.is_dir())
-            .or_else(|| {
-                directories::UserDirs::new()
-                    .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-                    .filter(|path| path.is_dir())
-            })
+            .or_else(|| crate::app_dirs::downloads_dir().filter(|path| path.is_dir()))
             .unwrap_or_else(std::env::temp_dir);
         let destination = cx.prompt_for_new_path(&directory, Some(&name));
         let sender = self.sender.clone();
@@ -2026,8 +2022,7 @@ impl Workspace {
         }
 
         let filename = format!("{}.apkg", sanitize_filename(&suggested_stem));
-        let directory = directories::UserDirs::new()
-            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        let directory = crate::app_dirs::downloads_dir()
             .filter(|path| path.is_dir())
             .or_else(|| {
                 self.active_entry
