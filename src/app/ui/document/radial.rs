@@ -529,11 +529,13 @@ impl Workspace {
         }
         match direction {
             WordDirection::Center => {
-                if let Some(document) = &self.transcript {
-                    self.play(
-                        Some(document.transcript.segments[word.row].words[word.column].start),
-                        cx,
-                    );
+                if let Some(start) = self
+                    .transcript
+                    .as_ref()
+                    .and_then(|document| document.word_at(word.row, word.column))
+                    .map(|item| item.start)
+                {
+                    self.play(Some(start), cx);
                 }
             }
             WordDirection::Up => {

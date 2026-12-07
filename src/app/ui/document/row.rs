@@ -54,7 +54,10 @@ impl TranscriptRow {
         cx: &App,
         editing: Option<InlineWordEdit>,
     ) -> impl IntoElement {
-        let start = self.document.transcript.segments[self.row].start;
+        let Some(segment) = self.document.transcript.segments.get(self.row) else {
+            return document_width().id(("transcript-row", self.row));
+        };
+        let start = segment.start;
         document_width().id(("transcript-row", self.row)).child(
             div()
                 .flex()
@@ -95,7 +98,9 @@ impl TranscriptRow {
         editing: Option<InlineWordEdit>,
         cx: &App,
     ) -> Stateful<Div> {
-        let paragraph = &self.document.paragraphs[self.row];
+        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
+            return div().id(("paragraph", self.row));
+        };
         let edited_column = editing.as_ref().map(|edit| edit.word.column);
         let highlight = active_column
             .filter(|column| Some(*column) != edited_column)
@@ -161,7 +166,10 @@ impl TranscriptRow {
     }
 
     fn lookup_marks(&self, cx: &App) -> Vec<(Range<usize>, usize)> {
-        let ranges = &self.document.paragraphs[self.row].word_ranges;
+        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
+            return Vec::new();
+        };
+        let ranges = &paragraph.word_ranges;
         self.workspace
             .read_with(cx, |view, _| {
                 view.vocabulary
@@ -180,10 +188,16 @@ impl TranscriptRow {
     }
 
     fn review_ranges(&self) -> Vec<Range<usize>> {
-        self.document.paragraphs[self.row]
+        let (Some(paragraph), Some(segment)) = (
+            self.document.paragraphs.get(self.row),
+            self.document.transcript.segments.get(self.row),
+        ) else {
+            return Vec::new();
+        };
+        paragraph
             .word_ranges
             .iter()
-            .zip(&self.document.transcript.segments[self.row].words)
+            .zip(&segment.words)
             .filter(|(_, word)| word.needs_review())
             .map(|(range, _)| range.clone())
             .collect()
@@ -201,7 +215,7 @@ struct WordTarget {
 impl WordTarget {
     fn column_at(&self, position: Point<Pixels>) -> Option<usize> {
         let index = self.layout.index_for_position(position).ok()?;
-        self.document.paragraphs[self.row].column_at(index)
+        self.document.paragraphs.get(self.row)?.column_at(index)
     }
 
     fn is_current(&self, view: &Workspace) -> bool {
@@ -235,8 +249,12 @@ impl WordTarget {
     }
 
     fn word_anchor(&self, column: usize, fallback: Point<Pixels>) -> Point<Pixels> {
-        let paragraph = &self.document.paragraphs[self.row];
-        let range = paragraph.word_ranges[column].clone();
+        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
+            return fallback;
+        };
+        let Some(range) = paragraph.word_ranges.get(column).cloned() else {
+            return fallback;
+        };
         let Some(first) =
             first_visual_segment(&self.layout, paragraph.text.as_ref(), range)
         else {
@@ -251,8 +269,8 @@ impl WordTarget {
     }
 
     fn edit_at(&self, column: usize) -> Option<WordEdit> {
-        let paragraph = &self.document.paragraphs[self.row];
-        let range = paragraph.word_ranges[column].clone();
+        let paragraph = self.document.paragraphs.get(self.row)?;
+        let range = paragraph.word_ranges.get(column)?.clone();
         let bounds = self.layout.bounds();
         let segments = visual_segments(&self.layout, paragraph.text.as_ref(), range);
         let first = segments.first()?;

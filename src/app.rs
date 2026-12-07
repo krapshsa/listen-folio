@@ -1682,7 +1682,12 @@ impl Workspace {
         else {
             return;
         };
-        let text = &document.transcript.segments[word.row].words[word.column].text;
+        let Some(text) = document
+            .word_at(word.row, word.column)
+            .map(|item| item.text.as_str())
+        else {
+            return;
+        };
         self.word_input.update(cx, |input, cx| {
             input.edit_text(text, cx);
             input.focus(window);
@@ -1712,6 +1717,11 @@ impl Workspace {
         if !self.can_edit_document() {
             return;
         };
+        if document.word_at(word.row, word.column).is_none() {
+            self.editing_word = None;
+            cx.notify();
+            return;
+        }
         let replacement = self.word_input.read(cx).text().trim().to_owned();
         if replacement.is_empty() {
             self.error = Some(Text::EmptyCorrection);
@@ -1729,8 +1739,11 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let mut document = document.as_ref().clone();
-                document.replace_word(word.row, word.column, replacement);
-                let result = entry.save_edits(&document.transcript).map(|()| document);
+                let result = if document.replace_word(word.row, word.column, replacement) {
+                    entry.save_edits(&document.transcript).map(|()| document)
+                } else {
+                    Err(anyhow::anyhow!("找不到要修改的單字位置"))
+                };
                 let _ = sender.send(Message::EditStored(result));
             })
             .detach();

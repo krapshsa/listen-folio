@@ -64,11 +64,20 @@ impl Document {
             + "\n"
     }
 
-    pub(super) fn replace_word(&mut self, row: usize, column: usize, replacement: String) {
-        let segment = &mut self.transcript.segments[row];
-        segment.words[column].text = replacement;
-        segment.words[column].confidence = None;
-        self.paragraphs[row] = Paragraph::new(segment);
+    pub(super) fn replace_word(&mut self, row: usize, column: usize, replacement: String) -> bool {
+        let Some(segment) = self.transcript.segments.get_mut(row) else {
+            return false;
+        };
+        let Some(word) = segment.words.get_mut(column) else {
+            return false;
+        };
+        let Some(paragraph) = self.paragraphs.get_mut(row) else {
+            return false;
+        };
+        word.text = replacement;
+        word.confidence = None;
+        *paragraph = Paragraph::new(segment);
+        true
     }
 }
 
@@ -127,5 +136,11 @@ mod tests {
                 Some(column)
             );
         }
+
+        let mut editable = document;
+        assert!(editable.replace_word(0, 2, "demo".to_owned()));
+        assert_eq!(editable.paragraphs[0].text.as_ref(), "語音 demo");
+        assert!(!editable.replace_word(99, 0, "noop".to_owned()));
+        assert!(!editable.replace_word(0, 99, "noop".to_owned()));
     }
 }
