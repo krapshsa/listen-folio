@@ -1088,14 +1088,15 @@ mod tests {
         let conn = rusqlite::Connection::open(&db_path)?;
         let note_count: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
         let card_count: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-        let (sfld, tags, flds): (String, String, String) = conn.query_row(
-            "SELECT sfld, tags, flds FROM notes LIMIT 1",
+        let (sfld, csum, tags, flds): (String, i64, String, String) = conn.query_row(
+            "SELECT sfld, csum, tags, flds FROM notes LIMIT 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         assert_eq!(note_count, 1);
         assert_eq!(card_count, 1);
         assert_eq!(sfld, "resilient");
+        assert_eq!(csum, 0xd196_4f12_i64);
         assert!(tags.contains("listenfolio"));
         assert!(flds.contains("lf-target"));
         assert!(flds.contains("lf-blank"));
