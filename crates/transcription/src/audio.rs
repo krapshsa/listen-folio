@@ -8,7 +8,7 @@ mod playback;
 #[cfg(feature = "playback")]
 pub use playback::Player;
 
-pub const WHISPER_RATE: usize = 16_000;
+pub(crate) const WHISPER_RATE: usize = 16_000;
 
 fn open(path: &Path) -> Result<Decoder<BufReader<File>>> {
     let file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
@@ -26,7 +26,7 @@ pub fn duration(path: &Path) -> Result<Option<Duration>> {
     Ok(open(path)?.total_duration())
 }
 
-pub fn read_for_whisper(path: &Path, cancelled: impl Fn() -> bool) -> Result<Vec<f32>> {
+pub(crate) fn read_for_whisper(path: &Path, cancelled: impl Fn() -> bool) -> Result<Vec<f32>> {
     let mut decoder = open(path)?;
     let channels = usize::from(decoder.channels());
     let rate = decoder.sample_rate() as usize;

@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Submitted;
 pub(super) struct Cancelled;
 
-pub(super) struct UrlInput {
+pub(super) struct TextInput {
     focus: FocusHandle,
     text: String,
     placeholder: &'static str,
@@ -20,16 +20,16 @@ pub(super) struct UrlInput {
     height: Pixels,
 }
 
-impl EventEmitter<Submitted> for UrlInput {}
-impl EventEmitter<Cancelled> for UrlInput {}
+impl EventEmitter<Submitted> for TextInput {}
+impl EventEmitter<Cancelled> for TextInput {}
 
-impl UrlInput {
+impl TextInput {
     pub(super) fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
         self.placeholder = placeholder;
         cx.notify();
     }
 
-    pub fn with_placeholder(
+    pub(super) fn with_placeholder(
         placeholder: &'static str,
         palette: super::theme::Palette,
         cx: &mut Context<Self>,
@@ -54,7 +54,7 @@ impl UrlInput {
         self.height = height;
     }
 
-    pub fn focus(&self, window: &mut Window) {
+    pub(super) fn focus(&self, window: &mut Window) {
         self.focus.focus(window);
     }
 
@@ -68,7 +68,7 @@ impl UrlInput {
         self.cursor = self.text.len();
     }
 
-    pub fn set_palette(&mut self, palette: super::theme::Palette, cx: &mut Context<Self>) {
+    pub(super) fn set_palette(&mut self, palette: super::theme::Palette, cx: &mut Context<Self>) {
         if self.ink != palette.ink {
             self.ink = palette.ink;
             self.muted = palette.muted;
@@ -77,15 +77,15 @@ impl UrlInput {
         }
     }
 
-    pub fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn set_read_only(&mut self, read_only: bool) {
+    pub(super) fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
         self.anchor = 0;
         self.cursor = 0;
@@ -94,7 +94,7 @@ impl UrlInput {
         cx.notify();
     }
 
-    pub fn edit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn edit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.clear(cx);
         self.text.push_str(text);
         self.cursor = self.text.len();
@@ -241,7 +241,7 @@ impl UrlInput {
     }
 }
 
-impl EntityInputHandler for UrlInput {
+impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -343,7 +343,7 @@ impl EntityInputHandler for UrlInput {
     }
 }
 
-impl Render for UrlInput {
+impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let text: SharedString = if self.text.is_empty() {
@@ -362,7 +362,7 @@ impl Render for UrlInput {
         let selection_color = rgb(self.selection);
         let ink = rgb(self.ink);
         div()
-            .id("media-url-input")
+            .id("text-input")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
@@ -451,24 +451,26 @@ impl Render for UrlInput {
 
 #[cfg(test)]
 mod tests {
-    use super::UrlInput;
+    use std::ops::Range;
+
+    use super::TextInput;
 
     #[test]
     fn normalizes_inverted_and_out_of_bounds_utf16_ranges() {
         let text = "a中😀b";
-        let reversed = UrlInput::bytes_in(text, 4..1);
+        let reversed = TextInput::bytes_in(text, Range { start: 4, end: 1 });
         assert_eq!(&text[reversed], "中😀");
-        let past_end = UrlInput::bytes_in(text, 99..2);
+        let past_end = TextInput::bytes_in(text, Range { start: 99, end: 2 });
         assert_eq!(&text[past_end], "😀b");
     }
 
     #[test]
     fn clamps_indices_to_valid_utf8_boundaries() {
         let text = "中a";
-        assert_eq!(UrlInput::clamp_char_boundary(text, 0), 0);
-        assert_eq!(UrlInput::clamp_char_boundary(text, 1), 0);
-        assert_eq!(UrlInput::clamp_char_boundary(text, 2), 0);
-        assert_eq!(UrlInput::clamp_char_boundary(text, 3), 3);
-        assert_eq!(UrlInput::clamp_char_boundary(text, 99), 4);
+        assert_eq!(TextInput::clamp_char_boundary(text, 0), 0);
+        assert_eq!(TextInput::clamp_char_boundary(text, 1), 0);
+        assert_eq!(TextInput::clamp_char_boundary(text, 2), 0);
+        assert_eq!(TextInput::clamp_char_boundary(text, 3), 3);
+        assert_eq!(TextInput::clamp_char_boundary(text, 99), 4);
     }
 }

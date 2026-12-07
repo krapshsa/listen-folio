@@ -43,7 +43,7 @@ impl DictionaryLanguage {
         }
     }
 
-    pub(super) const fn default_for_locale(locale: Locale) -> Self {
+    const fn default_for_locale(locale: Locale) -> Self {
         match locale {
             Locale::English => Self::English,
             Locale::TraditionalChinese => Self::TraditionalChinese,
@@ -78,7 +78,7 @@ impl DictionaryLanguage {
         }
     }
 
-    pub(super) const fn fallback_pack(self) -> Option<DictionaryPack> {
+    const fn fallback_pack(self) -> Option<DictionaryPack> {
         match self {
             Self::English => None,
             Self::TraditionalChinese | Self::SimplifiedChinese | Self::Japanese => {
@@ -105,7 +105,7 @@ impl DictionaryLanguage {
         match app_dirs::config_dir().and_then(|dir| Self::load(&dir, fallback)) {
             Ok(language) => language,
             Err(error) => {
-                log::warn!(target: "settings", "Could not read dictionary language: {error}");
+                log::warn!(target: "設定", "無法讀取字典語言設定：{error}");
                 fallback
             }
         }
@@ -233,7 +233,7 @@ pub(super) struct OnlineDictionary {
     pub(super) id: &'static str,
     pub(super) badge: &'static str,
     pub(super) name: Text,
-    pub(super) url_template: &'static str,
+    url_template: &'static str,
 }
 
 impl OnlineDictionary {
@@ -438,7 +438,7 @@ fn simplified_to_tw(text: &str) -> String {
         match ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2twp) {
             Ok(opencc) => Some(opencc),
             Err(error) => {
-                log::warn!(target: "字典", "Failed to initialize S2TWP OpenCC converter: {error}");
+                log::warn!(target: "字典", "無法初始化 S2TWP OpenCC 轉換器：{error}");
                 None
             }
         }
@@ -606,7 +606,7 @@ impl Workspace {
             return;
         }
         if let Err(error) = language.save() {
-            log::warn!(target: "settings", "Could not save dictionary language: {error}");
+            log::warn!(target: "設定", "無法儲存字典語言設定：{error}");
             self.dictionary_language_save_failed = true;
             cx.notify();
             return;

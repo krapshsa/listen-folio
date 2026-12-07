@@ -242,7 +242,7 @@ impl AnkiSettings {
         match app_dirs::config_dir().and_then(|dir| Self::load_from(&dir)) {
             Ok(settings) => settings,
             Err(error) => {
-                log::warn!(target: "settings", "Could not read Anki export settings: {error}");
+                log::warn!(target: "設定", "無法讀取 Anki 匯出設定：{error}");
                 Self::default()
             }
         }
@@ -281,8 +281,8 @@ impl AnkiSettings {
                 Ok(settings) => Ok(settings),
                 Err(error) => {
                     log::warn!(
-                        target: "settings",
-                        "Invalid Anki settings file, falling back to defaults: {error}"
+                        target: "設定",
+                        "Anki 設定檔格式無效，改用預設值：{error}"
                     );
                     Ok(Self::default())
                 }

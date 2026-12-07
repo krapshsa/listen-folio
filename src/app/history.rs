@@ -18,7 +18,7 @@ use std::{
 };
 
 mod rename;
-pub(super) use rename::Title as RenameTitle;
+use rename::Title as RenameTitle;
 
 pub(super) const DOCUMENT_TITLE_LINE_HEIGHT: Pixels = px(38.);
 
@@ -85,7 +85,7 @@ impl Entry {
         self.metadata.created_at
     }
 
-    pub(super) fn audio_path(&self) -> PathBuf {
+    fn audio_path(&self) -> PathBuf {
         self.folder.join(AUDIO)
     }
 
@@ -99,10 +99,6 @@ impl Entry {
 
     pub(super) fn load_document(&self) -> Result<Document> {
         read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
-    }
-
-    fn load(&self) -> Result<Document> {
-        self.load_document()
     }
 
     pub(super) fn save_edits(&self, transcript: &Transcript) -> Result<()> {
@@ -739,7 +735,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn is_active_history(&self, folder: &Path) -> bool {
+    fn is_active_history(&self, folder: &Path) -> bool {
         self.active_entry
             .as_ref()
             .is_some_and(|entry| entry.folder == folder)
@@ -849,7 +845,7 @@ impl Workspace {
 
     fn spawn_history_open(&self, request_id: u64, entry: Entry, cx: &Context<Self>) {
         let load = cx.background_executor().spawn(async move {
-            let document = entry.load()?;
+            let document = entry.load_document()?;
             let media = entry.media();
             let vocabulary = entry.load_vocabulary();
             Ok(OpenedHistory {
@@ -998,7 +994,7 @@ mod tests {
         let second = store(&root, &source, &playback, &transcript)?;
         fs::remove_file(original)?;
         fs::remove_file(audio)?;
-        let mut document = first.load()?;
+        let mut document = first.load_document()?;
         document.replace_word(0, 0, "你好".into());
         first.save_edits(&document.transcript)?;
 
@@ -1008,7 +1004,7 @@ mod tests {
             .iter()
             .find(|entry| entry.folder == first.folder)
             .unwrap();
-        let restored = reopened.load()?;
+        let restored = reopened.load_document()?;
         assert_eq!(restored.plain_text(), "你好\n");
         assert_eq!(restored.transcript.active_word(word_start), Some((0, 0)));
         assert_eq!(reopened.title(), "訪談");
@@ -1017,7 +1013,7 @@ mod tests {
             fs::read(reopened.media().video.context("找不到已儲存的影片")?)?,
             b"original video"
         );
-        assert_eq!(second.load()?.plain_text(), "hello\n");
+        assert_eq!(second.load_document()?.plain_text(), "hello\n");
         Ok(())
     }
 

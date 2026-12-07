@@ -293,7 +293,7 @@ impl Workspace {
             .when(status == ToolStatus::Failed, |row| {
                 row.child(detail_note(
                     palette,
-                    self.locale.with_value(Text::ToolFailed, tool.label()),
+                    self.locale.with_value(Text::DownloadItemFailed, tool.label()),
                 ))
             })
     }

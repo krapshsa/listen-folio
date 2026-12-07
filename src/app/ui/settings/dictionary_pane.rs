@@ -191,7 +191,7 @@ impl Workspace {
             .when(status == PackStatus::Failed, |row| {
                 row.child(detail_note(
                     palette,
-                    self.locale.with_value(Text::DictionaryPackFailed, title),
+                    self.locale.with_value(Text::DownloadItemFailed, title),
                 ))
             })
             .when(self.dictionary_pack_remove_error == Some(pack), |row| {

@@ -1,5 +1,5 @@
 use super::{document_width, timestamp};
-use crate::app::{Document, WordEdit, WordMenu, Workspace, theme::Palette, url_input::UrlInput};
+use crate::app::{Document, WordEdit, WordMenu, Workspace, text_input::TextInput, theme::Palette};
 use gpui::{prelude::*, *};
 use std::{ops::Range, sync::Arc, time::Duration};
 
@@ -13,7 +13,7 @@ pub(super) struct TranscriptRow {
 
 pub(super) struct InlineWordEdit {
     pub word: WordEdit,
-    pub input: Entity<UrlInput>,
+    pub input: Entity<TextInput>,
     pub focus: FocusHandle,
 }
 

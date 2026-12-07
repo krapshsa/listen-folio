@@ -31,10 +31,10 @@ mod dictionary;
 mod document;
 mod history;
 mod subtitles;
+mod text_input;
 mod theme;
 mod transcription;
 mod ui;
-mod url_input;
 mod video;
 mod vocabulary;
 
@@ -265,11 +265,11 @@ pub struct Workspace {
     radial_style: ui::RadialStyle,
     radial_style_save_failed: bool,
     settings_button_focus: FocusHandle,
-    url_input: Entity<url_input::UrlInput>,
-    preview_title_input: Entity<url_input::UrlInput>,
+    url_input: Entity<text_input::TextInput>,
+    preview_title_input: Entity<text_input::TextInput>,
     preview_request: u64,
     url_preview: Option<UrlPreview>,
-    word_input: Entity<url_input::UrlInput>,
+    word_input: Entity<text_input::TextInput>,
     editing_word: Option<WordEdit>,
     word_edit_focus: FocusHandle,
     word_menu: Option<WordMenu>,
@@ -286,7 +286,7 @@ pub struct Workspace {
     vocabulary_toggle_focus: FocusHandle,
     anki_settings: anki::AnkiSettings,
     anki_settings_save_failed: bool,
-    anki_deck_input: Entity<url_input::UrlInput>,
+    anki_deck_input: Entity<text_input::TextInput>,
     anki_preview_back: bool,
     anki_preview_dark: Option<bool>,
     anki_export_modal: Option<ui::AnkiExportModal>,
@@ -311,7 +311,7 @@ pub struct Workspace {
     history_navigation_focus: FocusHandle,
     document_title_focus: FocusHandle,
     history_rename: Option<HistoryRename>,
-    rename_input: Entity<url_input::UrlInput>,
+    rename_input: Entity<text_input::TextInput>,
     history_deletion: Option<HistoryDeletion>,
     history_delete_focus: HistoryDeleteFocus,
     saving_document: bool,
@@ -422,7 +422,7 @@ impl Workspace {
         let radial_style = ui::RadialStyle::preferred();
         let anki_settings = anki::AnkiSettings::preferred();
         let anki_deck_input = cx.new(|cx| {
-            let mut input = url_input::UrlInput::with_placeholder(
+            let mut input = text_input::TextInput::with_placeholder(
                 locale.text(Text::AnkiDeckPlaceholder),
                 theme.palette(),
                 cx,
@@ -432,14 +432,14 @@ impl Workspace {
             input
         });
         let url_input = cx.new(|cx| {
-            url_input::UrlInput::with_placeholder(
+            text_input::TextInput::with_placeholder(
                 locale.text(Text::UrlPlaceholder),
                 theme.palette(),
                 cx,
             )
         });
         let preview_title_input = cx.new(|cx| {
-            url_input::UrlInput::with_placeholder(
+            text_input::TextInput::with_placeholder(
                 locale.text(Text::PreviewTitlePlaceholder),
                 theme.palette(),
                 cx,
@@ -447,7 +447,7 @@ impl Workspace {
             .with_tab_stop()
         });
         let word_input = cx.new(|cx| {
-            url_input::UrlInput::with_placeholder(
+            text_input::TextInput::with_placeholder(
                 locale.text(Text::CorrectionPlaceholder),
                 theme.palette(),
                 cx,
@@ -455,35 +455,35 @@ impl Workspace {
         });
         let word_edit_focus = cx.focus_handle();
         let rename_input = cx.new(|cx| {
-            url_input::UrlInput::with_placeholder(
+            text_input::TextInput::with_placeholder(
                 locale.text(Text::RenamePlaceholder),
                 theme.palette(),
                 cx,
             )
             .with_tab_stop()
         });
-        cx.subscribe(&url_input, |view, _, _: &url_input::Submitted, cx| {
+        cx.subscribe(&url_input, |view, _, _: &text_input::Submitted, cx| {
             view.accept_url(cx)
         })
         .detach();
         cx.subscribe(
             &preview_title_input,
-            |view, _, _: &url_input::Submitted, cx| view.confirm_url_preview(cx),
+            |view, _, _: &text_input::Submitted, cx| view.confirm_url_preview(cx),
         )
         .detach();
         cx.subscribe(
             &preview_title_input,
-            |view, _, _: &url_input::Cancelled, cx| view.cancel_url_preview(cx),
+            |view, _, _: &text_input::Cancelled, cx| view.cancel_url_preview(cx),
         )
         .detach();
-        cx.subscribe(&word_input, |view, _, _: &url_input::Submitted, cx| {
+        cx.subscribe(&word_input, |view, _, _: &text_input::Submitted, cx| {
             view.commit_word_edit(cx)
         })
         .detach();
         cx.subscribe_in(
             &word_input,
             window,
-            |view, _, _: &url_input::Cancelled, window, cx| {
+            |view, _, _: &text_input::Cancelled, window, cx| {
                 view.cancel_word_edit(window, cx);
             },
         )
@@ -495,7 +495,7 @@ impl Workspace {
         cx.subscribe_in(
             &rename_input,
             window,
-            |view, _, _: &url_input::Submitted, window, cx| {
+            |view, _, _: &text_input::Submitted, window, cx| {
                 view.commit_history_rename(window, cx);
             },
         )
@@ -503,12 +503,12 @@ impl Workspace {
         cx.subscribe_in(
             &rename_input,
             window,
-            |view, _, _: &url_input::Cancelled, window, cx| {
+            |view, _, _: &text_input::Cancelled, window, cx| {
                 view.cancel_history_rename(window, cx);
             },
         )
         .detach();
-        cx.subscribe(&anki_deck_input, |view, _, _: &url_input::Submitted, cx| {
+        cx.subscribe(&anki_deck_input, |view, _, _: &text_input::Submitted, cx| {
             view.commit_anki_deck_name(cx);
         })
         .detach();
@@ -1332,7 +1332,7 @@ impl Workspace {
                     Ok(Some(path)) => self.accept_paths(&[path], cx),
                     Ok(None) => {}
                     Err(error) => {
-                        log::warn!(target: "import", "{error:#}");
+                        log::warn!(target: "匯入", "{error:#}");
                         self.import_error(Text::PickerFailed, cx);
                     }
                 }
@@ -1855,7 +1855,7 @@ impl Workspace {
             return;
         }
         if let Err(error) = next.save() {
-            log::warn!(target: "settings", "Could not save Anki settings: {error}");
+            log::warn!(target: "設定", "無法儲存 Anki 設定：{error}");
             self.anki_settings_save_failed = true;
             cx.notify();
             return;
@@ -1883,7 +1883,7 @@ impl Workspace {
     fn reset_anki_settings(&mut self, cx: &mut Context<Self>) {
         let defaults = anki::AnkiSettings::default();
         if let Err(error) = defaults.save() {
-            log::warn!(target: "settings", "Could not reset Anki settings: {error}");
+            log::warn!(target: "設定", "無法重設 Anki 設定：{error}");
             self.anki_settings_save_failed = true;
             cx.notify();
             return;

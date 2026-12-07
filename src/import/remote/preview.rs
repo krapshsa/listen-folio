@@ -466,7 +466,7 @@ fn caption_url_is_translated(raw_url: &str) -> bool {
         .is_some_and(|url| url.query_pairs().any(|(key, _)| key == "tlang"))
 }
 
-pub(crate) fn base_language(tag: &str) -> Option<String> {
+fn base_language(tag: &str) -> Option<String> {
     let trimmed = tag.trim();
     let primary = trimmed
         .split(['-', '_'])

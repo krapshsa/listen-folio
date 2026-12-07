@@ -3,10 +3,10 @@ use anyhow::{Result, ensure};
 use icu_normalizer::ComposingNormalizer;
 use std::{io, path::Path};
 
-pub(in crate::app) struct Title(pub(super) String);
+pub(super) struct Title(pub(super) String);
 
 impl Title {
-    pub(in crate::app) fn normalize(input: &str) -> Result<Self> {
+    pub(super) fn normalize(input: &str) -> Result<Self> {
         let input = ComposingNormalizer::new_nfc().normalize(input);
         let cleaned = input.replace(
             |ch: char| ch.is_control() || "<>:\"/\\|?*".contains(ch),

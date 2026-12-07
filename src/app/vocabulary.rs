@@ -385,9 +385,11 @@ mod tests {
 
     #[test]
     fn sync_state_reset_advances_generation_and_clears_inflight_queue() {
-        let mut sync = SyncState::default();
-        sync.in_flight = true;
-        sync.pending_removals.push((0, 1));
+        let mut sync = SyncState {
+            in_flight: true,
+            pending_removals: vec![(0, 1)],
+            ..SyncState::default()
+        };
         let previous = sync.generation;
 
         sync.reset();

@@ -71,7 +71,7 @@ pub(super) fn is_installed(pack: DictionaryPack) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn is_installed_in(pack: DictionaryPack, dir: &Path) -> bool {
+fn is_installed_in(pack: DictionaryPack, dir: &Path) -> bool {
     let meta_ok = fs::read_to_string(meta_path(pack, dir))
         .map(|content| content.trim() == INDEX_VERSION)
         .unwrap_or(false);
@@ -94,7 +94,7 @@ pub(super) fn remove(pack: DictionaryPack) -> Result<()> {
     remove_from_dir(pack, &dir)
 }
 
-pub(super) fn remove_from_dir(pack: DictionaryPack, dir: &Path) -> Result<()> {
+fn remove_from_dir(pack: DictionaryPack, dir: &Path) -> Result<()> {
     // Remove the marker first so a partial cleanup never leaves a broken pack looking installed.
     remove_if_exists(&meta_path(pack, dir))?;
     remove_if_exists(&data_path(pack, dir))?;

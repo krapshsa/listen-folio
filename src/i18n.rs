@@ -40,7 +40,7 @@ impl Locale {
         match app_dirs::config_dir().and_then(|dir| Self::load(&dir)) {
             Ok(locale) => locale,
             Err(error) => {
-                log::warn!(target: "settings", "Could not read interface language: {error}");
+                log::warn!(target: "設定", "無法讀取介面語言設定：{error}");
                 Self::default()
             }
         }
@@ -148,7 +148,7 @@ messages! {
     DictPackEjdictDesc => ["Public-domain English-Japanese dictionary (~47,000 entries).", "公眾領域英和詞庫（約 4.7 萬詞條）。", "公共领域英日词库（约 4.7 万词条）。", "パブリックドメインの英和辞書（約 4.7 万語）。"];
     Download => ["Download", "下載", "下载", "ダウンロード"];
     Indexing => ["Indexing", "建立索引中", "正在建立索引", "インデックス作成中"];
-    DictionaryPackFailed => ["Could not download {}. Check your connection or open the diagnostic log for details.", "無法下載 {}。請檢查網路連線，或開啟診斷記錄查看詳細資料。", "无法下载 {}。请检查网络连接，或打开诊断日志查看详情。", "{} をダウンロードできませんでした。ネットワーク接続を確認するか、診断ログで詳細を確認してください。"];
+    DownloadItemFailed => ["Could not download {}. Check your connection or open the diagnostic log for details.", "無法下載 {}。請檢查網路連線，或開啟診斷記錄查看詳細資料。", "无法下载 {}。请检查网络连接，或打开诊断日志查看详情。", "{} をダウンロードできませんでした。ネットワーク接続を確認するか、診断ログで詳細を確認してください。"];
     DictionaryPackRemoveFailed => ["Could not remove {}. Close apps using the folder and try again.", "無法移除 {}。請確認沒有其他程式正在使用該資料夾後再試。", "无法移除 {}。请确认没有其他程序正在使用该文件夹后重试。", "{} を削除できませんでした。フォルダーを使用中のアプリを閉じてからもう一度お試しください。"];
     OpenOnYouTube => ["Open on YouTube", "在 YouTube 開啟", "在 YouTube 打开", "YouTube で開く"];
     OpenOnX => ["Open on X", "在 X 開啟", "在 X 打开", "X で開く"];
@@ -303,7 +303,6 @@ messages! {
     DownloadQuickJs => ["Download QuickJS", "下載 QuickJS", "下载 QuickJS", "QuickJS をダウンロード"];
     Update => ["Update", "更新", "更新", "更新"];
     ToolDownloadFailed => ["Download failed", "下載失敗", "下载失败", "ダウンロード失敗"];
-    ToolFailed => ["Could not download {}. Check your connection or open the diagnostic log for details.", "無法下載 {}。請檢查網路連線，或開啟診斷記錄查看詳細資料。", "无法下载 {}。请检查网络连接，或打开诊断日志查看详情。", "{} をダウンロードできませんでした。ネットワーク接続を確認するか、診断ログで詳細を確認してください。"];
     LoadingHistory => ["Loading transcripts…", "正在讀取歷史逐字稿…", "正在读取历史逐字稿…", "履歴を読み込み中…"];
     Opening => ["Opening…", "正在開啟…", "正在打开…", "開いています…"];
     Deleting => ["Deleting…", "正在刪除…", "正在删除…", "削除中…"];
