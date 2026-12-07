@@ -112,6 +112,7 @@ impl UrlInput {
         self.anchor = end;
         self.cursor = end;
         self.marked = None;
+        self.layout = None;
         start..end
     }
 
@@ -211,8 +212,25 @@ impl UrlInput {
         text.len()
     }
 
+    fn clamp_char_boundary(text: &str, index: usize) -> usize {
+        let mut bounded = index.min(text.len());
+        while bounded > 0 && !text.is_char_boundary(bounded) {
+            bounded -= 1;
+        }
+        bounded
+    }
+
+    fn bytes_in(text: &str, range: Range<usize>) -> Range<usize> {
+        let (start, end) = if range.start <= range.end {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+        Self::byte_offset(text, start)..Self::byte_offset(text, end)
+    }
+
     fn bytes(&self, range: Range<usize>) -> Range<usize> {
-        Self::byte_offset(&self.text, range.start)..Self::byte_offset(&self.text, range.end)
+        Self::bytes_in(&self.text, range)
     }
 
     fn edit_range(&self, utf16: Option<Range<usize>>) -> Range<usize> {
@@ -319,7 +337,9 @@ impl EntityInputHandler for UrlInput {
         if self.text.is_empty() {
             return Some(0);
         }
-        Some(self.utf16(line.closest_index_for_x(position.x - bounds.left())))
+        let byte_index =
+            Self::clamp_char_boundary(&self.text, line.closest_index_for_x(position.x - bounds.left()));
+        Some(self.utf16(byte_index))
     }
 }
 
@@ -351,11 +371,15 @@ impl Render for UrlInput {
                 MouseButton::Left,
                 cx.listener(|input, event: &MouseDownEvent, window, cx| {
                     input.focus(window);
+                    input.marked = None;
                     if let Some((line, bounds)) = &input.layout {
                         input.cursor = if input.text.is_empty() {
                             0
                         } else {
-                            line.closest_index_for_x(event.position.x - bounds.left())
+                            Self::clamp_char_boundary(
+                                &input.text,
+                                line.closest_index_for_x(event.position.x - bounds.left()),
+                            )
                         };
                         if !event.modifiers.shift {
                             input.anchor = input.cursor;
@@ -422,5 +446,29 @@ impl Render for UrlInput {
                 .w_full()
                 .h(self.height),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UrlInput;
+
+    #[test]
+    fn normalizes_inverted_and_out_of_bounds_utf16_ranges() {
+        let text = "a中😀b";
+        let reversed = UrlInput::bytes_in(text, 4..1);
+        assert_eq!(&text[reversed], "中😀");
+        let past_end = UrlInput::bytes_in(text, 99..2);
+        assert_eq!(&text[past_end], "😀b");
+    }
+
+    #[test]
+    fn clamps_indices_to_valid_utf8_boundaries() {
+        let text = "中a";
+        assert_eq!(UrlInput::clamp_char_boundary(text, 0), 0);
+        assert_eq!(UrlInput::clamp_char_boundary(text, 1), 0);
+        assert_eq!(UrlInput::clamp_char_boundary(text, 2), 0);
+        assert_eq!(UrlInput::clamp_char_boundary(text, 3), 3);
+        assert_eq!(UrlInput::clamp_char_boundary(text, 99), 4);
     }
 }
