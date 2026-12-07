@@ -45,10 +45,22 @@ impl Render for Workspace {
         let show_import = self.shows_import_page();
         let show_vocabulary = self.vocabulary_open && !show_import;
         let compact = show_vocabulary && window.viewport_size().width < px(1030.);
+        let content_width = (f32::from(window.viewport_size().width)
+            - sidebar::sidebar_width(compact)
+            - if show_vocabulary {
+                vocabulary::panel_width(compact)
+            } else {
+                0.
+            }
+            - document::DOCUMENT_PADDING_X * 2.)
+            .max(200.);
         let content = match self.transcript.as_ref().filter(|_| !show_import) {
             Some(document) => self.document(
                 document,
-                compact && window.viewport_size().width < px(865.),
+                document::DocumentLayout {
+                    content_width,
+                    stack_player: compact && window.viewport_size().width < px(865.),
+                },
                 window,
                 cx,
             ),
@@ -80,21 +92,6 @@ impl Render for Workspace {
             .text_size(px(14.))
             .when(!show_import, |workspace| {
                 workspace.child(self.word_gesture_events(cx))
-            })
-            .when(self.video_resize.is_some(), |workspace| {
-                workspace
-                    .cursor(CursorStyle::ResizeUpDown)
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
-                        view.update_video_resize(event.position.y, window, cx);
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|view, _, _, cx| view.finish_video_resize(cx)),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|view, _, _, cx| view.finish_video_resize(cx)),
-                    )
             })
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {

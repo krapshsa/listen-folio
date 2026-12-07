@@ -9,7 +9,7 @@ use async_channel::Sender;
 use document::Document;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Image, ImageFormat, ListAlignment, ListState, Pixels,
-    Point, RenderImage, ScrollHandle, Task, Window, px,
+    Point, RenderImage, ScrollHandle, Size, Task, Window, px, size,
 };
 use history::Entry;
 use listenfolio_transcription::{
@@ -34,17 +34,71 @@ mod vocabulary;
 
 pub(crate) use ui::bind_keys;
 
-const DEFAULT_VIDEO_HEIGHT: f32 = 240.;
+const DOCUMENT_CHROME_HEIGHT: f32 = 232.;
+const TERMINAL_PANEL_HEIGHT: f32 = 194.;
+const MIN_TRANSCRIPT_HEIGHT: f32 = 170.;
 const MIN_VIDEO_HEIGHT: f32 = 120.;
-const MAX_VIDEO_HEIGHT: f32 = 560.;
+const SMALL_VIDEO_RATIO: f32 = 0.35;
+const SMALL_VIDEO_MIN: f32 = 180.;
+const SMALL_VIDEO_MAX: f32 = 260.;
+const MEDIUM_VIDEO_RATIO: f32 = 0.50;
+const MEDIUM_VIDEO_MIN: f32 = 240.;
+const MEDIUM_VIDEO_MAX: f32 = 380.;
+const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
 const TERMINAL_COALESCE_INTERVAL: Duration = Duration::from_millis(80);
 
-#[derive(Clone, Copy)]
-struct VideoResize {
-    start_y: Pixels,
-    start_height: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VideoSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl VideoSize {
+    pub(super) const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    const fn as_config(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    fn from_config(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+
+    const fn quality(self) -> video::Quality {
+        match self {
+            Self::Small | Self::Medium => video::Quality::Compact,
+            Self::Large => video::Quality::Large,
+        }
+    }
+
+    pub(super) const fn label(self) -> Text {
+        match self {
+            Self::Small => Text::VideoSizeSmall,
+            Self::Medium => Text::VideoSizeMedium,
+            Self::Large => Text::VideoSizeLarge,
+        }
+    }
+
+    pub(super) const fn tooltip(self) -> Text {
+        match self {
+            Self::Small => Text::VideoSizeSmallTip,
+            Self::Medium => Text::VideoSizeMediumTip,
+            Self::Large => Text::VideoSizeLargeTip,
+        }
+    }
 }
 
 enum Model {
@@ -336,8 +390,7 @@ pub struct Workspace {
     video_decoder: Option<video::Decoder>,
     video_frame: Option<Arc<RenderImage>>,
     video_error: Option<Text>,
-    video_height: f32,
-    video_resize: Option<VideoResize>,
+    video_size: VideoSize,
     position: Duration,
     playing: bool,
     active_word: Option<(usize, usize)>,
@@ -611,8 +664,7 @@ impl Workspace {
             video_decoder: None,
             video_frame: None,
             video_error: None,
-            video_height: load_video_height(),
-            video_resize: None,
+            video_size: load_video_size(),
             position: Duration::ZERO,
             playing: false,
             active_word: None,
@@ -943,7 +995,6 @@ impl Workspace {
         self.video_decoder = None;
         self.clear_video_frame(cx);
         self.video_error = None;
-        self.video_resize = None;
         self.audio = None;
         self.playing = false;
         self.position = Duration::ZERO;
@@ -1243,7 +1294,10 @@ impl Workspace {
     fn active_tick_interval(&self) -> Option<Duration> {
         ActivityState {
             playing: self.playing,
-            waiting_for_video_frame: self.video_decoder.is_some() && self.video_frame.is_none(),
+            waiting_for_video_frame: self
+                .video_decoder
+                .as_ref()
+                .is_some_and(video::Decoder::waiting_for_first_frame),
             recognizing: self
                 .transcribing
                 .as_ref()
@@ -1773,12 +1827,19 @@ impl Workspace {
     }
 
     fn start_video(&mut self, at: Duration, cx: &mut Context<Self>) {
-        self.video_decoder = None;
         self.clear_video_frame(cx);
+        self.spawn_video_decoder(at, cx);
+    }
+
+    fn switch_video_quality(&mut self, at: Duration, cx: &mut Context<Self>) {
+        self.spawn_video_decoder(at, cx);
+    }
+
+    fn spawn_video_decoder(&mut self, at: Duration, cx: &mut Context<Self>) {
+        self.video_decoder = None;
         self.video_error = None;
-        self.video_resize = None;
         if let Some(path) = self.audio.as_ref().and_then(|audio| audio.video.as_deref()) {
-            match video::Decoder::start(path, at) {
+            match video::Decoder::start(path, at, self.video_size.quality()) {
                 Ok(decoder) => self.video_decoder = Some(decoder),
                 Err(error) => self.video_failed(&error),
             }
@@ -2232,53 +2293,92 @@ impl Workspace {
         )
     }
 
-    fn clamped_video_height(&self, window: &Window) -> f32 {
-        self.video_height
-            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window))
-    }
-
-    fn begin_video_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
-        self.video_resize = Some(VideoResize {
-            start_y: y,
-            start_height: self.clamped_video_height(window),
-        });
-        cx.notify();
-    }
-
-    fn update_video_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.video_resize else {
+    fn set_video_size(
+        &mut self,
+        size: VideoSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.video_size == size {
             return;
-        };
-        let next = (drag.start_height + f32::from(y - drag.start_y))
-            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window));
-        if (next - self.video_height).abs() >= 0.5 {
-            self.video_height = next;
-            cx.notify();
         }
-    }
-
-    fn finish_video_resize(&mut self, cx: &mut Context<Self>) {
-        if self.video_resize.take().is_some() {
-            persist_video_height(self.video_height);
-            cx.notify();
+        let previous = self.video_size;
+        self.video_size = size;
+        persist_video_size(size);
+        if (previous == VideoSize::Large) != (size == VideoSize::Large) {
+            self.dismiss_video_layout_overlays(previous == VideoSize::Large, window, cx);
         }
-    }
-
-    fn step_video_height(&mut self, delta: f32, window: &Window, cx: &mut Context<Self>) {
-        let next = (self.clamped_video_height(window) + delta)
-            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window));
-        if (next - self.video_height).abs() >= 0.5 {
-            self.video_height = next;
-            persist_video_height(self.video_height);
-            cx.notify();
-        }
-    }
-
-    fn reset_video_height(&mut self, cx: &mut Context<Self>) {
-        self.video_resize = None;
-        self.video_height = DEFAULT_VIDEO_HEIGHT;
-        persist_video_height(self.video_height);
+        self.sync_video_quality(cx);
         cx.notify();
+    }
+
+    fn dismiss_video_layout_overlays(
+        &mut self,
+        leaving_large: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.word_menu = None;
+        self.word_gesture = None;
+        if self.editing_word.is_some() && !self.saving_document {
+            self.cancel_word_edit(window, cx);
+        }
+        if leaving_large
+            && self.follow
+            && let Some((row, _)) = self.active_word
+        {
+            self.list.scroll_to_reveal_item(row);
+        }
+    }
+
+    fn sync_video_quality(&mut self, cx: &mut Context<Self>) {
+        let has_video = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.video.is_some());
+        if !has_video
+            || self
+                .video_decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.quality() == self.video_size.quality())
+        {
+            return;
+        }
+        let at = self
+            .playback_duration()
+            .filter(|duration| !duration.is_zero())
+            .map_or(self.position, |duration| {
+                self.position
+                    .min(duration.saturating_sub(Duration::from_millis(100)))
+            });
+        self.switch_video_quality(at, cx);
+    }
+
+    fn inline_video_size(&self, content_width: f32, window: &Window) -> Size<Pixels> {
+        let terminal = if self.terminal {
+            TERMINAL_PANEL_HEIGHT
+        } else {
+            0.
+        };
+        let available_height =
+            (f32::from(window.viewport_size().height) - DOCUMENT_CHROME_HEIGHT - terminal).max(200.);
+        let max_with_transcript = (available_height - MIN_TRANSCRIPT_HEIGHT).max(150.);
+        let desired_height = match self.video_size {
+            VideoSize::Small => {
+                (available_height * SMALL_VIDEO_RATIO).clamp(SMALL_VIDEO_MIN, SMALL_VIDEO_MAX)
+            }
+            VideoSize::Medium => {
+                (available_height * MEDIUM_VIDEO_RATIO).clamp(MEDIUM_VIDEO_MIN, MEDIUM_VIDEO_MAX)
+            }
+            VideoSize::Large => available_height,
+        };
+        let aspect_max_height = (content_width / VIDEO_ASPECT_RATIO).max(MIN_VIDEO_HEIGHT);
+        let height = desired_height
+            .min(max_with_transcript)
+            .min(aspect_max_height)
+            .max(MIN_VIDEO_HEIGHT);
+        let width = (height * VIDEO_ASPECT_RATIO).min(content_width);
+        size(px(width.round()), px(height.round()))
     }
 }
 
@@ -2317,34 +2417,22 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-fn max_video_height(window: &Window) -> f32 {
-    (f32::from(window.viewport_size().height) - 320.).clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT)
-}
-
-fn parse_video_height(raw: &str) -> Option<f32> {
-    let height = raw.trim().parse::<f32>().ok()?;
-    height
-        .is_finite()
-        .then_some(height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT))
-}
-
-fn load_video_height() -> f32 {
+fn load_video_size() -> VideoSize {
     let saved = crate::app_dirs::config_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("video_height")));
+        .and_then(|dir| std::fs::read_to_string(dir.join("video_size")));
     match saved {
-        Ok(raw) => parse_video_height(&raw).unwrap_or(DEFAULT_VIDEO_HEIGHT),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_VIDEO_HEIGHT,
+        Ok(raw) => VideoSize::from_config(&raw).unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => VideoSize::default(),
         Err(error) => {
-            log::warn!(target: "外觀", "無法讀取影片高度設定：{error}");
-            DEFAULT_VIDEO_HEIGHT
+            log::warn!(target: "外觀", "無法讀取影片大小設定：{error}");
+            VideoSize::default()
         }
     }
 }
 
-fn persist_video_height(height: f32) {
-    let text = format!("{:.0}", height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT));
-    if let Err(error) = crate::app_dirs::write_config("video_height", &text) {
-        log::warn!(target: "外觀", "無法儲存影片高度設定：{error}");
+fn persist_video_size(size: VideoSize) {
+    if let Err(error) = crate::app_dirs::write_config("video_size", size.as_config()) {
+        log::warn!(target: "外觀", "無法儲存影片大小設定：{error}");
     }
 }
 
@@ -2363,12 +2451,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_clamps_saved_video_height() {
-        assert_eq!(parse_video_height("320\n"), Some(320.));
-        assert_eq!(parse_video_height("40"), Some(MIN_VIDEO_HEIGHT));
-        assert_eq!(parse_video_height("2000"), Some(MAX_VIDEO_HEIGHT));
-        assert_eq!(parse_video_height("NaN"), None);
-        assert_eq!(parse_video_height("invalid"), None);
+    fn parses_saved_video_size_presets() {
+        assert_eq!(VideoSize::from_config("small\n"), Some(VideoSize::Small));
+        assert_eq!(VideoSize::from_config("medium"), Some(VideoSize::Medium));
+        assert_eq!(VideoSize::from_config("large "), Some(VideoSize::Large));
+        assert_eq!(VideoSize::from_config("invalid"), None);
     }
 
     #[test]

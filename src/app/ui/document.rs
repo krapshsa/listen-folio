@@ -1,6 +1,6 @@
 use super::{Palette, button, error_banner, outline_button, progress, text_tooltip, timestamp};
 use crate::app::{
-    Document, ExportFormat, HistoryRename, RenameLocation, RenameState, Workspace,
+    Document, ExportFormat, HistoryRename, RenameLocation, RenameState, VideoSize, Workspace,
     history::{DOCUMENT_TITLE_LINE_HEIGHT, Entry},
 };
 use crate::i18n::Text;
@@ -12,15 +12,21 @@ mod radial;
 mod row;
 
 pub(in crate::app) use radial::{WordCopyBubble, WordGesture};
-use row::TranscriptRow;
+use row::{SubtitleOverlay, TranscriptRow};
 
 const SOURCE_LINK_GROUP: &str = "source-link";
+
+#[derive(Clone, Copy)]
+pub(super) struct DocumentLayout {
+    pub(super) content_width: f32,
+    pub(super) stack_player: bool,
+}
 
 impl Workspace {
     pub(super) fn document(
         &self,
         document: &Arc<Document>,
-        stack_player: bool,
+        layout: DocumentLayout,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -76,6 +82,7 @@ impl Workspace {
                             .items_center()
                             .gap_3()
                             .child(self.document_title_heading(cx))
+                            .when(self.has_video(), |row| row.child(self.video_size_control(cx)))
                             .child(self.export_menu(cx))
                             .into_any_element(),
                     })
@@ -129,61 +136,77 @@ impl Workspace {
                         )
                     }),
             )
-            .when(self.has_video(), |page| {
-                page.child(
-                    document_width()
-                        .flex_shrink_0()
-                        .h(px(self.clamped_video_height(window)))
-                        .min_h_0()
-                        .child(self.video_surface()),
-                )
-                .child(self.video_resize_handle(cx))
-            })
-            .when(transcript.segments.is_empty(), |page| {
+            .when(self.is_large_video(), |page| {
                 page.child(
                     document_width()
                         .flex_1()
-                        .py_6()
-                        .when(!self.has_video(), |row| {
-                            row.border_t_1().border_color(rgb(palette.line))
+                        .min_h_0()
+                        .pb_4()
+                        .child(self.large_video_surface(document, cx)),
+                )
+            })
+            .when(!self.is_large_video(), |page| {
+                page.when(self.has_video(), |page| {
+                    let bounds = self.inline_video_size(layout.content_width, window);
+                    page.child(
+                        document_width()
+                            .flex_shrink_0()
+                            .pb_4()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(bounds.width)
+                                    .h(bounds.height)
+                                    .min_h_0()
+                                    .child(self.video_surface()),
+                            ),
+                    )
+                })
+                .when(transcript.segments.is_empty(), |page| {
+                    page.child(
+                        document_width()
+                            .flex_1()
+                            .py_6()
+                            .border_t_1()
+                            .border_color(rgb(palette.line))
+                            .text_color(rgb(palette.muted))
+                            .child(self.locale.text(Text::NoSpeech)),
+                    )
+                })
+                .when(!transcript.segments.is_empty(), |page| {
+                    page.child(
+                        list(self.list.clone(), move |row, _, cx| {
+                            let active_column = active
+                                .filter(|(active_row, _)| *active_row == row)
+                                .map(|(_, column)| column);
+                            TranscriptRow {
+                                document: Arc::clone(&rows),
+                                workspace: entity.clone(),
+                                palette,
+                                row,
+                                show_top_border: true,
+                            }
+                            .render(
+                                active_column,
+                                cx,
+                                editing.filter(|edit| edit.row == row).map(|word| {
+                                    row::InlineWordEdit {
+                                        word,
+                                        input: word_input.clone(),
+                                        focus: word_edit_focus.clone(),
+                                    }
+                                }),
+                            )
+                            .into_any_element()
                         })
-                        .text_color(rgb(palette.muted))
-                        .child(self.locale.text(Text::NoSpeech)),
-                )
+                        .with_sizing_behavior(ListSizingBehavior::Auto)
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                })
             })
-            .when(!transcript.segments.is_empty(), |page| {
-                let has_video = self.has_video();
-                page.child(
-                    list(self.list.clone(), move |row, _, cx| {
-                        let active_column = active
-                            .filter(|(active_row, _)| *active_row == row)
-                            .map(|(_, column)| column);
-                        TranscriptRow {
-                            document: Arc::clone(&rows),
-                            workspace: entity.clone(),
-                            palette,
-                            row,
-                            show_top_border: row > 0 || !has_video,
-                        }
-                        .render(
-                            active_column,
-                            cx,
-                            editing.filter(|edit| edit.row == row).map(|word| {
-                                row::InlineWordEdit {
-                                    word,
-                                    input: word_input.clone(),
-                                    focus: word_edit_focus.clone(),
-                                }
-                            }),
-                        )
-                        .into_any_element()
-                    })
-                    .with_sizing_behavior(ListSizingBehavior::Auto)
-                    .flex_1()
-                    .min_h_0(),
-                )
-            })
-            .child(self.player_bar(stack_player, cx))
+            .child(self.player_bar(layout.stack_player, cx))
             .children(self.word_radial(window, cx))
             .children(self.word_copy_bubble(window))
     }
@@ -521,70 +544,64 @@ impl Workspace {
             })
     }
 
-    fn video_resize_handle(&self, cx: &Context<Self>) -> Stateful<Div> {
+    fn video_size_control(&self, cx: &Context<Self>) -> Div {
         let palette = self.theme.palette();
-        let dragging = self.video_resize.is_some();
-        let line_color = rgb(if dragging {
-            palette.outline
-        } else {
-            palette.line
-        });
-        let grip_color = if dragging {
-            Hsla::from(rgb(palette.muted))
-        } else {
-            Hsla::from(rgb(palette.muted)).opacity(0.35)
-        };
-        document_width()
-            .id("video-resize-handle")
-            .group("video-divider")
+        div()
+            .h(px(33.))
+            .p(px(2.))
             .flex_shrink_0()
-            .h(px(14.))
             .flex()
             .items_center()
-            .cursor(CursorStyle::ResizeUpDown)
+            .gap(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.line))
+            .bg(rgb(palette.panel))
+            .children(
+                VideoSize::ALL
+                    .into_iter()
+                    .map(|size| self.video_size_segment(size, cx)),
+            )
+    }
+
+    fn video_size_segment(&self, size: VideoSize, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let active = self.video_size == size;
+        let label = self.locale.text(size.label());
+        let tip = self.locale.text(size.tooltip());
+        div()
+            .id(("video-size", size as usize))
+            .h_full()
+            .px(px(10.))
+            .rounded(px(4.))
+            .cursor_default()
             .tab_index(0)
-            .focus(move |style| style.bg(rgb(palette.hover)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 2 {
-                        view.reset_video_height(cx);
-                    } else {
-                        view.begin_video_resize(event.position.y, window, cx);
-                    }
-                }),
-            )
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                let delta = match event.keystroke.key.as_str() {
-                    "up" => -20.,
-                    "down" => 20.,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                view.step_video_height(delta, window, cx);
+            .border_1()
+            .border_color(if active {
+                rgb(palette.line).into()
+            } else {
+                transparent_black()
+            })
+            .focus(move |style| style.border_color(rgb(palette.muted)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.5))
+            .tooltip(move |_, cx| text_tooltip(tip.into(), palette, cx))
+            .when(active, |tab| {
+                tab.bg(rgb(palette.surface))
+                    .text_color(rgb(palette.ink))
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!active, |tab| {
+                tab.text_color(rgb(palette.muted)).hover(move |style| {
+                    style.bg(rgb(palette.hover)).text_color(rgb(palette.ink))
+                })
+            })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.set_video_size(size, window, cx);
             }))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(1.))
-                    .bg(line_color)
-                    .group_hover("video-divider", move |style| style.bg(rgb(palette.outline)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(36.))
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(grip_color)
-                            .group_hover("video-divider", move |style| {
-                                style.bg(rgb(palette.muted))
-                            }),
-                    ),
-            )
+            .child(label)
     }
 
     fn has_video(&self) -> bool {
@@ -593,9 +610,14 @@ impl Workspace {
             .is_some_and(|audio| audio.video.is_some())
     }
 
+    fn is_large_video(&self) -> bool {
+        self.has_video() && self.video_size == VideoSize::Large
+    }
+
     fn video_surface(&self) -> Div {
         let palette = self.theme.palette();
         div()
+            .relative()
             .size_full()
             .min_h_0()
             .flex()
@@ -603,7 +625,7 @@ impl Workspace {
             .justify_center()
             .rounded_md()
             .overflow_hidden()
-            .bg(rgb(palette.panel))
+            .bg(rgb(palette.video_stage))
             .child(match (&self.video_frame, &self.video_error) {
                 (Some(frame), None) => img(Arc::clone(frame))
                     .size_full()
@@ -612,11 +634,65 @@ impl Workspace {
                 (_, error) => div()
                     .px_3()
                     .text_size(px(13.))
-                    .text_color(rgb(palette.muted))
+                    .text_color(Hsla::from(rgb(palette.caption_ink)).opacity(0.72))
                     .text_center()
                     .child(self.locale.text(error.unwrap_or(Text::LoadingVideo)))
                     .into_any_element(),
             })
+    }
+
+    fn large_video_surface(&self, document: &Arc<Document>, cx: &Context<Self>) -> Div {
+        self.video_surface()
+            .children(self.video_subtitle_overlay(document, cx))
+    }
+
+    fn video_subtitle_overlay(
+        &self,
+        document: &Arc<Document>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let cue = self
+            .editing_word
+            .and_then(|edit| document.cue_for_word(edit.row, edit.column))
+            .or_else(|| document.cue_at(self.position))?
+            .clone();
+        let palette = self.theme.palette();
+        let editing = self
+            .editing_word
+            .filter(|edit| edit.row == cue.row && cue.range_for_column(edit.column).is_some())
+            .map(|word| row::InlineWordEdit {
+                word,
+                input: self.word_input.clone(),
+                focus: self.word_edit_focus.clone(),
+            });
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_4()
+                .px_5()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("video-subtitle-overlay")
+                        .max_w(px(760.))
+                        .px_4()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(Hsla::from(rgb(palette.caption_backdrop)).opacity(0.80))
+                        .child(
+                            SubtitleOverlay {
+                                document: Arc::clone(document),
+                                workspace: cx.weak_entity(),
+                                palette,
+                                cue,
+                            }
+                            .render(self.active_word, editing, &self.vocabulary),
+                        ),
+                ),
+        )
     }
 
     fn player_bar(&self, stack: bool, cx: &Context<Self>) -> Div {
@@ -658,7 +734,7 @@ impl Workspace {
             .min_w_0()
             .items_center()
             .gap_3()
-            .when(self.transcript.is_some(), |timeline| {
+            .when(self.transcript.is_some() && !self.is_large_video(), |timeline| {
                 timeline.child(self.follow_toggle(cx))
             })
             .child(self.seek_bar(playable_duration, ratio, cx))
@@ -928,6 +1004,8 @@ fn link_icon(color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+pub(super) const DOCUMENT_PADDING_X: f32 = 24.;
+
 fn document_width() -> Div {
-    div().w_full().px_6()
+    div().w_full().px(px(DOCUMENT_PADDING_X))
 }

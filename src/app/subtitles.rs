@@ -1,4 +1,4 @@
-use super::Document;
+use super::document::{Document, next_cue_len};
 use crate::i18n::Text;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -106,13 +106,7 @@ fn srt(transcript: &listenfolio_transcription::transcript::Transcript) -> String
     for segment in &transcript.segments {
         let mut words = segment.words.as_slice();
         while let Some(first) = words.first() {
-            let count = words
-                .windows(2)
-                .position(|pair| {
-                    pair[1].start.saturating_sub(first.start) >= Duration::from_secs(6)
-                        || pair[1].start.saturating_sub(pair[0].end) >= Duration::from_millis(900)
-                })
-                .map_or(words.len(), |index| index + 1);
+            let count = next_cue_len(words);
             let (cue, remaining) = words.split_at(count);
             words = remaining;
             let end = cue[count - 1]

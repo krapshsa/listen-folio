@@ -220,6 +220,12 @@ messages! {
     ExportPlain => ["Export text (TXT)…", "匯出文字（TXT）…", "导出文本（TXT）…", "テキストをエクスポート（TXT）…"];
     ExportSubtitles => ["Export subtitles (SRT)…", "匯出字幕（SRT）…", "导出字幕（SRT）…", "字幕をエクスポート（SRT）…"];
     LoadingVideo => ["Loading video…", "正在載入影片…", "正在加载视频…", "動画を読み込み中…"];
+    VideoSizeSmall => ["Small", "小", "小", "小"];
+    VideoSizeMedium => ["Medium", "中", "中", "中"];
+    VideoSizeLarge => ["Large", "大", "大", "大"];
+    VideoSizeSmallTip => ["Compact video with transcript", "較小影片與逐字稿", "较小视频与逐字稿", "小さめの動画と文字起こし"];
+    VideoSizeMediumTip => ["Balanced video and transcript", "適中影片與逐字稿", "适中视频与逐字稿", "標準サイズの動画と文字起こし"];
+    VideoSizeLargeTip => ["Full-area video with subtitle overlay", "佔滿視窗並於下方顯示同步字幕", "占满窗口并在下方显示同步字幕", "画面いっぱいの動画と同期字幕"];
     Pause => ["Pause", "暫停", "暂停", "一時停止"];
     Play => ["Play", "播放", "播放", "再生"];
     PlayFromStart => ["Play from start", "從頭播放", "从头播放", "最初から再生"];

@@ -28,6 +28,13 @@ pub(super) struct Palette {
     pub primary_hover: u32,
     pub youtube_red: u32,
     pub youtube_play: u32,
+    pub video_stage: u32,
+    pub caption_backdrop: u32,
+    pub caption_ink: u32,
+    pub caption_highlight_bg: u32,
+    pub caption_highlight_ink: u32,
+    pub caption_review: u32,
+    pub caption_vocabulary_number: u32,
 }
 
 impl Theme {
@@ -90,6 +97,13 @@ impl Theme {
                 primary_hover: 0x404040,
                 youtube_red: 0xff0033,
                 youtube_play: 0xffffff,
+                video_stage: 0x0e0e10,
+                caption_backdrop: 0x101012,
+                caption_ink: 0xf5f5f5,
+                caption_highlight_bg: 0xffffff,
+                caption_highlight_ink: 0x161616,
+                caption_review: 0xf0c14b,
+                caption_vocabulary_number: 0x94bdf2,
             },
             Self::Dark => Palette {
                 ink: 0xe9e9e9,
@@ -111,6 +125,13 @@ impl Theme {
                 primary_hover: 0xcdcdcd,
                 youtube_red: 0xff0033,
                 youtube_play: 0xffffff,
+                video_stage: 0x0b0b0c,
+                caption_backdrop: 0x101012,
+                caption_ink: 0xf5f5f5,
+                caption_highlight_bg: 0xffffff,
+                caption_highlight_ink: 0x161616,
+                caption_review: 0xf0c14b,
+                caption_vocabulary_number: 0x94bdf2,
             },
         }
     }

@@ -1,5 +1,11 @@
 use super::{document_width, timestamp};
-use crate::app::{Document, WordEdit, WordMenu, Workspace, text_input::TextInput, theme::Palette};
+use crate::app::{
+    Document, WordEdit, WordMenu, Workspace,
+    document::{SubtitleCue, column_at},
+    text_input::TextInput,
+    theme::Palette,
+    vocabulary::Card as VocabularyCard,
+};
 use gpui::{prelude::*, *};
 use std::{ops::Range, sync::Arc, time::Duration};
 
@@ -9,6 +15,37 @@ pub(super) struct TranscriptRow {
     pub palette: Palette,
     pub row: usize,
     pub show_top_border: bool,
+}
+
+pub(super) struct SubtitleOverlay {
+    pub document: Arc<Document>,
+    pub workspace: WeakEntity<Workspace>,
+    pub palette: Palette,
+    pub cue: SubtitleCue,
+}
+
+#[derive(Clone, Copy)]
+struct WordTextStyle {
+    text_size: Pixels,
+    line_height: Pixels,
+    text_color: Option<u32>,
+    highlight_ink: u32,
+    highlight_bg: u32,
+    review_color: u32,
+    vocabulary_number: u32,
+}
+
+struct InteractiveWordText {
+    id: ElementId,
+    document: Arc<Document>,
+    workspace: WeakEntity<Workspace>,
+    palette: Palette,
+    row: usize,
+    column_offset: usize,
+    text: SharedString,
+    word_ranges: Arc<[Range<usize>]>,
+    marks: Vec<(Range<usize>, usize)>,
+    style: WordTextStyle,
 }
 
 pub(super) struct InlineWordEdit {
@@ -34,6 +71,8 @@ impl InlineWordEdit {
             .border_1()
             .border_color(rgb(palette.outline))
             .bg(rgb(palette.surface))
+            .text_size(px(14.))
+            .text_color(rgb(palette.ink))
             .occlude()
             .on_mouse_down_out(move |_, window, cx| {
                 let _ = workspace.update(cx, |view, cx| {
@@ -98,44 +137,163 @@ impl TranscriptRow {
         editing: Option<InlineWordEdit>,
         cx: &App,
     ) -> Stateful<Div> {
-        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
-            return div().id(("paragraph", self.row));
+        let (text, word_ranges) = {
+            let Some(paragraph) = self.document.paragraphs.get(self.row) else {
+                return div().id(("paragraph", self.row));
+            };
+            (
+                paragraph.text.clone(),
+                Arc::from(paragraph.word_ranges.as_slice()),
+            )
         };
+        let marks = self
+            .workspace
+            .read_with(cx, |view, _| {
+                lookup_marks_for(&view.vocabulary, self.row, 0, &word_ranges)
+            })
+            .unwrap_or_default();
+        InteractiveWordText {
+            id: ("paragraph", self.row).into(),
+            document: self.document,
+            workspace: self.workspace,
+            palette: self.palette,
+            row: self.row,
+            column_offset: 0,
+            text,
+            word_ranges,
+            marks,
+            style: WordTextStyle {
+                text_size: px(16.),
+                line_height: px(26.),
+                text_color: None,
+                highlight_ink: self.palette.ink,
+                highlight_bg: self.palette.highlight,
+                review_color: self.palette.review,
+                vocabulary_number: self.palette.vocabulary_number,
+            },
+        }
+        .render(active_column, editing)
+        .flex_1()
+        .min_w_0()
+    }
+}
+
+impl SubtitleOverlay {
+    pub fn render(
+        self,
+        active_word: Option<(usize, usize)>,
+        editing: Option<InlineWordEdit>,
+        vocabulary: &[VocabularyCard],
+    ) -> Stateful<Div> {
+        let active_column = active_word
+            .filter(|(row, _)| *row == self.cue.row)
+            .map(|(_, column)| column);
+        let word_ranges: Arc<[Range<usize>]> = Arc::from(self.cue.word_ranges.as_slice());
+        let marks = lookup_marks_for(
+            vocabulary,
+            self.cue.row,
+            self.cue.column_offset,
+            &word_ranges,
+        );
+        InteractiveWordText {
+            id: "subtitle-cue".into(),
+            document: self.document,
+            workspace: self.workspace,
+            palette: self.palette,
+            row: self.cue.row,
+            column_offset: self.cue.column_offset,
+            text: self.cue.text,
+            word_ranges,
+            marks,
+            style: WordTextStyle {
+                text_size: px(18.),
+                line_height: px(28.),
+                text_color: Some(self.palette.caption_ink),
+                highlight_ink: self.palette.caption_highlight_ink,
+                highlight_bg: self.palette.caption_highlight_bg,
+                review_color: self.palette.caption_review,
+                vocabulary_number: self.palette.caption_vocabulary_number,
+            },
+        }
+        .render(active_column, editing)
+    }
+}
+
+fn lookup_marks_for(
+    vocabulary: &[VocabularyCard],
+    row: usize,
+    column_offset: usize,
+    word_ranges: &[Range<usize>],
+) -> Vec<(Range<usize>, usize)> {
+    vocabulary
+        .iter()
+        .enumerate()
+        .filter_map(|(index, card)| {
+            let (card_row, column) = card.lookup.position();
+            if card_row != row {
+                return None;
+            }
+            column
+                .checked_sub(column_offset)
+                .and_then(|local| word_ranges.get(local))
+                .map(|range| (range.clone(), index + 1))
+        })
+        .collect()
+}
+
+impl InteractiveWordText {
+    fn range_for_column(&self, column: usize) -> Option<Range<usize>> {
+        column
+            .checked_sub(self.column_offset)
+            .and_then(|local| self.word_ranges.get(local).cloned())
+    }
+
+    fn render(
+        self,
+        active_column: Option<usize>,
+        editing: Option<InlineWordEdit>,
+    ) -> Stateful<Div> {
         let edited_column = editing.as_ref().map(|edit| edit.word.column);
         let highlight = active_column
             .filter(|column| Some(*column) != edited_column)
-            .and_then(|column| paragraph.word_ranges.get(column))
+            .and_then(|column| self.range_for_column(column))
             .map(|range| {
                 (
-                    range.clone(),
+                    range,
                     HighlightStyle {
-                        color: Some(rgb(self.palette.ink).into()),
-                        background_color: Some(rgb(self.palette.highlight).into()),
+                        color: Some(rgb(self.style.highlight_ink).into()),
+                        background_color: Some(rgb(self.style.highlight_bg).into()),
                         ..Default::default()
                     },
                 )
             });
-        let text = StyledText::new(paragraph.text.clone()).with_highlights(highlight);
-        let paragraph_text = paragraph.text.clone();
+        let text = StyledText::new(self.text.clone()).with_highlights(highlight);
+        let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
-        let marks = self.lookup_marks(cx);
+        let marks = self.marks;
         let edit_workspace = self.workspace.clone();
+        let style = self.style;
+        let palette = self.palette;
         let target = WordTarget {
             document: self.document,
             row: self.row,
+            column_offset: self.column_offset,
+            text: self.text,
+            word_ranges: self.word_ranges,
             layout: layout.clone(),
             workspace: self.workspace,
         };
         let left_target = target.clone();
         div()
-            .id(("paragraph", self.row))
+            .id(self.id)
             .relative()
-            .flex_1()
-            .min_w_0()
             .whitespace_normal()
-            .text_size(px(16.))
-            .line_height(px(26.))
+            .text_size(style.text_size)
+            .line_height(style.line_height)
+            .when_some(style.text_color, |element, color| {
+                element.text_color(rgb(color))
+            })
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 left_target.begin_gesture(event, cx);
@@ -147,57 +305,34 @@ impl TranscriptRow {
             .when(!review.is_empty(), |paragraph| {
                 paragraph.child(review_marks(
                     layout.clone(),
-                    paragraph_text.clone(),
+                    display_text.clone(),
                     review,
-                    self.palette.review,
+                    style.review_color,
                 ))
             })
             .when(!marks.is_empty(), |paragraph| {
                 paragraph.child(vocabulary_marks(
                     layout,
-                    paragraph_text,
+                    display_text,
                     marks,
-                    self.palette,
+                    style.vocabulary_number,
                 ))
             })
             .when_some(editing, |paragraph, edit| {
-                paragraph.child(edit.render(edit_workspace, self.palette))
+                paragraph.child(edit.render(edit_workspace, palette))
             })
-    }
-
-    fn lookup_marks(&self, cx: &App) -> Vec<(Range<usize>, usize)> {
-        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
-            return Vec::new();
-        };
-        let ranges = &paragraph.word_ranges;
-        self.workspace
-            .read_with(cx, |view, _| {
-                view.vocabulary
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, card)| {
-                        let (row, column) = card.lookup.position();
-                        if row != self.row {
-                            return None;
-                        }
-                        ranges.get(column).map(|range| (range.clone(), index + 1))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     fn review_ranges(&self) -> Vec<Range<usize>> {
-        let (Some(paragraph), Some(segment)) = (
-            self.document.paragraphs.get(self.row),
-            self.document.transcript.segments.get(self.row),
-        ) else {
+        let Some(segment) = self.document.transcript.segments.get(self.row) else {
             return Vec::new();
         };
-        paragraph
-            .word_ranges
+        let Some(words) = segment.words.get(self.column_offset..) else {
+            return Vec::new();
+        };
+        self.word_ranges
             .iter()
-            .zip(&segment.words)
+            .zip(words)
             .filter(|(_, word)| word.needs_review())
             .map(|(range, _)| range.clone())
             .collect()
@@ -209,13 +344,22 @@ struct WordTarget {
     document: Arc<Document>,
     workspace: WeakEntity<Workspace>,
     row: usize,
+    column_offset: usize,
+    text: SharedString,
+    word_ranges: Arc<[Range<usize>]>,
     layout: TextLayout,
 }
 
 impl WordTarget {
     fn column_at(&self, position: Point<Pixels>) -> Option<usize> {
         let index = self.layout.index_for_position(position).ok()?;
-        self.document.paragraphs.get(self.row)?.column_at(index)
+        column_at(&self.word_ranges, self.column_offset, index)
+    }
+
+    fn range_for_column(&self, column: usize) -> Option<Range<usize>> {
+        column
+            .checked_sub(self.column_offset)
+            .and_then(|local| self.word_ranges.get(local).cloned())
     }
 
     fn is_current(&self, view: &Workspace) -> bool {
@@ -249,15 +393,10 @@ impl WordTarget {
     }
 
     fn word_anchor(&self, column: usize, fallback: Point<Pixels>) -> Point<Pixels> {
-        let Some(paragraph) = self.document.paragraphs.get(self.row) else {
+        let Some(range) = self.range_for_column(column) else {
             return fallback;
         };
-        let Some(range) = paragraph.word_ranges.get(column).cloned() else {
-            return fallback;
-        };
-        let Some(first) =
-            first_visual_segment(&self.layout, paragraph.text.as_ref(), range)
-        else {
+        let Some(first) = first_visual_segment(&self.layout, self.text.as_ref(), range) else {
             return fallback;
         };
         let x = if first.end_x > first.start.x {
@@ -269,10 +408,9 @@ impl WordTarget {
     }
 
     fn edit_at(&self, column: usize) -> Option<WordEdit> {
-        let paragraph = self.document.paragraphs.get(self.row)?;
-        let range = paragraph.word_ranges.get(column)?.clone();
+        let range = self.range_for_column(column)?;
         let bounds = self.layout.bounds();
-        let segments = visual_segments(&self.layout, paragraph.text.as_ref(), range);
+        let segments = visual_segments(&self.layout, self.text.as_ref(), range);
         let first = segments.first()?;
         let width = if segments.len() == 1 {
             (first.end_x - first.start.x).abs() + px(12.)
@@ -430,7 +568,7 @@ fn vocabulary_marks(
     layout: TextLayout,
     text: SharedString,
     marks: Vec<(Range<usize>, usize)>,
-    palette: Palette,
+    color: u32,
 ) -> impl IntoElement {
     canvas(
         move |_, window, _| {
@@ -442,7 +580,7 @@ fn vocabulary_marks(
                     let run = TextRun {
                         len: label.len(),
                         font: font.clone(),
-                        color: rgb(palette.vocabulary_number).into(),
+                        color: rgb(color).into(),
                         background_color: None,
                         underline: None,
                         strikethrough: None,

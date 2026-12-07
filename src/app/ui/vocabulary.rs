@@ -9,6 +9,10 @@ use crate::app::{
 use crate::i18n::Text;
 use gpui::{prelude::*, *};
 
+pub(super) const fn panel_width(compact: bool) -> f32 {
+    if compact { 252. } else { 340. }
+}
+
 impl Workspace {
     pub(super) fn vocabulary_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.theme.palette();
@@ -64,7 +68,7 @@ impl Workspace {
         let primary_missing = self.primary_dictionary_missing();
         let primary_preparing = self.primary_dictionary_preparing();
         div()
-            .w(px(if compact { 252. } else { 340. }))
+            .w(px(panel_width(compact)))
             .h_full()
             .flex_shrink_0()
             .flex()

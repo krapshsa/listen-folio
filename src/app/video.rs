@@ -14,9 +14,29 @@ use std::{
     time::Duration,
 };
 
-const WIDTH: u32 = 480;
-const HEIGHT: u32 = 270;
 const FRAME_RATE: u32 = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Quality {
+    Compact,
+    Large,
+}
+
+impl Quality {
+    const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Compact => (640, 360),
+            Self::Large => (960, 540),
+        }
+    }
+
+    const fn threads(self) -> &'static str {
+        match self {
+            Self::Compact => "1",
+            Self::Large => "2",
+        }
+    }
+}
 
 pub(super) struct Decoder {
     child: Child,
@@ -24,10 +44,12 @@ pub(super) struct Decoder {
     frames: Receiver<Result<Arc<RenderImage>>>,
     start: Duration,
     next_frame: u32,
+    quality: Quality,
 }
 
 impl Decoder {
-    pub(super) fn start(path: &Path, start: Duration) -> Result<Self> {
+    pub(super) fn start(path: &Path, start: Duration, quality: Quality) -> Result<Self> {
+        let (width, height) = quality.dimensions();
         let mut child = Tool::Ffmpeg
             .command()?
             .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe"])
@@ -37,9 +59,17 @@ impl Decoder {
             .arg(std::path::absolute(path)?)
             .args(["-map", "0:V:0", "-an", "-sn", "-dn", "-vf"])
             .arg(format!(
-                "fps={FRAME_RATE}:start_time=0,scale=w='min({WIDTH},{HEIGHT}*dar)':h='min({HEIGHT},{WIDTH}/dar)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+                "fps={FRAME_RATE}:start_time=0,scale=w='min({width},{height}*dar)':h='min({height},{width}/dar)',setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
             ))
-            .args(["-threads", "1", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"])
+            .args([
+                "-threads",
+                quality.threads(),
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -53,16 +83,18 @@ impl Decoder {
             frames,
             start,
             next_frame: 0,
+            quality,
         };
         let mut stdout = stdout.context("無法取得影片畫面")?;
+        let frame_bytes = (width * height * 4) as usize;
         thread::Builder::new()
             .name("video-frames".into())
             .spawn(move || {
                 loop {
-                    let mut pixels = vec![0; (WIDTH * HEIGHT * 4) as usize];
+                    let mut pixels = vec![0; frame_bytes];
                     match stdout.read_exact(&mut pixels) {
                         Ok(()) => {
-                            let Some(buffer) = RgbaImage::from_raw(WIDTH, HEIGHT, pixels) else {
+                            let Some(buffer) = RgbaImage::from_raw(width, height, pixels) else {
                                 break;
                             };
                             // GPUI's RenderImage expects the bytes in BGRA order.
@@ -82,6 +114,14 @@ impl Decoder {
             })
             .context("無法啟動影片畫面讀取程序")?;
         Ok(decoder)
+    }
+
+    pub(super) const fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    pub(super) const fn waiting_for_first_frame(&self) -> bool {
+        self.next_frame == 0
     }
 
     pub(super) fn poll(&mut self, position: Duration) -> Result<PlaybackFrame> {
