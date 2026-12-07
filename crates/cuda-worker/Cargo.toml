@@ -1,0 +1,19 @@
+[package]
+name = "listenfolio-cuda"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+cuda = ["whisper-rs/cuda", "whisper-rs/raw-api"]
+
+[[bin]]
+name = "listenfolio-cuda"
+path = "src/main.rs"
+required-features = ["cuda"]
+
+[dependencies]
+anyhow = "1"
+listenfolio-transcription = { path = "../transcription" }
+serde_json = "1"
+whisper-rs.workspace = true

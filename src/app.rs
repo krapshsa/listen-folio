@@ -1,0 +1,2199 @@
+use crate::{
+    cuda, diagnostics,
+    hardware::Hardware,
+    i18n::{Locale, Text},
+    import::{self, Tool, ToolProgress, ToolStatus},
+    model::{self, ModelKind},
+};
+use document::Document;
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, Image, ImageFormat, ListAlignment, ListState, Pixels,
+    Point, RenderImage, ScrollHandle, Window, px,
+};
+use history::Entry;
+use listenfolio_transcription::{
+    audio::Player,
+    transcript::{Transcript, TranscriptionControl},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Duration,
+};
+use subtitles::{ExportFormat, SavedExport};
+use transcription::TranscriptionRequest;
+
+mod anki;
+mod dictionary;
+mod document;
+mod history;
+mod subtitles;
+mod theme;
+mod transcription;
+mod ui;
+mod url_input;
+mod video;
+mod vocabulary;
+
+pub(crate) use ui::bind_keys;
+
+const DEFAULT_VIDEO_HEIGHT: f32 = 240.;
+const MIN_VIDEO_HEIGHT: f32 = 120.;
+const MAX_VIDEO_HEIGHT: f32 = 560.;
+
+#[derive(Clone, Copy)]
+struct VideoResize {
+    start_y: Pixels,
+    start_height: f32,
+}
+
+enum Model {
+    Checking,
+    Missing,
+    Invalid,
+    Downloading(u64),
+    Ready(PathBuf),
+    Error,
+}
+
+enum Message {
+    Checked(ModelKind, anyhow::Result<model::Check>),
+    ImportToolChecked(Tool, u64, ToolStatus),
+    ImportToolUpdateAvailable(Tool, u64),
+    ImportToolProgress(Tool, ToolProgress),
+    ImportToolDownloaded(Tool, anyhow::Result<()>),
+    DictionaryPackChecked(dictionary::DictionaryPack, bool),
+    DictionaryPackProgress(dictionary::DictionaryPack, dictionary::PackProgress),
+    DictionaryPackDownloaded(dictionary::DictionaryPack, anyhow::Result<()>),
+    DictionaryPackLoaded(
+        dictionary::DictionaryPack,
+        u64,
+        anyhow::Result<Arc<dictionary::PackIndex>>,
+    ),
+    DownloadedBytes(ModelKind, u64),
+    Downloaded(ModelKind, anyhow::Result<PathBuf>),
+    Picked(anyhow::Result<Option<PathBuf>>),
+    PreviewLoaded(u64, anyhow::Result<import::RemotePreview>),
+    Preparing(import::Preparation),
+    MediaPrepared(anyhow::Result<(import::Audio, Option<Duration>)>),
+    TranscriptionStarted,
+    CudaDownload(u64, Option<u64>),
+    CudaChecked(anyhow::Result<cuda::Worker>),
+    CudaFallback(String),
+    Transcribed(anyhow::Result<CompletedTranscription>),
+    HistoryLoaded(anyhow::Result<Vec<Entry>>),
+    HistoryStored(anyhow::Result<Entry>),
+    EditStored(anyhow::Result<Document>),
+    Exported(anyhow::Result<Option<SavedExport>>),
+    AnkiBatchScanned(u64, Vec<anki::BatchTranscriptSummary>),
+    AnkiExported(anyhow::Result<Option<anki::ExportSummary>>),
+}
+
+struct Transcription {
+    control: Arc<TranscriptionControl>,
+    phase: TranscriptionPhase,
+    progress: u8,
+}
+
+enum TranscriptionPhase {
+    LoadingModel,
+    PreparingAudio(import::Preparation),
+    Recognizing,
+}
+
+struct CompletedTranscription {
+    transcript: Transcript,
+    gpu: bool,
+}
+
+enum Cuda {
+    Off,
+    Checking,
+    Downloading(u64, Option<u64>),
+    Ready(cuda::Worker),
+    Failed(CudaFailure),
+}
+
+enum CudaFailure {
+    Setup,
+    Transcription,
+}
+
+#[derive(Clone, Copy)]
+struct WordEdit {
+    row: usize,
+    column: usize,
+    offset: Point<Pixels>,
+    width: Pixels,
+}
+
+#[derive(Clone, Copy)]
+struct WordMenu {
+    word: WordEdit,
+    position: Point<Pixels>,
+    anchor: Point<Pixels>,
+}
+
+enum RenameState {
+    Editing(Option<Text>),
+    Saving,
+}
+
+struct HistoryMenu {
+    target: HistoryTarget,
+    position: Point<Pixels>,
+}
+
+struct HistoryTarget {
+    entry: Entry,
+    return_focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameLocation {
+    Sidebar,
+    DocumentTitle,
+}
+
+struct HistoryRename {
+    target: HistoryTarget,
+    location: RenameLocation,
+    state: RenameState,
+}
+
+enum HistoryDeletion {
+    Confirming(Box<HistoryTarget>),
+    Deleting(PathBuf),
+}
+
+struct HistoryDeleteFocus {
+    cancel: FocusHandle,
+    confirm: FocusHandle,
+}
+
+impl HistoryDeleteFocus {
+    fn new(cx: &mut Context<Workspace>) -> Self {
+        Self {
+            cancel: cx.focus_handle(),
+            confirm: cx.focus_handle(),
+        }
+    }
+}
+
+struct OpeningHistory {
+    request_id: u64,
+    folder: PathBuf,
+    show_status: bool,
+}
+
+enum UrlPreview {
+    Loading {
+        source: import::Source,
+        control: Arc<TranscriptionControl>,
+    },
+    Ready(Box<LoadedPreview>),
+}
+
+struct LoadedPreview {
+    preview: import::RemotePreview,
+    thumbnails: Vec<Option<Arc<Image>>>,
+    selected_item: usize,
+    use_source_subtitles: bool,
+    selected_subtitle: Option<usize>,
+    last_applied_title: String,
+}
+
+impl LoadedPreview {
+    fn from_remote(preview: import::RemotePreview) -> Self {
+        let thumbnails = preview
+            .items
+            .iter()
+            .map(|item| item.thumbnail.as_ref().map(thumbnail_to_gpui_image))
+            .collect();
+        let selected_item = preview.selected_index;
+        let has_subtitles = preview
+            .items
+            .get(selected_item)
+            .is_some_and(|item| !item.subtitles.is_empty());
+        let last_applied_title = preview
+            .items
+            .get(selected_item)
+            .map(|item| item.title.clone())
+            .unwrap_or_default();
+        Self {
+            preview,
+            thumbnails,
+            selected_item,
+            use_source_subtitles: has_subtitles,
+            selected_subtitle: has_subtitles.then_some(0),
+            last_applied_title,
+        }
+    }
+
+    fn current_item(&self) -> Option<&import::PreviewItem> {
+        self.preview.items.get(self.selected_item)
+    }
+}
+
+fn thumbnail_to_gpui_image(thumbnail: &import::PreviewThumbnail) -> Arc<Image> {
+    let format = match thumbnail.format {
+        import::ThumbnailFormat::Jpeg => ImageFormat::Jpeg,
+        import::ThumbnailFormat::Png => ImageFormat::Png,
+        import::ThumbnailFormat::Webp => ImageFormat::Webp,
+    };
+    Arc::new(Image::from_bytes(format, thumbnail.bytes.clone()))
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    hardware: Hardware,
+    selected_model: ModelKind,
+    model: Model,
+    import_tools: [ToolStatus; Tool::ALL.len()],
+    tool_check_generation: [u64; Tool::ALL.len()],
+    sidebar_status: ui::SidebarStatus,
+    source: Option<import::Source>,
+    theme: theme::Theme,
+    locale: Locale,
+    language_save_failed: bool,
+    radial_style: ui::RadialStyle,
+    radial_style_save_failed: bool,
+    settings_button_focus: FocusHandle,
+    url_input: Entity<url_input::UrlInput>,
+    preview_title_input: Entity<url_input::UrlInput>,
+    preview_request: u64,
+    url_preview: Option<UrlPreview>,
+    word_input: Entity<url_input::UrlInput>,
+    editing_word: Option<WordEdit>,
+    word_edit_focus: FocusHandle,
+    word_menu: Option<WordMenu>,
+    word_menu_focus: FocusHandle,
+    word_gesture: Option<ui::WordGesture>,
+    word_copy_bubble: Option<ui::WordCopyBubble>,
+    word_copy_bubble_id: u64,
+    vocabulary: Vec<vocabulary::Card>,
+    vocabulary_open: bool,
+    vocabulary_scroll: ScrollHandle,
+    vocabulary_error: Option<vocabulary::StorageError>,
+    vocabulary_selection: Option<(usize, usize)>,
+    vocabulary_toggle_focus: FocusHandle,
+    anki_settings: anki::AnkiSettings,
+    anki_settings_save_failed: bool,
+    anki_deck_input: Entity<url_input::UrlInput>,
+    anki_preview_back: bool,
+    anki_preview_dark: Option<bool>,
+    anki_export_modal: Option<ui::AnkiExportModal>,
+    anki_scan_request: u64,
+    dictionary_language: dictionary::DictionaryLanguage,
+    dictionary_language_save_failed: bool,
+    dictionary_packs: [dictionary::PackStatus; dictionary::DictionaryPack::ALL.len()],
+    dictionary_pack_remove_error: Option<dictionary::DictionaryPack>,
+    dictionary_indices: [Option<Arc<dictionary::PackIndex>>; dictionary::DictionaryPack::ALL.len()],
+    dictionary_loading: [bool; dictionary::DictionaryPack::ALL.len()],
+    dictionary_load_generation: [u64; dictionary::DictionaryPack::ALL.len()],
+    saved_subtitle: Option<SavedExport>,
+    history: Vec<Entry>,
+    history_loading: bool,
+    history_load_error: Option<Text>,
+    history_open_error: Option<Text>,
+    history_open_request: u64,
+    opening_history: Option<OpeningHistory>,
+    active_entry: Option<Entry>,
+    history_menu: Option<HistoryMenu>,
+    history_menu_focus: FocusHandle,
+    history_navigation_focus: FocusHandle,
+    document_title_focus: FocusHandle,
+    history_rename: Option<HistoryRename>,
+    rename_input: Entity<url_input::UrlInput>,
+    history_deletion: Option<HistoryDeletion>,
+    history_delete_focus: HistoryDeleteFocus,
+    saving_document: bool,
+    storage_error: Option<Text>,
+    url_error: Option<Text>,
+    export_menu_open: bool,
+    export_button_focus: FocusHandle,
+    export_menu_focus: FocusHandle,
+    exporting: bool,
+    export_notice: Option<PathBuf>,
+    audio: Option<Arc<import::Audio>>,
+    transcript: Option<Arc<Document>>,
+    transcribing: Option<Transcription>,
+    stopped: bool,
+    cuda: Cuda,
+    terminal: bool,
+    terminal_list: ListState,
+    error: Option<Text>,
+    model_error: Option<Text>,
+    player: Option<Player>,
+    playback_error: Option<Text>,
+    media_duration: Option<Duration>,
+    video_decoder: Option<video::Decoder>,
+    video_frame: Option<Arc<RenderImage>>,
+    video_error: Option<Text>,
+    video_height: f32,
+    video_resize: Option<VideoResize>,
+    position: Duration,
+    playing: bool,
+    active_word: Option<(usize, usize)>,
+    follow: bool,
+    picker_open: bool,
+    list: ListState,
+    sender: Sender<Message>,
+    receiver: Receiver<Message>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hardware = Hardware::detect();
+        let selected_model = model::load_preferred(hardware.recommended_model(cuda::available()));
+        log::info!(
+            target: "App",
+            "ListenFolio 已啟動，正在檢查 {}。",
+            selected_model.label()
+        );
+        let (sender, receiver) = mpsc::channel();
+        let check_sender = sender.clone();
+        let executor = cx.background_executor().clone();
+        let dict_sender = sender.clone();
+        executor
+            .spawn(async move {
+                for pack in dictionary::DictionaryPack::ALL {
+                    let installed = pack.is_installed();
+                    let _ = dict_sender.send(Message::DictionaryPackChecked(pack, installed));
+                }
+            })
+            .detach();
+        executor
+            .spawn(async move {
+                let _ = check_sender.send(Message::Checked(
+                    selected_model,
+                    model::check(selected_model),
+                ));
+            })
+            .detach();
+        let history_sender = sender.clone();
+        executor
+            .spawn(async move {
+                let _ = history_sender.send(Message::HistoryLoaded(history::load()));
+            })
+            .detach();
+        let tool_check_generation = [0; Tool::ALL.len()];
+        Self::spawn_tool_checks(&sender, tool_check_generation, cx);
+        let cuda = if let Some(worker) = cuda::installed_worker() {
+            let sender = sender.clone();
+            executor
+                .spawn(async move {
+                    let checked = cuda::probe(&worker).map(|()| worker);
+                    let _ = sender.send(Message::CudaChecked(checked));
+                })
+                .detach();
+            Cuda::Checking
+        } else {
+            Cuda::Off
+        };
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+
+        cx.spawn(async move |this, cx| {
+            let mut timeout = Duration::from_millis(80);
+            loop {
+                executor.timer(timeout).await;
+                let Ok(next) = this.update(cx, |view, cx| view.tick(cx)) else {
+                    break;
+                };
+                timeout = next;
+            }
+        })
+        .detach();
+
+        let theme = theme::Theme::preferred(window.appearance());
+        let locale = Locale::preferred();
+        let dictionary_language = dictionary::DictionaryLanguage::preferred(locale);
+        let radial_style = ui::RadialStyle::preferred();
+        let anki_settings = anki::AnkiSettings::preferred();
+        let anki_deck_input = cx.new(|cx| {
+            let mut input = url_input::UrlInput::with_placeholder(
+                locale.text(Text::AnkiDeckPlaceholder),
+                theme.palette(),
+                cx,
+            )
+            .with_tab_stop();
+            input.edit_text(&anki_settings.deck_name, cx);
+            input
+        });
+        let url_input = cx.new(|cx| {
+            url_input::UrlInput::with_placeholder(
+                locale.text(Text::UrlPlaceholder),
+                theme.palette(),
+                cx,
+            )
+        });
+        let preview_title_input = cx.new(|cx| {
+            url_input::UrlInput::with_placeholder(
+                locale.text(Text::PreviewTitlePlaceholder),
+                theme.palette(),
+                cx,
+            )
+            .with_tab_stop()
+        });
+        let word_input = cx.new(|cx| {
+            url_input::UrlInput::with_placeholder(
+                locale.text(Text::CorrectionPlaceholder),
+                theme.palette(),
+                cx,
+            )
+        });
+        let word_edit_focus = cx.focus_handle();
+        let rename_input = cx.new(|cx| {
+            url_input::UrlInput::with_placeholder(
+                locale.text(Text::RenamePlaceholder),
+                theme.palette(),
+                cx,
+            )
+            .with_tab_stop()
+        });
+        cx.subscribe(&url_input, |view, _, _: &url_input::Submitted, cx| {
+            view.accept_url(cx)
+        })
+        .detach();
+        cx.subscribe(
+            &preview_title_input,
+            |view, _, _: &url_input::Submitted, cx| view.confirm_url_preview(cx),
+        )
+        .detach();
+        cx.subscribe(
+            &preview_title_input,
+            |view, _, _: &url_input::Cancelled, cx| view.cancel_url_preview(cx),
+        )
+        .detach();
+        cx.subscribe(&word_input, |view, _, _: &url_input::Submitted, cx| {
+            view.commit_word_edit(cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &word_input,
+            window,
+            |view, _, _: &url_input::Cancelled, window, cx| {
+                view.cancel_word_edit(window, cx);
+            },
+        )
+        .detach();
+        cx.on_focus_out(&word_edit_focus, window, |view, _, window, cx| {
+            view.cancel_word_edit(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |view, _, _: &url_input::Submitted, window, cx| {
+                view.commit_history_rename(window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |view, _, _: &url_input::Cancelled, window, cx| {
+                view.cancel_history_rename(window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&anki_deck_input, |view, _, _: &url_input::Submitted, cx| {
+            view.commit_anki_deck_name(cx);
+        })
+        .detach();
+        Self {
+            focus,
+            hardware,
+            selected_model,
+            model: Model::Checking,
+            import_tools: [ToolStatus::Checking; Tool::ALL.len()],
+            tool_check_generation,
+            sidebar_status: ui::SidebarStatus::new(cx),
+            source: None,
+            theme,
+            locale,
+            language_save_failed: false,
+            radial_style,
+            radial_style_save_failed: false,
+            settings_button_focus: cx.focus_handle(),
+            url_input,
+            preview_title_input,
+            preview_request: 0,
+            url_preview: None,
+            word_input,
+            editing_word: None,
+            word_edit_focus,
+            word_menu: None,
+            word_menu_focus: cx.focus_handle(),
+            word_gesture: None,
+            word_copy_bubble: None,
+            word_copy_bubble_id: 0,
+            vocabulary: Vec::new(),
+            vocabulary_open: true,
+            vocabulary_scroll: ScrollHandle::new(),
+            vocabulary_error: None,
+            vocabulary_selection: None,
+            vocabulary_toggle_focus: cx.focus_handle(),
+            anki_settings,
+            anki_settings_save_failed: false,
+            anki_deck_input,
+            anki_preview_back: false,
+            anki_preview_dark: None,
+            anki_export_modal: None,
+            anki_scan_request: 0,
+            dictionary_language,
+            dictionary_language_save_failed: false,
+            dictionary_packs: [dictionary::PackStatus::Checking;
+                dictionary::DictionaryPack::ALL.len()],
+            dictionary_pack_remove_error: None,
+            dictionary_indices: [None, None, None],
+            dictionary_loading: [false; dictionary::DictionaryPack::ALL.len()],
+            dictionary_load_generation: [0; dictionary::DictionaryPack::ALL.len()],
+            saved_subtitle: None,
+            history: Vec::new(),
+            history_loading: true,
+            history_load_error: None,
+            history_open_error: None,
+            history_open_request: 0,
+            opening_history: None,
+            active_entry: None,
+            history_menu: None,
+            history_menu_focus: cx.focus_handle(),
+            history_navigation_focus: cx.focus_handle(),
+            document_title_focus: cx.focus_handle(),
+            history_rename: None,
+            rename_input,
+            history_deletion: None,
+            history_delete_focus: HistoryDeleteFocus::new(cx),
+            saving_document: false,
+            storage_error: None,
+            url_error: None,
+            export_menu_open: false,
+            export_button_focus: cx.focus_handle(),
+            export_menu_focus: cx.focus_handle(),
+            exporting: false,
+            export_notice: None,
+            audio: None,
+            transcript: None,
+            transcribing: None,
+            stopped: false,
+            cuda,
+            terminal: false,
+            terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
+            error: None,
+            model_error: None,
+            player: None,
+            playback_error: None,
+            media_duration: None,
+            video_decoder: None,
+            video_frame: None,
+            video_error: None,
+            video_height: load_video_height(),
+            video_resize: None,
+            position: Duration::ZERO,
+            playing: false,
+            active_word: None,
+            follow: true,
+            picker_open: false,
+            list: ListState::new(0, ListAlignment::Top, px(320.)),
+            sender,
+            receiver,
+        }
+    }
+
+    fn can_switch_history(&self) -> bool {
+        self.transcribing.is_none()
+            && self.history_rename.is_none()
+            && self.history_deletion.is_none()
+            && !self.picker_open
+            && !self.exporting
+            && !self.saving_document
+    }
+
+    fn can_import(&self) -> bool {
+        self.can_switch_history() && self.opening_history.is_none()
+    }
+
+    fn spawn_tool_check(
+        tool: Tool,
+        generation: u64,
+        sender: &Sender<Message>,
+        cx: &Context<Self>,
+    ) {
+        let sender = sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let status = tool.check();
+                let _ = sender.send(Message::ImportToolChecked(tool, generation, status));
+                if status == ToolStatus::Ready && tool.check_update() {
+                    let _ = sender.send(Message::ImportToolUpdateAvailable(tool, generation));
+                }
+            })
+            .detach();
+    }
+
+    fn spawn_tool_checks(
+        sender: &Sender<Message>,
+        generations: [u64; Tool::ALL.len()],
+        cx: &Context<Self>,
+    ) {
+        for tool in Tool::ALL {
+            Self::spawn_tool_check(tool, generations[tool as usize], sender, cx);
+        }
+    }
+
+    fn recheck_import_tools(&mut self, cx: &mut Context<Self>) {
+        let mut started = false;
+        for tool in Tool::ALL {
+            let slot = &mut self.import_tools[tool as usize];
+            if !slot.is_busy() {
+                let generation = &mut self.tool_check_generation[tool as usize];
+                *generation = generation.wrapping_add(1);
+                let current_generation = *generation;
+                *slot = ToolStatus::Checking;
+                Self::spawn_tool_check(tool, current_generation, &self.sender, cx);
+                started = true;
+            }
+        }
+        if started {
+            cx.notify();
+        }
+    }
+
+    fn download_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        let status = self.import_tools[tool as usize];
+        let can_update = status.is_ready() && self.transcribing.is_none();
+        let can_install = matches!(
+            status,
+            ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
+        );
+        if !can_install && !can_update {
+            return;
+        }
+        let generation = &mut self.tool_check_generation[tool as usize];
+        *generation = generation.wrapping_add(1);
+        self.log(format!("正在下載 {}。", tool.label()));
+        self.import_tools[tool as usize] = ToolStatus::Downloading(0, None);
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = tool.download(|progress| {
+                    let _ = sender.send(Message::ImportToolProgress(tool, progress));
+                });
+                let _ = sender.send(Message::ImportToolDownloaded(tool, result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn shows_import_page(&self) -> bool {
+        self.transcript.is_none()
+    }
+
+    fn can_edit_document(&self) -> bool {
+        self.active_entry.is_some() && self.can_import()
+    }
+
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_import() {
+            return;
+        }
+        self.picker_open = true;
+        let sender = self.sender.clone();
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize,
+            _ => 0,
+        };
+        let locale = self.locale;
+        cx.background_executor()
+            .spawn(async move {
+                let _ = sender.send(Message::Picked(import::pick_media(owner, locale)));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn accept_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if !self.shows_import_page() || !self.can_import() {
+            return;
+        }
+        let [path] = paths else {
+            self.import_error(Text::OneMediaFile, cx);
+            return;
+        };
+        if import::Format::from_path(path).is_none() {
+            self.import_error(Text::UnsupportedFile, cx);
+            return;
+        }
+        self.accept_source(import::Source::Local(path.clone()), cx);
+    }
+
+    fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
+        log::warn!(target: "匯入", "{error}");
+        self.url_error = Some(error);
+        cx.notify();
+    }
+
+    fn accept_url(&mut self, cx: &mut Context<Self>) {
+        if !self.shows_import_page() || !self.can_import() {
+            return;
+        }
+        let source = import::Source::from_url(self.url_input.read(cx).text());
+        match source {
+            Ok(source) if source.supports_preview() => self.start_url_preview(source, cx),
+            Ok(source) => self.accept_source(source, cx),
+            Err(error) => self.import_error(error, cx),
+        }
+    }
+
+    fn start_url_preview(&mut self, source: import::Source, cx: &mut Context<Self>) {
+        self.cancel_url_preview_inner();
+        self.error = None;
+        self.url_error = None;
+        self.stopped = false;
+        self.source = None;
+        self.audio = None;
+        self.preview_request = self.preview_request.wrapping_add(1);
+        let request_id = self.preview_request;
+        let control = Arc::new(TranscriptionControl::default());
+        self.url_preview = Some(UrlPreview::Loading {
+            source: source.clone(),
+            control: Arc::clone(&control),
+        });
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = import::probe_remote_preview(&source, &control);
+                let _ = sender.send(Message::PreviewLoaded(request_id, result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn cancel_url_preview_inner(&mut self) {
+        if let Some(UrlPreview::Loading { control, .. }) = self.url_preview.take() {
+            control.cancel();
+        }
+        self.preview_request = self.preview_request.wrapping_add(1);
+    }
+
+    fn cancel_url_preview(&mut self, cx: &mut Context<Self>) {
+        self.cancel_url_preview_inner();
+        self.error = None;
+        cx.notify();
+    }
+
+    fn select_preview_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
+            return;
+        };
+        let Some(item) = loaded.preview.items.get(index) else {
+            return;
+        };
+        loaded.selected_item = index;
+        let has_subtitles = !item.subtitles.is_empty();
+        loaded.use_source_subtitles = has_subtitles;
+        loaded.selected_subtitle = has_subtitles.then_some(0);
+        let new_title = item.title.clone();
+        let edited_manually =
+            self.preview_title_input.read(cx).text().trim() != loaded.last_applied_title.trim();
+        if !edited_manually {
+            loaded.last_applied_title = new_title.clone();
+            self.preview_title_input
+                .update(cx, |input, cx| input.edit_text(&new_title, cx));
+        }
+        cx.notify();
+    }
+
+    fn set_preview_use_subtitles(&mut self, use_subtitles: bool, cx: &mut Context<Self>) {
+        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
+            return;
+        };
+        let has_subtitles = loaded
+            .current_item()
+            .is_some_and(|item| !item.subtitles.is_empty());
+        loaded.use_source_subtitles = use_subtitles && has_subtitles;
+        if loaded.use_source_subtitles && loaded.selected_subtitle.is_none() {
+            loaded.selected_subtitle = Some(0);
+        }
+        cx.notify();
+    }
+
+    fn select_preview_subtitle(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
+            return;
+        };
+        let valid = loaded
+            .current_item()
+            .is_some_and(|item| index < item.subtitles.len());
+        if valid {
+            loaded.use_source_subtitles = true;
+            loaded.selected_subtitle = Some(index);
+            cx.notify();
+        }
+    }
+
+    fn confirm_url_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(UrlPreview::Ready(loaded)) = self.url_preview.take() else {
+            return;
+        };
+        let Some(item) = loaded.current_item() else {
+            cx.notify();
+            return;
+        };
+        let typed_title = self.preview_title_input.read(cx).text().trim().to_owned();
+        let title = if typed_title.is_empty() {
+            item.title.clone()
+        } else {
+            typed_title
+        };
+        let subtitle_lang = if loaded.use_source_subtitles {
+            loaded
+                .selected_subtitle
+                .and_then(|idx| item.subtitles.get(idx))
+                .map(|track| track.lang.clone())
+        } else {
+            None
+        };
+        let options = import::RemoteOptions {
+            title: Some(title),
+            subtitle_lang,
+        };
+        let source = loaded.preview.source.with_preview_options(item.index, options);
+        self.accept_source(source, cx);
+    }
+
+    fn accept_source(&mut self, source: import::Source, cx: &mut Context<Self>) {
+        log::info!(target: "匯入", "已匯入 {}。", source.label(Locale::default()));
+        self.reset_document(cx);
+        self.source = Some(source);
+        self.start_transcription(cx);
+        cx.notify();
+    }
+
+    fn new_transcript(&mut self, cx: &mut Context<Self>) {
+        if !self.can_switch_history() {
+            return;
+        }
+        let cancelled = self.cancel_opening_history();
+        if !self.shows_import_page() {
+            self.reset_document(cx);
+            cx.notify();
+        } else if cancelled {
+            cx.notify();
+        }
+    }
+
+    fn reset_document(&mut self, cx: &mut Context<Self>) {
+        self.cancel_opening_history();
+        self.history_menu = None;
+        self.source = None;
+        self.editing_word = None;
+        self.word_menu = None;
+        self.word_gesture = None;
+        self.word_copy_bubble = None;
+        self.vocabulary.clear();
+        self.vocabulary_scroll = ScrollHandle::new();
+        self.vocabulary_error = None;
+        self.vocabulary_selection = None;
+        self.saved_subtitle = None;
+        self.active_entry = None;
+        self.storage_error = None;
+        self.history_open_error = None;
+        self.cancel_url_preview_inner();
+        self.url_error = None;
+        self.url_input.update(cx, |input, cx| input.clear(cx));
+        self.preview_title_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.export_menu_open = false;
+        self.export_notice = None;
+        self.error = None;
+        self.stopped = false;
+        self.player = None;
+        self.playback_error = None;
+        self.media_duration = None;
+        self.video_decoder = None;
+        self.clear_video_frame(cx);
+        self.video_error = None;
+        self.video_resize = None;
+        self.audio = None;
+        self.playing = false;
+        self.position = Duration::ZERO;
+        self.active_word = None;
+        self.transcript = None;
+        self.list.reset(0);
+    }
+
+    fn download_missing_tools(&mut self, cx: &mut Context<Self>) {
+        for tool in Tool::ALL {
+            if matches!(
+                self.import_tools[tool as usize],
+                ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
+            ) {
+                self.download_tool(tool, cx);
+            }
+        }
+    }
+
+    fn select_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        if kind == self.selected_model
+            || self.transcribing.is_some()
+            || matches!(self.model, Model::Downloading(_))
+        {
+            return;
+        }
+        self.selected_model = kind;
+        if let Err(error) = model::save_preferred(kind) {
+            log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
+        }
+        self.model = Model::Checking;
+        self.model_error = None;
+        self.log(format!("切換語音模型為 {}。", kind.label()));
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = sender.send(Message::Checked(kind, model::check(kind)));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn delete_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        if kind == self.selected_model || self.transcribing.is_some() {
+            return;
+        }
+        match kind.remove() {
+            Ok(()) => self.log(format!("已移除未使用的模型 {}。", kind.label())),
+            Err(error) => log::warn!(target: "Whisper", "{error:#}"),
+        }
+        cx.notify();
+    }
+
+    fn download_model(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.model, Model::Missing | Model::Invalid | Model::Error) {
+            return;
+        }
+        let kind = self.selected_model;
+        self.model_error = None;
+        self.log(format!("正在下載 {}。", kind.label()));
+        self.model = Model::Downloading(0);
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = model::download(kind, |bytes| {
+                    let _ = sender.send(Message::DownloadedBytes(kind, bytes));
+                });
+                let _ = sender.send(Message::Downloaded(kind, result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn start_transcription(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        if self.transcribing.is_some()
+            || self.transcript.is_some()
+            || self.opening_history.is_some()
+        {
+            return;
+        }
+        let Some(audio) = &self.audio else {
+            self.prepare_media(source.clone(), cx);
+            return;
+        };
+        let Model::Ready(model) = &self.model else {
+            return;
+        };
+        if matches!(self.cuda, Cuda::Checking | Cuda::Downloading(..)) {
+            return;
+        }
+        self.error = None;
+        self.stopped = false;
+        let control = Arc::new(TranscriptionControl::default());
+        self.transcribing = Some(Transcription {
+            control: Arc::clone(&control),
+            phase: TranscriptionPhase::LoadingModel,
+            progress: 0,
+        });
+
+        let cuda_worker = match &self.cuda {
+            Cuda::Ready(path) => Some(path.clone()),
+            _ => None,
+        };
+        self.log(if cuda_worker.is_some() {
+            "準備使用 CUDA 轉錄。"
+        } else {
+            "準備使用 CPU 轉錄。"
+        });
+        let request = TranscriptionRequest {
+            audio: Arc::clone(audio),
+            model_path: model.clone(),
+            cuda_worker,
+            control,
+        };
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let completed = request.run(&sender);
+                let _ = sender.send(Message::Transcribed(completed));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn prepare_media(&mut self, source: import::Source, cx: &mut Context<Self>) {
+        self.error = None;
+        self.stopped = false;
+        let control = Arc::new(TranscriptionControl::default());
+        self.transcribing = Some(Transcription {
+            control: Arc::clone(&control),
+            phase: TranscriptionPhase::PreparingAudio(match source {
+                import::Source::YouTube { .. } | import::Source::X { .. } => {
+                    import::Preparation::ResolvingVideo
+                }
+                import::Source::Mp3 { .. } => import::Preparation::Downloading {
+                    downloaded: 0,
+                    total: None,
+                },
+                import::Source::Local(_) => import::Preparation::Extracting {
+                    processed: Duration::ZERO,
+                    total: None,
+                },
+            }),
+            progress: 0,
+        });
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let prepared = import::prepare(&source, &control, |stage| {
+                    let _ = sender.send(Message::Preparing(stage));
+                })
+                .and_then(|audio| {
+                    let duration = listenfolio_transcription::audio::duration(&audio.path)?;
+                    Ok((audio, duration))
+                });
+                let _ = sender.send(Message::MediaPrepared(prepared));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn stop_transcription(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.transcribing {
+            job.control.cancel();
+            self.log("已要求停止轉錄。");
+            cx.notify();
+        }
+    }
+
+    fn enable_cuda(&mut self, cx: &mut Context<Self>) {
+        if self.transcribing.is_some()
+            || !matches!(self.cuda, Cuda::Off | Cuda::Failed(_))
+            || !cuda::available()
+        {
+            return;
+        }
+        self.cuda = Cuda::Downloading(0, None);
+        self.log("正在準備 NVIDIA 加速包。");
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = cuda::enable(|bytes, total| {
+                    let _ = sender.send(Message::CudaDownload(bytes, total));
+                });
+                let _ = sender.send(Message::CudaChecked(result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn log(&self, text: impl AsRef<str>) {
+        log::info!(target: "App", "{}", text.as_ref());
+    }
+
+    fn update_terminal(&self) -> bool {
+        let old_count = self.terminal_list.item_count();
+        let count = diagnostics::count();
+        if count == old_count {
+            return false;
+        }
+        self.terminal_list
+            .splice(old_count..old_count, count - old_count);
+        true
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
+        let mut changed = false;
+        while let Ok(message) = self.receiver.try_recv() {
+            self.receive(message, cx);
+            changed = true;
+        }
+        if self.playing {
+            changed |= self.refresh_playhead();
+        }
+        changed |= self.refresh_video(cx);
+        if let Some(job) = &mut self.transcribing {
+            let progress = job.control.progress();
+            changed |= progress != job.progress;
+            job.progress = progress;
+        }
+        if self.terminal {
+            changed |= self.update_terminal();
+        }
+        if changed {
+            cx.notify();
+        }
+        Duration::from_millis(
+            if self.playing || (self.video_decoder.is_some() && self.video_frame.is_none()) {
+                25
+            } else {
+                120
+            },
+        )
+    }
+
+    fn receive(&mut self, message: Message, cx: &mut Context<Self>) {
+        match message {
+            Message::ImportToolChecked(tool, generation, status) => {
+                if generation == self.tool_check_generation[tool as usize]
+                    && !self.import_tools[tool as usize].is_downloading()
+                {
+                    self.import_tools[tool as usize] = status;
+                }
+            }
+            Message::ImportToolUpdateAvailable(tool, generation) => {
+                if generation == self.tool_check_generation[tool as usize]
+                    && self.import_tools[tool as usize] == ToolStatus::Ready
+                {
+                    self.import_tools[tool as usize] = ToolStatus::UpdateAvailable;
+                }
+            }
+            Message::ImportToolProgress(tool, progress) => {
+                if self.import_tools[tool as usize].is_downloading() {
+                    self.import_tools[tool as usize] = match progress {
+                        ToolProgress::Downloading { downloaded, total } => {
+                            ToolStatus::Downloading(downloaded, total)
+                        }
+                        ToolProgress::Installing => ToolStatus::Installing,
+                    };
+                }
+            }
+            Message::ImportToolDownloaded(tool, Ok(())) => {
+                self.import_tools[tool as usize] = ToolStatus::Ready;
+                self.log(format!("{} 已下載並就緒。", tool.label()));
+                let missing_error = match tool {
+                    Tool::Ffmpeg => Text::FfmpegMissing,
+                    Tool::YtDlp => Text::YtDlpMissing,
+                    Tool::QuickJs => Text::QuickJsMissing,
+                };
+                if self.error == Some(missing_error) {
+                    self.error = None;
+                }
+            }
+            Message::ImportToolDownloaded(tool, Err(error)) => {
+                self.import_tools[tool as usize] = ToolStatus::Failed;
+                log::error!(target: "匯入檢查", "無法下載 {}：{error:#}", tool.label());
+            }
+            Message::DictionaryPackChecked(pack, installed) => {
+                if !self.dictionary_packs[pack as usize].is_busy() {
+                    self.dictionary_packs[pack as usize] = if installed {
+                        dictionary::PackStatus::Ready
+                    } else {
+                        dictionary::PackStatus::Missing
+                    };
+                    if installed
+                        && self.should_preload_dictionaries()
+                        && self.is_dictionary_pack_needed(pack)
+                    {
+                        self.ensure_dictionaries_loaded(cx);
+                    }
+                }
+            }
+            Message::DictionaryPackProgress(pack, progress) => {
+                if self.dictionary_packs[pack as usize].is_busy() {
+                    self.dictionary_packs[pack as usize] = match progress {
+                        dictionary::PackProgress::Downloading { downloaded, total } => {
+                            dictionary::PackStatus::Downloading(downloaded, total)
+                        }
+                        dictionary::PackProgress::Indexing => dictionary::PackStatus::Indexing,
+                    };
+                }
+            }
+            Message::DictionaryPackDownloaded(pack, Ok(())) => {
+                self.dictionary_packs[pack as usize] = dictionary::PackStatus::Ready;
+                if self.dictionary_pack_remove_error == Some(pack) {
+                    self.dictionary_pack_remove_error = None;
+                }
+                self.log(format!("{} 已下載並完成索引。", self.locale.text(pack.title())));
+                if self.should_preload_dictionaries() && self.is_dictionary_pack_needed(pack) {
+                    self.ensure_dictionaries_loaded(cx);
+                }
+            }
+            Message::DictionaryPackDownloaded(pack, Err(error)) => {
+                self.dictionary_packs[pack as usize] = dictionary::PackStatus::Failed;
+                log::error!(
+                    target: "字典",
+                    "無法下載 {}：{error:#}",
+                    self.locale.text(pack.title())
+                );
+            }
+            Message::DictionaryPackLoaded(pack, generation, result) => {
+                if generation != self.dictionary_load_generation[pack as usize] {
+                    return;
+                }
+                self.dictionary_loading[pack as usize] = false;
+                match result {
+                    Ok(index) => {
+                        if self.dictionary_packs[pack as usize].is_ready()
+                            && self.is_dictionary_pack_needed(pack)
+                        {
+                            self.dictionary_indices[pack as usize] = Some(index);
+                            self.refresh_vocabulary_definitions();
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(target: "字典", "無法載入 {} 索引：{error:#}", pack.id());
+                        if !pack.is_installed() {
+                            self.dictionary_packs[pack as usize] = dictionary::PackStatus::Missing;
+                        }
+                    }
+                }
+            }
+            Message::Checked(kind, Ok(model::Check::Missing)) if kind == self.selected_model => {
+                self.model = Model::Missing;
+                self.log(format!("尚未下載 {}。", kind.label()));
+            }
+            Message::Checked(kind, Ok(model::Check::Invalid)) if kind == self.selected_model => {
+                self.model = Model::Invalid;
+                log::warn!(target: "Whisper", "{} 未通過校驗。", kind.label());
+            }
+            Message::Checked(kind, Err(error)) | Message::Downloaded(kind, Err(error))
+                if kind == self.selected_model =>
+            {
+                self.model = Model::Error;
+                self.model_error = Some(Text::ModelFailed);
+                log::error!(target: "Whisper", "{error:#}");
+            }
+            Message::Checked(kind, Ok(model::Check::Verified(path)))
+            | Message::Downloaded(kind, Ok(path))
+                if kind == self.selected_model =>
+            {
+                self.model = Model::Ready(path);
+                self.log(format!("{} 已通過校驗。", kind.label()));
+                if !self.stopped && self.error.is_none() {
+                    self.start_transcription(cx);
+                }
+            }
+            Message::DownloadedBytes(kind, bytes) if kind == self.selected_model => {
+                self.model = Model::Downloading(bytes);
+            }
+            Message::Checked(..) | Message::Downloaded(..) | Message::DownloadedBytes(..) => {}
+            Message::Picked(result) => {
+                self.picker_open = false;
+                match result {
+                    Ok(Some(path)) => self.accept_paths(&[path], cx),
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::warn!(target: "import", "{error:#}");
+                        self.import_error(Text::PickerFailed, cx);
+                    }
+                }
+            }
+            Message::PreviewLoaded(request_id, result) => {
+                if request_id != self.preview_request {
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        let loaded = LoadedPreview::from_remote(preview);
+                        let title = loaded.last_applied_title.clone();
+                        self.preview_title_input
+                            .update(cx, |input, cx| input.edit_text(&title, cx));
+                        self.url_preview = Some(UrlPreview::Ready(Box::new(loaded)));
+                    }
+                    Err(error) => {
+                        self.url_preview = None;
+                        log::error!(target: "匯入", "{error:#}");
+                        self.error = Some(
+                            error
+                                .downcast_ref::<Text>()
+                                .copied()
+                                .unwrap_or(Text::MediaPreparationFailed),
+                        );
+                    }
+                }
+            }
+            Message::Preparing(stage) => {
+                let previous = self.transcribing.as_ref().and_then(|job| match job.phase {
+                    TranscriptionPhase::PreparingAudio(prev) => Some(prev.log_message()),
+                    _ => None,
+                });
+                if let Some(job) = &mut self.transcribing {
+                    job.phase = TranscriptionPhase::PreparingAudio(stage);
+                }
+                let message = stage.log_message();
+                if previous != Some(message) {
+                    self.log(message);
+                }
+            }
+            Message::MediaPrepared(result) => {
+                if self
+                    .transcribing
+                    .take()
+                    .is_some_and(|job| job.control.cancelled())
+                {
+                    self.stopped = true;
+                    return;
+                }
+                match result {
+                    Ok((audio, duration)) => {
+                        self.media_duration = duration;
+                        self.audio = Some(Arc::new(audio));
+                        self.start_transcription(cx);
+                    }
+                    Err(error) => {
+                        log::error!(target: "匯入", "{error:#}");
+                        self.error = Some(
+                            error
+                                .downcast_ref::<Text>()
+                                .copied()
+                                .unwrap_or(Text::MediaPreparationFailed),
+                        );
+                    }
+                }
+            }
+            Message::TranscriptionStarted => {
+                if let Some(job) = &mut self.transcribing {
+                    job.phase = TranscriptionPhase::Recognizing;
+                }
+                self.log("Whisper 已載入模型，開始辨識。");
+            }
+            Message::CudaDownload(bytes, total) => self.cuda = Cuda::Downloading(bytes, total),
+            Message::CudaChecked(Ok(worker)) => {
+                self.cuda = Cuda::Ready(worker);
+                self.log("NVIDIA 加速已啟用。");
+                if !self.stopped && self.error.is_none() {
+                    self.start_transcription(cx);
+                }
+            }
+            Message::CudaChecked(Err(error)) => {
+                self.cuda = Cuda::Failed(CudaFailure::Setup);
+                log::warn!(target: "CUDA", "加速無法使用，改用 CPU：{error:#}");
+                if !self.stopped && self.error.is_none() {
+                    self.start_transcription(cx);
+                }
+            }
+            Message::CudaFallback(error) => {
+                self.cuda = Cuda::Failed(CudaFailure::Transcription);
+                log::warn!(target: "CUDA", "轉錄失敗，改用 CPU：{error}");
+                if let Some(job) = &mut self.transcribing
+                    && matches!(job.phase, TranscriptionPhase::Recognizing)
+                {
+                    job.phase = TranscriptionPhase::LoadingModel;
+                }
+            }
+            Message::HistoryLoaded(result) => {
+                self.history_loading = false;
+                match result {
+                    Ok(entries) => self.update_history(entries),
+                    Err(error) => {
+                        log::error!(target: "歷史", "{error:#}");
+                        self.history_load_error = Some(Text::HistoryLoadFailed);
+                    }
+                }
+            }
+            Message::HistoryStored(result) => {
+                self.saving_document = false;
+                match result {
+                    Ok(entry) => {
+                        let had_video = self.video_decoder.is_some();
+                        self.video_decoder = None;
+                        self.audio = Some(Arc::new(entry.media()));
+                        if had_video {
+                            self.start_video(self.position, cx);
+                        }
+                        self.active_entry = Some(entry.clone());
+                        self.save_vocabulary();
+                        self.update_history(vec![entry]);
+                    }
+                    Err(error) => {
+                        log::error!(target: "歷史", "無法儲存逐字稿：{error:#}");
+                        self.storage_error = Some(Text::HistorySaveFailed);
+                    }
+                }
+            }
+            Message::EditStored(result) => {
+                self.saving_document = false;
+                self.word_input
+                    .update(cx, |input, _| input.set_read_only(false));
+                match result {
+                    Ok(document) => {
+                        let document = Arc::new(document);
+                        self.transcript = Some(Arc::clone(&document));
+                        self.editing_word = None;
+                        self.update_exported_subtitle(document, cx);
+                    }
+                    Err(error) => {
+                        log::error!(target: "歷史", "無法儲存修正：{error:#}");
+                        self.error = Some(Text::EditSaveFailed);
+                    }
+                }
+            }
+            Message::Exported(result) => {
+                self.exporting = false;
+                match result {
+                    Ok(Some(saved)) => {
+                        let label = saved.path.display();
+                        log::info!(target: "匯出", "已儲存 {label}。");
+                        self.export_notice = Some(saved.path.clone());
+                        if saved.is_subtitle() {
+                            self.saved_subtitle = Some(saved);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::error!(target: "匯出", "無法儲存逐字稿：{error:#}");
+                        self.error = Some(
+                            error
+                                .downcast_ref::<Text>()
+                                .copied()
+                                .unwrap_or(Text::ExportFailed),
+                        );
+                    }
+                }
+            }
+            Message::AnkiBatchScanned(request_id, summaries) => {
+                if request_id == self.anki_scan_request
+                    && let Some(modal) = &mut self.anki_export_modal
+                {
+                    modal.apply_summaries(summaries);
+                }
+            }
+            Message::AnkiExported(result) => {
+                if let Some(modal) = &mut self.anki_export_modal {
+                    modal.exporting = false;
+                    match result {
+                        Ok(Some(summary)) => {
+                            log::info!(
+                                target: "Anki",
+                                "已匯出 {} 張單字卡（{} 個牌組）至 {}。",
+                                summary.card_count,
+                                summary.deck_count,
+                                summary.path.display()
+                            );
+                            modal.error = None;
+                            modal.completed = Some(summary);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::error!(target: "Anki", "無法匯出 Anki 牌組：{error:#}");
+                            let message = error
+                                .downcast_ref::<Text>()
+                                .copied()
+                                .map(|key| self.locale.text(key).to_owned())
+                                .unwrap_or_else(|| self.locale.text(Text::AnkiExportFailed).to_owned());
+                            modal.error = Some(message);
+                        }
+                    }
+                }
+            }
+            Message::Transcribed(result) => {
+                if self
+                    .transcribing
+                    .take()
+                    .is_some_and(|job| job.control.cancelled())
+                {
+                    self.stopped = true;
+                    self.log("轉錄已停止，可重新開始。");
+                    return;
+                }
+                match result {
+                    Ok(CompletedTranscription { transcript, gpu }) => {
+                        let document = Document::new(transcript);
+                        self.list.reset(document.paragraphs.len());
+                        self.transcript = Some(Arc::new(document));
+                        self.start_video(self.position, cx);
+                        self.refresh_playhead();
+                        self.ensure_dictionaries_loaded(cx);
+                        self.store_transcription(cx);
+                        self.log(if gpu {
+                            "CUDA 轉錄完成（NVIDIA GPU）。"
+                        } else {
+                            "CPU 轉錄完成。"
+                        });
+                    }
+                    Err(error) => {
+                        log::error!(target: "轉錄", "{error:#}");
+                        self.error = Some(Text::TranscriptionFailed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn play(&mut self, target: Option<Duration>, cx: &mut Context<Self>) {
+        if self.history_media_in_use() {
+            return;
+        }
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        let path = &audio.path;
+        let duration = self.playback_duration();
+        let target = target.or_else(|| {
+            (self.player.is_none()
+                && !self.position.is_zero()
+                && duration.is_none_or(|duration| self.position < duration))
+            .then_some(self.position)
+        });
+        let restart = target.or_else(|| {
+            self.player
+                .as_ref()
+                .is_some_and(Player::ended)
+                .then_some(Duration::ZERO)
+        });
+        self.playback_error = None;
+        let result = (|| {
+            let player = match &mut self.player {
+                Some(player) => player,
+                slot @ None => slot.insert(Player::new(path)?),
+            };
+            match target {
+                Some(time) => player.seek_and_play(path, time),
+                None => player.toggle(path),
+            }
+        })();
+        if let Err(error) = result {
+            log::error!(target: "播放", "{error:#}");
+            self.playback_error = Some(Text::PlaybackFailed);
+        } else if let Some(start) = restart {
+            self.start_video(start, cx);
+        }
+        self.refresh_playhead();
+        cx.notify();
+    }
+
+    fn refresh_playhead(&mut self) -> bool {
+        let Some(player) = &self.player else {
+            return false;
+        };
+        let position = match self.playback_duration() {
+            Some(duration) if player.ended() => duration,
+            Some(duration) => player.position().min(duration),
+            None => player.position(),
+        };
+        let playing = player.playing();
+        let word = self
+            .transcript
+            .as_ref()
+            .and_then(|doc| doc.transcript.active_word(position));
+        let row = word.map(|(row, _)| row);
+
+        if self.follow
+            && self.editing_word.is_none()
+            && self.word_menu.is_none()
+            && self.word_gesture.is_none()
+            && row != self.active_word.map(|(row, _)| row)
+            && let Some(row) = row
+        {
+            self.list.scroll_to_reveal_item(row);
+        }
+        let changed =
+            position != self.position || playing != self.playing || word != self.active_word;
+        self.position = position;
+        self.playing = playing;
+        self.active_word = word;
+        changed
+    }
+
+    fn playback_duration(&self) -> Option<Duration> {
+        self.transcript
+            .as_ref()
+            .map(|doc| doc.transcript.duration)
+            .or(self.media_duration)
+    }
+
+    fn start_video(&mut self, at: Duration, cx: &mut Context<Self>) {
+        self.video_decoder = None;
+        self.clear_video_frame(cx);
+        self.video_error = None;
+        self.video_resize = None;
+        if let Some(path) = self.audio.as_ref().and_then(|audio| audio.video.as_deref()) {
+            match video::Decoder::start(path, at) {
+                Ok(decoder) => self.video_decoder = Some(decoder),
+                Err(error) => self.video_failed(&error),
+            }
+        }
+    }
+
+    fn clear_video_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.video_frame.take() {
+            // Deferred so the current window is back in the app's window collection.
+            cx.defer(move |cx| cx.drop_image(frame, None));
+        }
+    }
+
+    fn refresh_video(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(decoder) = &mut self.video_decoder else {
+            return false;
+        };
+        let frame = match decoder.poll(self.position) {
+            Ok(video::PlaybackFrame::Pending(frame)) => frame,
+            Ok(video::PlaybackFrame::Finished(frame)) => {
+                self.video_decoder = None;
+                frame
+            }
+            Err(error) => {
+                self.video_failed(&error);
+                return true;
+            }
+        };
+        let Some(frame) = frame else {
+            return false;
+        };
+        self.clear_video_frame(cx);
+        self.video_frame = Some(frame);
+        true
+    }
+
+    fn video_failed(&mut self, error: &anyhow::Error) {
+        self.video_decoder = None;
+        log::error!(target: "播放", "{error:#}");
+        self.video_error = Some(Text::VideoFailed);
+    }
+
+    fn file_name(&self) -> Option<String> {
+        self.source.as_ref().map(|source| source.name(self.locale))
+    }
+
+    fn start_word_edit(&mut self, word: WordEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self
+            .transcript
+            .as_ref()
+            .filter(|_| self.can_edit_document())
+        else {
+            return;
+        };
+        let text = &document.transcript.segments[word.row].words[word.column].text;
+        self.word_input.update(cx, |input, cx| {
+            input.edit_text(text, cx);
+            input.focus(window);
+        });
+        self.editing_word = Some(word);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn cancel_word_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_word.is_some() && !self.saving_document {
+            self.editing_word = None;
+            self.error = None;
+            if self.word_edit_focus.contains_focused(window, cx) {
+                window.focus(&self.focus);
+            }
+            cx.notify();
+        }
+    }
+
+    fn commit_word_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(word), Some(document), Some(entry)) =
+            (self.editing_word, &self.transcript, &self.active_entry)
+        else {
+            return;
+        };
+        if !self.can_edit_document() {
+            return;
+        };
+        let replacement = self.word_input.read(cx).text().trim().to_owned();
+        if replacement.is_empty() {
+            self.error = Some(Text::EmptyCorrection);
+            cx.notify();
+            return;
+        }
+        self.saving_document = true;
+        self.word_input
+            .update(cx, |input, _| input.set_read_only(true));
+        self.error = None;
+        self.export_notice = None;
+        let entry = entry.clone();
+        let document = Arc::clone(document);
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut document = document.as_ref().clone();
+                document.replace_word(word.row, word.column, replacement);
+                let result = entry.save_edits(&document.transcript).map(|()| document);
+                let _ = sender.send(Message::EditStored(result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn update_exported_subtitle(&mut self, document: Arc<Document>, cx: &mut Context<Self>) {
+        if let Some(saved) = self.saved_subtitle.clone() {
+            self.exporting = true;
+            self.export_menu_open = false;
+            let sender = self.sender.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result = saved.rewrite_subtitle(&document).map(Some);
+                    let _ = sender.send(Message::Exported(result));
+                })
+                .detach();
+        }
+    }
+
+    fn save_transcript(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        let Some(document) = self.transcript.clone().filter(|_| self.can_import()) else {
+            return;
+        };
+        self.exporting = true;
+        self.export_menu_open = false;
+        self.error = None;
+        self.export_notice = None;
+        let stem = self.document_title();
+        let name = format!("{stem}.{}", format.extension());
+        let directory = self
+            .active_entry
+            .as_ref()
+            .map(|entry| entry.folder.clone())
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                directories::UserDirs::new()
+                    .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    .filter(|path| path.is_dir())
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let destination = cx.prompt_for_new_path(&directory, Some(&name));
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = async {
+                    let Some(mut path) = destination.await?? else {
+                        return Ok(None);
+                    };
+                    let append_extension = path.extension().is_none();
+                    if append_extension {
+                        path.set_extension(format.extension());
+                    }
+                    let format = ExportFormat::for_path(&path)
+                        .ok_or_else(|| anyhow::anyhow!(Text::ExportExtension))?;
+                    let replace = if append_extension {
+                        subtitles::Replace::Never
+                    } else {
+                        subtitles::Replace::Confirmed
+                    };
+                    subtitles::save(path, &document, format, &replace).map(Some)
+                }
+                .await;
+                let _ = sender.send(Message::Exported(result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn update_anki_settings(
+        &mut self,
+        update: impl FnOnce(&mut anki::AnkiSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.anki_settings.clone();
+        update(&mut next);
+        if next == self.anki_settings {
+            if self.anki_settings_save_failed {
+                self.anki_settings_save_failed = false;
+                cx.notify();
+            }
+            return;
+        }
+        if let Err(error) = next.save() {
+            log::warn!(target: "settings", "Could not save Anki settings: {error}");
+            self.anki_settings_save_failed = true;
+            cx.notify();
+            return;
+        }
+        self.anki_settings = next;
+        self.anki_settings_save_failed = false;
+        cx.notify();
+    }
+
+    fn commit_anki_deck_name(&mut self, cx: &mut Context<Self>) {
+        let text = self.anki_deck_input.read(cx).text().trim().to_owned();
+        let next_name = if text.is_empty() {
+            anki::AnkiSettings::default().deck_name
+        } else {
+            text
+        };
+        self.anki_deck_input.update(cx, |input, cx| {
+            if input.text() != next_name {
+                input.edit_text(&next_name, cx);
+            }
+        });
+        self.update_anki_settings(|settings| settings.deck_name = next_name, cx);
+    }
+
+    fn reset_anki_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = anki::AnkiSettings::default();
+        if let Err(error) = defaults.save() {
+            log::warn!(target: "settings", "Could not reset Anki settings: {error}");
+            self.anki_settings_save_failed = true;
+            cx.notify();
+            return;
+        }
+        self.anki_deck_input.update(cx, |input, cx| {
+            input.edit_text(&defaults.deck_name, cx);
+        });
+        self.anki_settings = defaults;
+        self.anki_settings_save_failed = false;
+        cx.notify();
+    }
+
+    fn open_anki_export_modal(
+        &mut self,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_dictionaries_loaded(cx);
+        let has_current = self.transcript.is_some() && !self.shows_import_page();
+        let default_scope = if has_current && !self.vocabulary.is_empty() {
+            ui::AnkiExportScope::Current
+        } else {
+            ui::AnkiExportScope::Batch
+        };
+        let include_unsaved_current =
+            has_current && self.active_entry.is_none() && !self.vocabulary.is_empty();
+        let modal = ui::AnkiExportModal::new(
+            default_scope,
+            include_unsaved_current,
+            return_focus,
+            cx,
+        );
+        window.focus(&modal.focus);
+        self.anki_export_modal = Some(modal);
+
+        self.anki_scan_request = self.anki_scan_request.wrapping_add(1);
+        let request_id = self.anki_scan_request;
+        let history = self.history.clone();
+        let active = self
+            .active_entry
+            .as_ref()
+            .map(|entry| (entry.folder.clone(), self.vocabulary.len()));
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let summaries = anki::scan_batch_summaries(
+                    &history,
+                    active.as_ref().map(|(folder, count)| (folder.as_path(), *count)),
+                );
+                let _ = sender.send(Message::AnkiBatchScanned(request_id, summaries));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn close_anki_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .anki_export_modal
+            .as_ref()
+            .is_some_and(|modal| modal.exporting)
+        {
+            return;
+        }
+        let return_focus = self
+            .anki_export_modal
+            .take()
+            .and_then(|modal| modal.return_focus);
+        if let Some(target) = return_focus {
+            window.focus(&target);
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn start_anki_export(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.anki_export_modal else {
+            return;
+        };
+        if modal.exporting {
+            return;
+        }
+        self.commit_anki_deck_name(cx);
+
+        let Some((scope, selected_folders, include_unsaved_current, summaries)) =
+            self.anki_export_modal.as_ref().map(|modal| {
+                (
+                    modal.scope,
+                    modal.selected_folders.clone(),
+                    modal.include_unsaved_current,
+                    modal.summaries.clone(),
+                )
+            })
+        else {
+            return;
+        };
+
+        let has_current = self.transcript.is_some() && !self.shows_import_page();
+        let current_snapshot = if has_current
+            && let Some(document) = &self.transcript
+            && !self.vocabulary.is_empty()
+        {
+            Some(anki::CurrentTranscriptSnapshot {
+                folder: self.active_entry.as_ref().map(|entry| entry.folder.clone()),
+                title: self.document_title().to_owned(),
+                created_at: self
+                    .active_entry
+                    .as_ref()
+                    .map_or(Duration::ZERO, Entry::created_at),
+                document: Arc::clone(document),
+                lookups: self
+                    .vocabulary
+                    .iter()
+                    .map(|card| card.lookup.clone())
+                    .collect(),
+            })
+        } else {
+            None
+        };
+
+        let (export_current, history_entries, suggested_stem) = match scope {
+            ui::AnkiExportScope::Current => {
+                let history_entries = self
+                    .active_entry
+                    .clone()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                (current_snapshot, history_entries, self.document_title().to_owned())
+            }
+            ui::AnkiExportScope::Batch => {
+                let entries = summaries
+                    .into_iter()
+                    .filter(|item| selected_folders.contains(&item.entry.folder))
+                    .map(|item| item.entry)
+                    .collect::<Vec<_>>();
+                let current = if include_unsaved_current {
+                    current_snapshot
+                } else {
+                    current_snapshot.filter(|snap| {
+                        snap.folder
+                            .as_ref()
+                            .is_some_and(|folder| selected_folders.contains(folder))
+                    })
+                };
+                let stem = self.anki_settings.effective_deck_name().to_owned();
+                (current, entries, stem)
+            }
+        };
+
+        let no_cards_message = self.locale.text(Text::AnkiNoCardsSelected).to_owned();
+        if export_current.is_none() && history_entries.is_empty() {
+            if let Some(modal) = &mut self.anki_export_modal {
+                modal.error = Some(no_cards_message);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(modal) = &mut self.anki_export_modal {
+            modal.exporting = true;
+            modal.error = None;
+            modal.completed = None;
+        }
+
+        let filename = format!("{}.apkg", sanitize_filename(&suggested_stem));
+        let directory = directories::UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                self.active_entry
+                    .as_ref()
+                    .map(|entry| entry.folder.clone())
+                    .filter(|path| path.is_dir())
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let destination = cx.prompt_for_new_path(&directory, Some(&filename));
+        let settings = self.anki_settings.clone();
+        let language = self.dictionary_language;
+        let indices = self.dictionary_indices.clone();
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = async {
+                    let Some(mut path) = destination.await?? else {
+                        return Ok(None);
+                    };
+                    let append_extension = path.extension().is_none();
+                    if append_extension {
+                        path.set_extension("apkg");
+                    } else if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("apkg"))
+                    {
+                        anyhow::bail!(Text::AnkiExportExtension);
+                    }
+                    anki::export_apkg(anki::ExportRequest {
+                        path,
+                        replace_existing: !append_extension,
+                        settings,
+                        language,
+                        loaded_indices: indices,
+                        current: export_current,
+                        history_entries,
+                    })
+                    .map(Some)
+                }
+                .await;
+                let _ = sender.send(Message::AnkiExported(result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn document_title(&self) -> &str {
+        self.active_entry.as_ref().map_or_else(
+            || {
+                self.source
+                    .as_ref()
+                    .map_or(self.locale.text(Text::Transcript), |source| {
+                        source.stem(self.locale)
+                    })
+            },
+            Entry::title,
+        )
+    }
+
+    fn clamped_video_height(&self, window: &Window) -> f32 {
+        self.video_height
+            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window))
+    }
+
+    fn begin_video_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
+        self.video_resize = Some(VideoResize {
+            start_y: y,
+            start_height: self.clamped_video_height(window),
+        });
+        cx.notify();
+    }
+
+    fn update_video_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.video_resize else {
+            return;
+        };
+        let next = (drag.start_height + f32::from(y - drag.start_y))
+            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window));
+        if (next - self.video_height).abs() >= 0.5 {
+            self.video_height = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_video_resize(&mut self, cx: &mut Context<Self>) {
+        if self.video_resize.take().is_some() {
+            persist_video_height(self.video_height);
+            cx.notify();
+        }
+    }
+
+    fn step_video_height(&mut self, delta: f32, window: &Window, cx: &mut Context<Self>) {
+        let next = (self.clamped_video_height(window) + delta)
+            .clamp(MIN_VIDEO_HEIGHT, max_video_height(window));
+        if (next - self.video_height).abs() >= 0.5 {
+            self.video_height = next;
+            persist_video_height(self.video_height);
+            cx.notify();
+        }
+    }
+
+    fn reset_video_height(&mut self, cx: &mut Context<Self>) {
+        self.video_resize = None;
+        self.video_height = DEFAULT_VIDEO_HEIGHT;
+        persist_video_height(self.video_height);
+        cx.notify();
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n' | '\t' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "ListenFolio".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn max_video_height(window: &Window) -> f32 {
+    (f32::from(window.viewport_size().height) - 320.).clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT)
+}
+
+fn parse_video_height(raw: &str) -> Option<f32> {
+    let height = raw.trim().parse::<f32>().ok()?;
+    height
+        .is_finite()
+        .then_some(height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT))
+}
+
+fn load_video_height() -> f32 {
+    let saved = crate::app_dirs::config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("video_height")));
+    match saved {
+        Ok(raw) => parse_video_height(&raw).unwrap_or(DEFAULT_VIDEO_HEIGHT),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_VIDEO_HEIGHT,
+        Err(error) => {
+            log::warn!(target: "外觀", "無法讀取影片高度設定：{error}");
+            DEFAULT_VIDEO_HEIGHT
+        }
+    }
+}
+
+fn persist_video_height(height: f32) {
+    let save = || -> std::io::Result<()> {
+        let directory = crate::app_dirs::config_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(
+            directory.join("video_height"),
+            format!("{:.0}", height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT)),
+        )
+    };
+    if let Err(error) = save() {
+        log::warn!(target: "外觀", "無法儲存影片高度設定：{error}");
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.video_decoder = None;
+        if let Some(job) = &self.transcribing {
+            job.control.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+mod video_height_tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_clamps_saved_video_height() {
+        assert_eq!(parse_video_height("320\n"), Some(320.));
+        assert_eq!(parse_video_height("40"), Some(MIN_VIDEO_HEIGHT));
+        assert_eq!(parse_video_height("2000"), Some(MAX_VIDEO_HEIGHT));
+        assert_eq!(parse_video_height("NaN"), None);
+        assert_eq!(parse_video_height("invalid"), None);
+    }
+}

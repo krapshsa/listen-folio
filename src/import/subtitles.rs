@@ -1,0 +1,654 @@
+use listenfolio_transcription::transcript::{Segment, Transcript, Word};
+use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
+
+const WINDOW_MARGIN_MS: u64 = 2_500;
+const MAX_WINDOW_WORDS: usize = 240;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleCue {
+    pub start: Duration,
+    pub end: Duration,
+    pub text: String,
+}
+
+pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
+    let cleaned = content.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+
+    for block in cleaned.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() || is_vtt_metadata_block(lines[0]) {
+            continue;
+        }
+        let Some(time_line_index) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let Some((start, end)) = parse_time_range(lines[time_line_index]) else {
+            continue;
+        };
+        let body = join_cue_lines(&lines[time_line_index + 1..]);
+        if body.is_empty() {
+            continue;
+        }
+        let deduped = trim_rolling_duplicate(cues.last(), &body, start);
+        if deduped.is_empty() {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start,
+            end: end.max(start),
+            text: deduped,
+        });
+    }
+    cues
+}
+
+pub fn align_with_transcript(cues: &[SubtitleCue], whisper: &Transcript) -> Transcript {
+    if cues.is_empty() {
+        return whisper.clone();
+    }
+    let whisper_words: Vec<TimedWhisperWord> = whisper
+        .segments
+        .iter()
+        .flat_map(|segment| segment.words.iter())
+        .map(|word| TimedWhisperWord {
+            norm: normalize_word(&word.text),
+            start_ms: word.start.as_millis() as u64,
+            end_ms: word.end.as_millis() as u64,
+        })
+        .collect();
+    let duration_ms = whisper.duration.as_millis() as u64;
+    let mut cursor = 0usize;
+    let mut prev_end_ms = 0u64;
+    let mut segments = Vec::with_capacity(cues.len());
+
+    for cue in cues {
+        let cue_words = split_cue_words(&cue.text);
+        if cue_words.is_empty() {
+            continue;
+        }
+        let cue_start_ms = (cue.start.as_millis() as u64).min(duration_ms);
+        let cue_end_ms = (cue.end.as_millis() as u64)
+            .max(cue_start_ms)
+            .min(duration_ms);
+        let (window_start_idx, window_end_idx) =
+            find_window(&whisper_words, cursor, cue_start_ms, cue_end_ms);
+        let (matched, last_matched_offset) =
+            align_cue_to_window(&cue_words, &whisper_words[window_start_idx..window_end_idx]);
+        if let Some(offset) = last_matched_offset {
+            cursor = (window_start_idx + offset + 1).min(whisper_words.len());
+        }
+        let timed_words = build_timed_words(
+            &cue_words,
+            &matched,
+            CueBounds {
+                cue_start_ms,
+                cue_end_ms,
+                prev_end_ms,
+                duration_ms,
+            },
+        );
+        if let (Some(first), Some(last)) = (timed_words.first(), timed_words.last()) {
+            prev_end_ms = last.end.as_millis() as u64;
+            segments.push(Segment {
+                start: first.start,
+                end: last.end,
+                words: timed_words,
+            });
+        }
+    }
+
+    if segments.is_empty() {
+        return whisper.clone();
+    }
+    Transcript {
+        duration: whisper.duration,
+        segments,
+    }
+}
+
+struct CueWord {
+    text: String,
+    norm: String,
+    space_before: bool,
+    weight: u64,
+}
+
+struct TimedWhisperWord {
+    norm: String,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CueBounds {
+    cue_start_ms: u64,
+    cue_end_ms: u64,
+    prev_end_ms: u64,
+    duration_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    SkipCue,
+    SkipWhisper,
+    Match1To1,
+    Match1To2,
+    Match2To1,
+}
+
+fn find_window(
+    words: &[TimedWhisperWord],
+    cursor: usize,
+    cue_start_ms: u64,
+    cue_end_ms: u64,
+) -> (usize, usize) {
+    if cursor >= words.len() {
+        return (words.len(), words.len());
+    }
+    let low_time = cue_start_ms.saturating_sub(WINDOW_MARGIN_MS);
+    let high_time = cue_end_ms.saturating_add(WINDOW_MARGIN_MS);
+    let start = words[cursor..]
+        .partition_point(|word| word.end_ms < low_time)
+        .saturating_add(cursor);
+    let end = words[start..]
+        .partition_point(|word| word.start_ms <= high_time)
+        .saturating_add(start)
+        .min(start.saturating_add(MAX_WINDOW_WORDS));
+    (start, end)
+}
+
+fn align_cue_to_window(
+    cue: &[CueWord],
+    window: &[TimedWhisperWord],
+) -> (Vec<Option<(u64, u64)>>, Option<usize>) {
+    if cue.is_empty() || window.is_empty() {
+        return (vec![None; cue.len()], None);
+    }
+    let (scores, trace) = fill_alignment_tables(cue, window);
+    backtrack_alignment(cue, window, &scores, &trace)
+}
+
+fn fill_alignment_tables(
+    cue: &[CueWord],
+    window: &[TimedWhisperWord],
+) -> (Vec<i32>, Vec<Step>) {
+    let n = cue.len();
+    let m = window.len();
+    let width = m + 1;
+    let mut scores = vec![i32::MIN / 4; (n + 1) * width];
+    let mut trace = vec![Step::SkipCue; (n + 1) * width];
+    scores[0] = 0;
+    for i in 1..=n {
+        scores[i * width] = (i as i32) * -2;
+        trace[i * width] = Step::SkipCue;
+    }
+    for j in 1..=m {
+        scores[j] = -(j as i32);
+        trace[j] = Step::SkipWhisper;
+    }
+
+    for i in 1..=n {
+        for j in 1..=m {
+            let mut best = scores[(i - 1) * width + j] - 2;
+            let mut step = Step::SkipCue;
+
+            let skip_w = scores[i * width + (j - 1)] - 1;
+            if skip_w > best {
+                best = skip_w;
+                step = Step::SkipWhisper;
+            }
+            if let Some(bonus) = match_score(&cue[i - 1].norm, &window[j - 1].norm) {
+                let candidate = scores[(i - 1) * width + (j - 1)] + bonus;
+                if candidate > best {
+                    best = candidate;
+                    step = Step::Match1To1;
+                }
+            }
+            if j >= 2
+                && joined_equals(&cue[i - 1].norm, &window[j - 2].norm, &window[j - 1].norm)
+            {
+                let candidate = scores[(i - 1) * width + (j - 2)] + 10;
+                if candidate > best {
+                    best = candidate;
+                    step = Step::Match1To2;
+                }
+            }
+            if i >= 2
+                && joined_equals(&window[j - 1].norm, &cue[i - 2].norm, &cue[i - 1].norm)
+            {
+                let candidate = scores[(i - 2) * width + (j - 1)] + 10;
+                if candidate > best {
+                    best = candidate;
+                    step = Step::Match2To1;
+                }
+            }
+
+            scores[i * width + j] = best;
+            trace[i * width + j] = step;
+        }
+    }
+    (scores, trace)
+}
+
+fn backtrack_alignment(
+    cue: &[CueWord],
+    window: &[TimedWhisperWord],
+    scores: &[i32],
+    trace: &[Step],
+) -> (Vec<Option<(u64, u64)>>, Option<usize>) {
+    let n = cue.len();
+    let m = window.len();
+    let width = m + 1;
+    // Semi-global end: allow trailing unmatched Whisper words without penalty.
+    let best_j = (0..=m)
+        .max_by_key(|&j| scores[n * width + j])
+        .unwrap_or(0);
+    let mut aligned = vec![None; n];
+    let mut last_matched_j: Option<usize> = None;
+    let mut i = n;
+    let mut j = best_j;
+    while i > 0 || j > 0 {
+        match trace[i * width + j] {
+            Step::Match1To1 => {
+                let w = &window[j - 1];
+                aligned[i - 1] = Some((w.start_ms, w.end_ms));
+                last_matched_j = Some(last_matched_j.map_or(j - 1, |prev| prev.max(j - 1)));
+                i -= 1;
+                j -= 1;
+            }
+            Step::Match1To2 => {
+                let first = &window[j - 2];
+                let second = &window[j - 1];
+                aligned[i - 1] = Some((first.start_ms, second.end_ms.max(first.start_ms)));
+                last_matched_j = Some(last_matched_j.map_or(j - 1, |prev| prev.max(j - 1)));
+                i -= 1;
+                j -= 2;
+            }
+            Step::Match2To1 => {
+                let w = &window[j - 1];
+                let w1 = cue[i - 2].weight.max(1);
+                let w2 = cue[i - 1].weight.max(1);
+                let span = w.end_ms.saturating_sub(w.start_ms);
+                let mid = w.start_ms + span * w1 / (w1 + w2);
+                aligned[i - 2] = Some((w.start_ms, mid));
+                aligned[i - 1] = Some((mid, w.end_ms.max(mid)));
+                last_matched_j = Some(last_matched_j.map_or(j - 1, |prev| prev.max(j - 1)));
+                i -= 2;
+                j -= 1;
+            }
+            Step::SkipCue => i = i.saturating_sub(1),
+            Step::SkipWhisper => j = j.saturating_sub(1),
+        }
+    }
+    (aligned, last_matched_j)
+}
+
+fn build_timed_words(
+    cue: &[CueWord],
+    matched: &[Option<(u64, u64)>],
+    bounds: CueBounds,
+) -> Vec<Word> {
+    let mut times = vec![(0u64, 0u64); cue.len()];
+    let mut index = 0;
+    while index < cue.len() {
+        if let Some((start, end)) = matched[index] {
+            times[index] = (start, end.max(start));
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        while index < cue.len() && matched[index].is_none() {
+            index += 1;
+        }
+        let run_end = index;
+        let left_time = if run_start > 0 {
+            times[run_start - 1].1
+        } else {
+            bounds.cue_start_ms.max(bounds.prev_end_ms)
+        };
+        let right_time = matched
+            .get(run_end)
+            .and_then(|entry| entry.map(|(start, _)| start))
+            .unwrap_or(bounds.cue_end_ms)
+            .max(left_time);
+        let total_weight: u64 = cue[run_start..run_end]
+            .iter()
+            .map(|word| word.weight.max(1))
+            .sum();
+        let mut cursor_weight = 0u64;
+        for pos in run_start..run_end {
+            let start = left_time + (right_time - left_time) * cursor_weight / total_weight;
+            cursor_weight += cue[pos].weight.max(1);
+            let end = left_time + (right_time - left_time) * cursor_weight / total_weight;
+            times[pos] = (start, end.max(start));
+        }
+    }
+
+    let mut floor = bounds.prev_end_ms;
+    cue.iter()
+        .zip(times)
+        .map(|(word, (raw_start, raw_end))| {
+            let start = raw_start.clamp(floor, bounds.duration_ms);
+            let end = raw_end.clamp(start, bounds.duration_ms);
+            floor = end;
+            Word {
+                text: word.text.clone(),
+                space_before: word.space_before,
+                start: Duration::from_millis(start),
+                end: Duration::from_millis(end),
+                confidence: None,
+            }
+        })
+        .collect()
+}
+
+fn match_score(left: &str, right: &str) -> Option<i32> {
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    if left == right {
+        return Some(10);
+    }
+    if is_close_word(left, right) {
+        return Some(5);
+    }
+    None
+}
+
+fn joined_equals(target: &str, first: &str, second: &str) -> bool {
+    !target.is_empty()
+        && !first.is_empty()
+        && !second.is_empty()
+        && target.len() == first.len() + second.len()
+        && target.starts_with(first)
+        && target.ends_with(second)
+}
+
+fn is_close_word(left: &str, right: &str) -> bool {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    if left_chars.len().min(right_chars.len()) < 4
+        || left_chars.len().abs_diff(right_chars.len()) > 1
+    {
+        return false;
+    }
+    edit_distance_at_most_one(&left_chars, &right_chars)
+}
+
+fn edit_distance_at_most_one(a: &[char], b: &[char]) -> bool {
+    if a.len() == b.len() {
+        return a.iter().zip(b).filter(|(x, y)| x != y).count() <= 1;
+    }
+    let (shorter, longer) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let mut i = 0;
+    let mut j = 0;
+    let mut diffs = 0;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    true
+}
+
+fn split_cue_words(text: &str) -> Vec<CueWord> {
+    let mut words: Vec<CueWord> = Vec::new();
+    let mut prefix = String::new();
+    let mut space_before = false;
+    for (_, piece) in text.split_word_bound_indices() {
+        if piece.chars().all(char::is_whitespace) {
+            space_before = !words.is_empty();
+        } else if piece.chars().any(char::is_alphanumeric) {
+            prefix.push_str(piece);
+            let combined = std::mem::take(&mut prefix);
+            let norm = normalize_word(&combined);
+            let weight = combined.chars().count().max(1) as u64;
+            words.push(CueWord {
+                text: combined,
+                norm,
+                space_before,
+                weight,
+            });
+            space_before = false;
+        } else if !space_before && let Some(word) = words.last_mut() {
+            word.text.push_str(piece);
+        } else {
+            prefix.push_str(piece);
+        }
+    }
+    if let Some(word) = words.last_mut() {
+        word.text.push_str(&prefix);
+    }
+    words
+}
+
+fn normalize_word(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_vtt_metadata_block(first_line: &str) -> bool {
+    first_line.starts_with("WEBVTT")
+        || first_line.starts_with("NOTE")
+        || first_line.starts_with("STYLE")
+        || first_line.starts_with("REGION")
+}
+
+fn parse_time_range(line: &str) -> Option<(Duration, Duration)> {
+    let (raw_start, raw_end_part) = line.split_once("-->")?;
+    let start = parse_timestamp(raw_start.trim())?;
+    let end_token = raw_end_part.split_whitespace().next()?;
+    let end = parse_timestamp(end_token)?;
+    Some((start, end))
+}
+
+fn parse_timestamp(token: &str) -> Option<Duration> {
+    let normalized = token.trim().replace(',', ".");
+    let (time_part, millis_part) = match normalized.split_once('.') {
+        Some((t, m)) => (t, m),
+        None => (normalized.as_str(), "0"),
+    };
+    let parts: Vec<u64> = time_part
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    if !millis_part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let millis_padded = format!("{millis_part:0<3}");
+    let millis: u64 = millis_padded[..3].parse().ok()?;
+    let total_ms = ((hours * 3600 + minutes * 60 + seconds) * 1000).saturating_add(millis);
+    Some(Duration::from_millis(total_ms))
+}
+
+fn join_cue_lines(lines: &[&str]) -> String {
+    let mut joined = String::new();
+    for line in lines {
+        let cleaned = decode_entities(&strip_tags(line));
+        let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() && needs_line_join_space(&joined, &normalized) {
+            joined.push(' ');
+        }
+        joined.push_str(&normalized);
+    }
+    joined
+}
+
+fn needs_line_join_space(left: &str, right: &str) -> bool {
+    let Some(last) = left.chars().rev().find(|ch| !ch.is_whitespace()) else {
+        return false;
+    };
+    let Some(first) = right.chars().find(|ch| !ch.is_whitespace()) else {
+        return false;
+    };
+    !(is_cjk(last) && is_cjk(first))
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{323af}'
+    )
+}
+
+fn strip_tags(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut inside = false;
+    for ch in line.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => output.push(ch),
+            _ => {}
+        }
+    }
+    output
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn trim_rolling_duplicate(previous: Option<&SubtitleCue>, current: &str, start: Duration) -> String {
+    let Some(prev) = previous else {
+        return current.to_owned();
+    };
+    if start <= prev.end + Duration::from_millis(50) {
+        if current == prev.text {
+            return String::new();
+        }
+        if let Some(rest) = current.strip_prefix(&prev.text) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    current.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whisper_word(text: &str, start_ms: u64, end_ms: u64, space_before: bool) -> Word {
+        Word {
+            text: text.into(),
+            space_before,
+            start: Duration::from_millis(start_ms),
+            end: Duration::from_millis(end_ms),
+            confidence: Some(0.5),
+        }
+    }
+
+    #[test]
+    fn parses_webvtt_and_srt_cues_with_tags_and_entities() {
+        let vtt = "\u{feff}WEBVTT\nKind: captions\nLanguage: en\n\n00:00.500 --> 00:02.100 align:start\n<i>Hello &amp;</i> <00:01.000><c>world!</c>\n\n00:02.100 --> 00:04.000\nSecond\nline\n";
+        let cues = parse_subtitles(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start, Duration::from_millis(500));
+        assert_eq!(cues[0].end, Duration::from_millis(2100));
+        assert_eq!(cues[0].text, "Hello & world!");
+        assert_eq!(cues[1].text, "Second line");
+
+        let srt = "1\r\n00:00:01,250 --> 00:00:03,000\r\n你好\r\n世界\r\n";
+        let srt_cues = parse_subtitles(srt);
+        assert_eq!(srt_cues.len(), 1);
+        assert_eq!(srt_cues[0].text, "你好世界");
+    }
+
+    #[test]
+    fn aligns_official_subtitle_text_onto_whisper_dtw_timestamps() {
+        let whisper = Transcript {
+            duration: Duration::from_secs(5),
+            segments: vec![Segment {
+                start: Duration::from_millis(400),
+                end: Duration::from_millis(3200),
+                words: vec![
+                    whisper_word("Welcome", 400, 900, false),
+                    whisper_word("to", 950, 1100, true),
+                    whisper_word("chat", 1200, 1600, true),
+                    whisper_word("gpt", 1600, 2100, true),
+                    whisper_word("demo", 2400, 3200, true),
+                ],
+            }],
+        };
+        let cues = vec![SubtitleCue {
+            start: Duration::from_millis(300),
+            end: Duration::from_millis(3400),
+            text: "Welcome to ChatGPT demo!".into(),
+        }];
+
+        let aligned = align_with_transcript(&cues, &whisper);
+        let words = &aligned.segments[0].words;
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].text, "Welcome");
+        assert_eq!(words[0].start, Duration::from_millis(400));
+        assert_eq!(words[2].text, "ChatGPT");
+        assert_eq!(words[2].start, Duration::from_millis(1200));
+        assert_eq!(words[2].end, Duration::from_millis(2100));
+        assert_eq!(words[3].text, "demo!");
+        assert_eq!(words[3].start, Duration::from_millis(2400));
+        assert_eq!(words[3].confidence, None);
+    }
+
+    #[test]
+    fn interpolates_unmatched_words_monotonically_within_cue_bounds() {
+        let whisper = Transcript {
+            duration: Duration::from_secs(6),
+            segments: vec![Segment {
+                start: Duration::from_millis(500),
+                end: Duration::from_millis(4500),
+                words: vec![
+                    whisper_word("Start", 500, 1000, false),
+                    whisper_word("end", 4000, 4500, true),
+                ],
+            }],
+        };
+        let cues = vec![SubtitleCue {
+            start: Duration::from_millis(400),
+            end: Duration::from_millis(4600),
+            text: "Start extra middle end".into(),
+        }];
+
+        let aligned = align_with_transcript(&cues, &whisper);
+        let words = &aligned.segments[0].words;
+        assert_eq!(words[0].start, Duration::from_millis(500));
+        assert_eq!(words[3].start, Duration::from_millis(4000));
+        assert!(words[1].start >= words[0].end);
+        assert!(words[2].start >= words[1].end);
+        assert!(words[2].end <= words[3].start);
+    }
+}

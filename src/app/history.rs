@@ -1,0 +1,1274 @@
+use super::{
+    Document, HistoryDeletion, HistoryMenu, HistoryRename, HistoryTarget, Message, OpeningHistory,
+    RenameLocation, RenameState, Workspace, vocabulary::Lookup,
+};
+use crate::i18n::{Locale, Text};
+use crate::import::{Audio, Format, Source, SourceLink};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use gpui::{Context, FocusHandle, Pixels, Point, Window, px};
+use listenfolio_transcription::transcript::Transcript;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, BufWriter, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+mod rename;
+pub(super) use rename::Title as RenameTitle;
+
+pub(super) const DOCUMENT_TITLE_LINE_HEIGHT: Pixels = px(38.);
+
+const METADATA: &str = "metadata.json";
+const TRANSCRIPT: &str = "transcript.json";
+const AUDIO: &str = "audio.mp3";
+const VOCABULARY: &str = "vocabulary.json";
+const OPEN_STATUS_DELAY: Duration = Duration::from_millis(150);
+
+struct OpenedHistory {
+    entry: Entry,
+    document: Document,
+    media: Audio,
+    vocabulary: Result<Vec<Lookup>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Metadata {
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_title: Option<String>,
+    source_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
+    media_type: String,
+    duration: Duration,
+    created_at: Duration,
+}
+
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub(super) folder: PathBuf,
+    metadata: Metadata,
+}
+
+impl Entry {
+    pub(super) fn title(&self) -> &str {
+        self.metadata.title_in(&self.folder)
+    }
+
+    pub(super) fn media_type(&self, locale: Locale) -> &str {
+        match self.metadata.media_type.as_str() {
+            "音訊" => locale.text(Text::Audio),
+            label => label,
+        }
+    }
+
+    pub(super) fn source_name(&self) -> &str {
+        &self.metadata.source_name
+    }
+
+    pub(super) fn source_link(&self) -> Option<SourceLink> {
+        self.metadata
+            .source_url
+            .as_deref()
+            .and_then(SourceLink::from_url)
+    }
+
+    pub(super) fn duration(&self) -> Duration {
+        self.metadata.duration
+    }
+
+    pub(super) fn created_at(&self) -> Duration {
+        self.metadata.created_at
+    }
+
+    pub(super) fn audio_path(&self) -> PathBuf {
+        self.folder.join(AUDIO)
+    }
+
+    pub(super) fn media(&self) -> Audio {
+        let video = ["source.mp4", "source.mkv"]
+            .into_iter()
+            .map(|name| self.folder.join(name))
+            .find(|path| path.is_file());
+        Audio::from_archive(self.audio_path(), video)
+    }
+
+    pub(super) fn load_document(&self) -> Result<Document> {
+        read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
+    }
+
+    fn load(&self) -> Result<Document> {
+        self.load_document()
+    }
+
+    pub(super) fn save_edits(&self, transcript: &Transcript) -> Result<()> {
+        write_json(&self.folder.join(TRANSCRIPT), transcript)
+    }
+
+    pub(super) fn load_vocabulary(&self) -> Result<Vec<Lookup>> {
+        match read_json(&self.folder.join(VOCABULARY)) {
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(Vec::new())
+            }
+            stored => stored,
+        }
+    }
+
+    pub(super) fn update_vocabulary<'a>(
+        &self,
+        pending: impl Iterator<Item = &'a Lookup>,
+        removed: Option<(usize, usize)>,
+    ) -> Result<Vec<Lookup>> {
+        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let _lock = lock_history(root)?;
+        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
+        ensure!(
+            metadata.created_at == self.metadata.created_at,
+            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+        );
+        let mut saved = self.load_vocabulary()?;
+        let previous_len = saved.len();
+        saved.retain(|lookup| Some(lookup.position()) != removed);
+        let removed_from_disk = saved.len() != previous_len;
+        let remaining_len = saved.len();
+        let mut positions = saved.iter().map(Lookup::position).collect::<HashSet<_>>();
+        saved.extend(
+            pending
+                .filter(|lookup| Some(lookup.position()) != removed)
+                .filter(|lookup| positions.insert(lookup.position()))
+                .cloned(),
+        );
+        if removed_from_disk || saved.len() != remaining_len {
+            write_json(&self.folder.join(VOCABULARY), &saved)?;
+        }
+        Ok(saved)
+    }
+
+    fn rename(&self, RenameTitle(title): RenameTitle) -> Result<Self> {
+        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let _lock = lock_history(root).context("無法鎖定逐字稿資料目錄")?;
+        let folder = root.join(&title);
+        let mut metadata: Metadata = read_json(&self.folder.join(METADATA))?;
+        ensure!(
+            metadata.created_at == self.metadata.created_at,
+            "這份逐字稿已移動，請重新開啟 ListenFolio 後再試。"
+        );
+        if folder != self.folder {
+            let parent = root.canonicalize().context("找不到逐字稿資料目錄")?;
+            let source = self.folder.file_name().context("找不到逐字稿資料夾名稱")?;
+            metadata.title = metadata.title_in(&self.folder).to_owned();
+            // Until the move finishes, readers still see the title of the original folder.
+            metadata.pending_title = Some(title.clone());
+            write_json(&self.folder.join(METADATA), &metadata)
+                .context("無法儲存新名稱，請確認資料夾可寫入。")?;
+            rename::move_folder(&parent.join(source), &parent.join(&title))
+                .map_err(rename_folder_error)?;
+        }
+        metadata.title = title;
+        metadata.pending_title = None;
+        let result = write_json(&folder.join(METADATA), &metadata);
+        if folder == self.folder {
+            result.context("無法儲存新名稱，請確認資料夾可寫入。")?;
+        } else if let Err(error) = result {
+            // A matching pending title already records the move if this write fails.
+            log::warn!(target: "歷史", "{error:#}");
+        }
+        Ok(Self { folder, metadata })
+    }
+
+    fn stage_deletion(&self, root: &Path) -> Result<tempfile::TempDir> {
+        let _lock = lock_history(root).context("無法鎖定逐字稿資料目錄")?;
+        let root = root.canonicalize().context("找不到逐字稿資料目錄")?;
+        let name = self.folder.file_name().context("找不到逐字稿資料夾名稱")?;
+        let folder = self.folder.canonicalize().context("找不到這份逐字稿")?;
+        ensure!(folder == root.join(name), "這份逐字稿不在歷史資料目錄內。");
+        let metadata: Metadata = read_json(&folder.join(METADATA))?;
+        ensure!(
+            metadata.created_at == self.metadata.created_at,
+            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+        );
+        let staging = tempfile::Builder::new()
+            .prefix(".deleted-")
+            .tempdir_in(&root)?;
+        // Move the archive out of the history list before recursive cleanup can fail.
+        rename::move_folder(&folder, &staging.path().join("archive"))
+            .context("無法移除逐字稿資料夾，請關閉使用該資料夾的程式後再試。")?;
+        Ok(staging)
+    }
+
+    fn delete(&self) -> Result<Option<String>> {
+        let staging = self.stage_deletion(&root()?)?;
+        let path = staging.path().to_path_buf();
+        Ok(staging
+            .close()
+            .err()
+            .map(|error| format!("已移除逐字稿，但無法清理「{}」：{error}", path.display())))
+    }
+}
+
+fn lock_history(root: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".rename.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn rename_folder_error(error: io::Error) -> anyhow::Error {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => anyhow!(Text::DuplicateName),
+        io::ErrorKind::PermissionDenied => {
+            anyhow!(error).context("無法重新命名資料夾，請關閉使用該資料夾的程式或檢查權限。")
+        }
+        _ => anyhow!(error).context("無法重新命名逐字稿資料夾"),
+    }
+}
+
+fn root() -> Result<PathBuf> {
+    Ok(crate::app_dirs::data_dir()?.join("transcripts"))
+}
+
+pub(super) fn load() -> Result<Vec<Entry>> {
+    scan(&root()?)
+}
+
+fn scan(root: &Path) -> Result<Vec<Entry>> {
+    let folders = match root.read_dir() {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("無法讀取逐字稿資料夾"),
+    };
+    let mut entries = Vec::new();
+    for folder in folders {
+        let folder = folder?;
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        let folder = folder.path();
+        match read_json(&folder.join(METADATA)) {
+            Ok(metadata) => entries.push(Entry { folder, metadata }),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => log::warn!(target: "歷史", "{error:#}"),
+        }
+    }
+    Ok(entries)
+}
+
+fn store(root: &Path, source: &Source, audio: &Audio, transcript: &Transcript) -> Result<Entry> {
+    fs::create_dir_all(root).context("無法建立逐字稿資料目錄")?;
+    let folder = tempfile::Builder::new()
+        .prefix("transcript-")
+        .tempdir_in(root)
+        .context("無法建立這份逐字稿的資料夾")?;
+    copy_media(&audio.path, &folder.path().join(AUDIO))?;
+    copy_original(source, audio.video.as_deref(), folder.path())?;
+    write_json(&folder.path().join(TRANSCRIPT), transcript)?;
+    let metadata = Metadata::new(source, transcript.duration);
+    // A concurrent scan can discover the entry only after all of its files are ready.
+    write_json(&folder.path().join(METADATA), &metadata)?;
+    Ok(Entry {
+        folder: folder.keep(),
+        metadata,
+    })
+}
+
+fn copy_original(source: &Source, video: Option<&Path>, folder: &Path) -> Result<()> {
+    if let Source::Local(path) = source {
+        let original = match Format::from_path(path) {
+            Some(Format::Mp4) => Some("source.mp4"),
+            Some(Format::M4a) => Some("source.m4a"),
+            _ => None,
+        };
+        if let Some(original) = original {
+            copy_media(path, &folder.join(original))?;
+        }
+    } else if let Some(path) = video {
+        let name = path.file_name().context("找不到影片檔名")?;
+        copy_media(path, &folder.join(name))?;
+    }
+    Ok(())
+}
+
+impl Metadata {
+    fn title_in(&self, folder: &Path) -> &str {
+        self.pending_title
+            .as_deref()
+            .filter(|title| rename::folder_has_title(folder, title))
+            .unwrap_or(&self.title)
+    }
+
+    fn new(source: &Source, duration: Duration) -> Self {
+        Self {
+            title: source.stem(Locale::default()).to_owned(),
+            pending_title: None,
+            source_name: source.name(Locale::default()),
+            source_url: source.source_link().map(|link| link.url),
+            media_type: source.label(Locale::default()).to_owned(),
+            duration,
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn copy_media(from: &Path, to: &Path) -> Result<()> {
+    let copy = || -> io::Result<()> {
+        let mut original = File::open(from)?;
+        let mut archived = File::create(to)?;
+        io::copy(&mut original, &mut archived)?;
+        archived.sync_all()
+    };
+    copy().with_context(|| format!("無法儲存媒體「{}」", from.display()))
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let read = || -> Result<T> { Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?) };
+    read().with_context(|| format!("無法讀取「{}」", path.display()))
+}
+
+fn write_json(path: &Path, record: &impl Serialize) -> Result<()> {
+    let write = || -> Result<()> {
+        let parent = path.parent().context("找不到逐字稿資料夾")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer(&mut writer, record)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    };
+    write().with_context(|| format!("無法儲存「{}」", path.display()))
+}
+
+impl Workspace {
+    pub(super) fn can_show_history_actions(&self) -> bool {
+        self.can_switch_history() && !self.history_loading
+    }
+
+    pub(super) fn can_manage_history(&self) -> bool {
+        self.can_import() && !self.history_loading
+    }
+
+    pub(super) fn open_history_menu(
+        &mut self,
+        entry: Entry,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_manage_history() {
+            return;
+        }
+        let return_focus = self
+            .history_menu
+            .as_ref()
+            .map(|menu| menu.target.return_focus.clone())
+            .or_else(|| window.focused(cx))
+            .unwrap_or_else(|| self.focus.clone());
+        self.export_menu_open = false;
+        self.word_menu = None;
+        self.word_gesture = None;
+        self.history_menu = Some(HistoryMenu {
+            target: HistoryTarget {
+                entry,
+                return_focus,
+            },
+            position,
+        });
+        window.focus(&self.history_menu_focus);
+        cx.notify();
+    }
+
+    pub(super) fn close_history_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.history_menu.take() {
+            window.focus(&menu.target.return_focus);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reveal_history_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.history_menu {
+            cx.open_with_system(&menu.target.entry.folder);
+            self.close_history_menu(window, cx);
+        }
+    }
+
+    pub(super) fn confirm_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(HistoryMenu { target, .. }) = self.history_menu.take() else {
+            return;
+        };
+        self.history_deletion = Some(HistoryDeletion::Confirming(Box::new(target)));
+        self.history_open_error = None;
+        window.focus(&self.history_delete_focus.cancel);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.take_confirming_history_delete() {
+            window.focus(&target.return_focus);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn accept_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.take_confirming_history_delete() {
+            self.delete_history(target, window, cx);
+        }
+    }
+
+    pub(super) fn is_confirming_history_delete(&self) -> bool {
+        matches!(self.history_deletion, Some(HistoryDeletion::Confirming(_)))
+    }
+
+    pub(super) fn focus_next_history_delete_action(&self, window: &mut Window) {
+        self.focus_history_delete_action(window, &self.history_delete_focus.cancel);
+    }
+
+    pub(super) fn focus_previous_history_delete_action(&self, window: &mut Window) {
+        self.focus_history_delete_action(window, &self.history_delete_focus.confirm);
+    }
+
+    fn focus_history_delete_action(&self, window: &mut Window, fallback: &FocusHandle) {
+        let next = if self.history_delete_focus.cancel.is_focused(window) {
+            &self.history_delete_focus.confirm
+        } else if self.history_delete_focus.confirm.is_focused(window) {
+            &self.history_delete_focus.cancel
+        } else {
+            fallback
+        };
+        window.focus(next);
+    }
+
+    fn take_confirming_history_delete(&mut self) -> Option<HistoryTarget> {
+        if matches!(self.history_deletion, Some(HistoryDeletion::Confirming(_)))
+            && let Some(HistoryDeletion::Confirming(target)) = self.history_deletion.take()
+        {
+            Some(*target)
+        } else {
+            None
+        }
+    }
+
+    fn delete_history(
+        &mut self,
+        target: HistoryTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let HistoryTarget {
+            entry,
+            return_focus,
+        } = target;
+        let folder = entry.folder.clone();
+        let resume_at = self.suspend_history_media(&folder);
+        self.history_deletion = Some(HistoryDeletion::Deleting(folder.clone()));
+        let task = cx
+            .background_executor()
+            .spawn(async move { entry.delete() });
+        cx.spawn_in(window, async move |view, cx| {
+            let deletion = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                let removed = deletion.is_ok();
+                view.finish_history_delete(&folder, deletion, resume_at, cx);
+                window.focus(if removed {
+                    &view.history_navigation_focus
+                } else {
+                    &return_focus
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_history_delete(
+        &mut self,
+        folder: &Path,
+        deletion: Result<Option<String>>,
+        resume_at: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_deletion = None;
+        match deletion {
+            Ok(cleanup_warning) => {
+                self.history.retain(|entry| entry.folder != folder);
+                if self.is_active_history(folder) {
+                    self.reset_document(cx);
+                }
+                if let Some(warning) = &cleanup_warning {
+                    log::warn!(target: "歷史", "{warning}");
+                }
+                self.history_open_error = cleanup_warning.map(|_| Text::HistoryCleanupFailed);
+            }
+            Err(error) => {
+                log::error!(target: "歷史", "無法刪除逐字稿：{error:#}");
+                self.history_open_error = Some(Text::HistoryDeleteFailed);
+                if self.is_active_history(folder) {
+                    self.restore_history_media(resume_at, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(HistoryMenu { target, .. }) = self.history_menu.take() else {
+            return;
+        };
+        self.begin_history_rename(target, RenameLocation::Sidebar, window, cx);
+    }
+
+    pub(super) fn start_active_document_rename(
+        &mut self,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_manage_history() {
+            return;
+        }
+        let Some(entry) = self.active_entry.clone() else {
+            return;
+        };
+        self.export_menu_open = false;
+        self.history_menu = None;
+        self.word_menu = None;
+        self.word_gesture = None;
+        self.editing_word = None;
+        self.begin_history_rename(
+            HistoryTarget {
+                entry,
+                return_focus,
+            },
+            RenameLocation::DocumentTitle,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_history_rename(
+        &mut self,
+        target: HistoryTarget,
+        location: RenameLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input_height = match location {
+            RenameLocation::Sidebar => px(22.),
+            RenameLocation::DocumentTitle => DOCUMENT_TITLE_LINE_HEIGHT,
+        };
+        self.rename_input.update(cx, |input, cx| {
+            input.set_height(input_height);
+            input.edit_text(target.entry.title(), cx);
+            input.select_all();
+            input.focus(window);
+        });
+        self.history_rename = Some(HistoryRename {
+            target,
+            location,
+            state: RenameState::Editing(None),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn cancel_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .history_rename
+            .as_ref()
+            .is_some_and(|rename| matches!(rename.state, RenameState::Editing(_)))
+        {
+            self.close_history_rename(window, cx);
+        }
+    }
+
+    fn close_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rename) = self.history_rename.take() {
+            window.focus(&rename.target.return_focus);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn commit_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = &mut self.history_rename else {
+            return;
+        };
+        if !matches!(rename.state, RenameState::Editing(_)) {
+            return;
+        }
+        let title = match RenameTitle::normalize(self.rename_input.read(cx).text()) {
+            Ok(title) => title,
+            Err(error) => {
+                rename.state = RenameState::Editing(Some(
+                    error
+                        .downcast_ref::<Text>()
+                        .copied()
+                        .unwrap_or(Text::HistoryRenameFailed),
+                ));
+                self.rename_input.read(cx).focus(window);
+                cx.notify();
+                return;
+            }
+        };
+        let entry = rename.target.entry.clone();
+        rename.state = RenameState::Saving;
+        let resume_at = self.suspend_history_media(&entry.folder);
+        self.rename_input
+            .update(cx, |input, _| input.set_read_only(true));
+        let task = cx
+            .background_executor()
+            .spawn(async move { entry.rename(title) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.finish_history_rename(result, resume_at, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_history_rename(
+        &mut self,
+        result: Result<Entry>,
+        resume_at: Option<Duration>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_input
+            .update(cx, |input, _| input.set_read_only(false));
+        let Some(rename) = &self.history_rename else {
+            return;
+        };
+        let folder = rename.target.entry.folder.clone();
+        let location = rename.location;
+        let return_focus = rename.target.return_focus.clone();
+        let active = self.is_active_history(&folder);
+        match result {
+            Ok(entry) => {
+                self.use_renamed_entry(&folder, entry);
+                self.history_rename = None;
+                let next_focus = match location {
+                    RenameLocation::Sidebar => &self.history_navigation_focus,
+                    RenameLocation::DocumentTitle => &return_focus,
+                };
+                window.focus(next_focus);
+            }
+            Err(error) => {
+                log::error!(target: "歷史", "無法重新命名逐字稿：{error:#}");
+                if let Some(rename) = &mut self.history_rename {
+                    rename.state = RenameState::Editing(Some(
+                        error
+                            .downcast_ref::<Text>()
+                            .copied()
+                            .unwrap_or(Text::HistoryRenameFailed),
+                    ));
+                }
+                self.rename_input.read(cx).focus(window);
+            }
+        }
+        if active {
+            self.restore_history_media(resume_at, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn is_active_history(&self, folder: &Path) -> bool {
+        self.active_entry
+            .as_ref()
+            .is_some_and(|entry| entry.folder == folder)
+    }
+
+    pub(super) fn is_highlighted_history(&self, folder: &Path) -> bool {
+        self.opening_history
+            .as_ref()
+            .map(|opening| opening.folder.as_path())
+            .or_else(|| self.active_entry.as_ref().map(|entry| entry.folder.as_path()))
+            .is_some_and(|current| current == folder)
+    }
+
+    pub(super) fn is_showing_opening_status(&self, folder: &Path) -> bool {
+        self.opening_history
+            .as_ref()
+            .is_some_and(|opening| opening.show_status && opening.folder == folder)
+    }
+
+    pub(super) fn cancel_opening_history(&mut self) -> bool {
+        if self.opening_history.take().is_some() {
+            self.history_open_request = self.history_open_request.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn history_media_in_use(&self) -> bool {
+        let renaming_active = self.history_rename.as_ref().is_some_and(|rename| {
+            matches!(rename.state, RenameState::Saving)
+                && self.is_active_history(&rename.target.entry.folder)
+        });
+        renaming_active
+            || matches!(&self.history_deletion, Some(HistoryDeletion::Deleting(folder)) if self.is_active_history(folder))
+    }
+
+    fn suspend_history_media(&mut self, folder: &Path) -> Option<Duration> {
+        if !self.is_active_history(folder) {
+            return None;
+        }
+        self.refresh_playhead();
+        let resume_at = self.playing.then_some(self.position);
+        // Windows can refuse a directory move while a decoder holds media open.
+        self.player = None;
+        self.video_decoder = None;
+        self.playing = false;
+        resume_at
+    }
+
+    fn restore_history_media(&mut self, resume_at: Option<Duration>, cx: &mut Context<Self>) {
+        if let Some(position) = resume_at {
+            self.play(Some(position), cx);
+        } else {
+            self.start_video(self.position, cx);
+        }
+    }
+
+    fn use_renamed_entry(&mut self, old_folder: &Path, entry: Entry) {
+        self.history.retain(|entry| entry.folder != old_folder);
+        if self.is_active_history(old_folder) {
+            self.active_entry = Some(entry.clone());
+            if let Some(saved) = &mut self.saved_subtitle
+                && let Ok(relative) = saved.path.strip_prefix(old_folder)
+            {
+                saved.path = entry.folder.join(relative);
+                self.export_notice = Some(saved.path.clone());
+            }
+            self.audio = Some(Arc::new(entry.media()));
+        }
+        self.update_history(vec![entry]);
+    }
+
+    pub(super) fn update_history(&mut self, entries: Vec<Entry>) {
+        merge_history(&mut self.history, entries);
+    }
+
+    pub(super) fn open_history(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        if !self.can_switch_history() {
+            return;
+        }
+        if self.is_active_history(&entry.folder) {
+            if self.cancel_opening_history() {
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .opening_history
+            .as_ref()
+            .is_some_and(|opening| opening.folder == entry.folder)
+        {
+            return;
+        }
+        self.history_open_request = self.history_open_request.wrapping_add(1);
+        let request_id = self.history_open_request;
+        self.opening_history = Some(OpeningHistory {
+            request_id,
+            folder: entry.folder.clone(),
+            show_status: false,
+        });
+        self.history_open_error = None;
+        self.spawn_history_open(request_id, entry, cx);
+        self.schedule_opening_status(request_id, cx);
+        cx.notify();
+    }
+
+    fn spawn_history_open(&self, request_id: u64, entry: Entry, cx: &Context<Self>) {
+        let load = cx.background_executor().spawn(async move {
+            let document = entry.load()?;
+            let media = entry.media();
+            let vocabulary = entry.load_vocabulary();
+            Ok(OpenedHistory {
+                entry,
+                document,
+                media,
+                vocabulary,
+            })
+        });
+        cx.spawn(async move |view, cx| {
+            let opened = load.await;
+            let _ = view.update(cx, |view, cx| {
+                view.finish_open_history(request_id, opened, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_opening_status(&self, request_id: u64, cx: &Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            executor.timer(OPEN_STATUS_DELAY).await;
+            let _ = view.update(cx, |view, cx| {
+                if let Some(opening) = &mut view.opening_history
+                    && opening.request_id == request_id
+                    && !opening.show_status
+                {
+                    opening.show_status = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open_history(
+        &mut self,
+        request_id: u64,
+        result: Result<OpenedHistory>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .opening_history
+            .as_ref()
+            .is_some_and(|opening| opening.request_id == request_id)
+        {
+            return;
+        }
+        self.opening_history = None;
+        match result {
+            Ok(OpenedHistory {
+                entry,
+                document,
+                media,
+                vocabulary,
+            }) => {
+                self.reset_document(cx);
+                self.list.reset(document.paragraphs.len());
+                self.audio = Some(Arc::new(media));
+                self.transcript = Some(Arc::new(document));
+                self.start_video(Duration::ZERO, cx);
+                self.active_entry = Some(entry);
+                self.apply_loaded_vocabulary(vocabulary);
+                self.ensure_dictionaries_loaded(cx);
+            }
+            Err(error) => {
+                log::error!(target: "歷史", "{error:#}");
+                self.history_open_error = Some(Text::HistoryOpenFailed);
+                if !self.stopped && self.error.is_none() {
+                    self.start_transcription(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn store_transcription(&mut self, cx: &mut Context<Self>) {
+        let (Some(source), Some(audio), Some(document)) =
+            (&self.source, &self.audio, &self.transcript)
+        else {
+            return;
+        };
+        if self.saving_document || self.active_entry.is_some() {
+            return;
+        }
+        self.saving_document = true;
+        self.storage_error = None;
+        let source = source.clone();
+        let audio = Arc::clone(audio);
+        let document = Arc::clone(document);
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let stored =
+                    root().and_then(|root| store(&root, &source, &audio, &document.transcript));
+                let _ = sender.send(Message::HistoryStored(stored));
+            })
+            .detach();
+        cx.notify();
+    }
+}
+
+fn merge_history(history: &mut Vec<Entry>, entries: Vec<Entry>) {
+    history.extend(entries);
+    history.sort_unstable_by(|left, right| {
+        right
+            .created_at()
+            .cmp(&left.created_at())
+            .then_with(|| left.folder.cmp(&right.folder))
+    });
+    history.dedup_by(|left, right| left.folder == right.folder);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use listenfolio_transcription::transcript::{Segment, Word};
+
+    #[test]
+    fn repeated_imports_keep_independent_audio_and_edited_transcripts() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("history");
+        let original = sandbox.path().join("訪談.mp4");
+        let audio = sandbox.path().join("extracted.mp3");
+        fs::write(&original, b"original video")?;
+        fs::write(&audio, b"playback audio")?;
+        let source = Source::Local(original.clone());
+        let duration = Duration::from_secs(3);
+        let word_start = Duration::from_millis(480);
+        let transcript = Transcript {
+            duration,
+            segments: vec![Segment {
+                start: word_start,
+                end: duration,
+                words: vec![Word {
+                    text: "hello".into(),
+                    space_before: false,
+                    start: word_start,
+                    end: duration,
+                    confidence: Some(0.9),
+                }],
+            }],
+        };
+        let playback = Audio::from_path(audio.clone());
+        let first = store(&root, &source, &playback, &transcript)?;
+        let second = store(&root, &source, &playback, &transcript)?;
+        fs::remove_file(original)?;
+        fs::remove_file(audio)?;
+        let mut document = first.load()?;
+        document.replace_word(0, 0, "你好".into());
+        first.save_edits(&document.transcript)?;
+
+        let entries = scan(&root)?;
+        assert_eq!(entries.len(), 2);
+        let reopened = entries
+            .iter()
+            .find(|entry| entry.folder == first.folder)
+            .unwrap();
+        let restored = reopened.load()?;
+        assert_eq!(restored.plain_text(), "你好\n");
+        assert_eq!(restored.transcript.active_word(word_start), Some((0, 0)));
+        assert_eq!(reopened.title(), "訪談");
+        assert_eq!(fs::read(reopened.audio_path())?, b"playback audio");
+        assert_eq!(
+            fs::read(reopened.media().video.context("找不到已儲存的影片")?)?,
+            b"original video"
+        );
+        assert_eq!(second.load()?.plain_text(), "hello\n");
+        Ok(())
+    }
+
+    #[test]
+    fn reopens_downloaded_video_after_its_temporary_folder_is_removed() -> Result<()> {
+        let download = tempfile::tempdir()?;
+        let history = tempfile::tempdir()?;
+        let video = download.path().join("source.mkv");
+        let audio = download.path().join(AUDIO);
+        fs::write(&video, b"downloaded video")?;
+        fs::write(&audio, b"extracted audio")?;
+        store(
+            history.path(),
+            &Source::YouTube {
+                id: "jNQXAC9IVRw".into(),
+                options: Default::default(),
+            },
+            &Audio::from_archive(audio, Some(video)),
+            &Transcript {
+                duration: Duration::ZERO,
+                segments: Vec::new(),
+            },
+        )?;
+        download.close()?;
+        let entry = scan(history.path())?.pop().context("找不到歷史逐字稿")?;
+        let archived = entry.media().video.context("找不到已儲存的影片")?;
+        assert_eq!(fs::read(archived)?, b"downloaded video");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_original_leaves_no_history_entry_after_copying_playback_audio() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("history");
+        let source = Source::Local(sandbox.path().join("missing.m4a"));
+        let audio = sandbox.path().join("extracted.mp3");
+        fs::write(&audio, b"playback audio")?;
+        let transcript = Transcript {
+            duration: Duration::ZERO,
+            segments: Vec::new(),
+        };
+
+        assert!(store(&root, &source, &Audio::from_path(audio), &transcript).is_err());
+        assert!(scan(&root)?.is_empty());
+        assert!(root.read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_vocabulary_card_preserves_order_when_another_card_is_saved() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        let lookups: [Lookup; 4] = serde_json::from_value(serde_json::json!([
+            { "row": 0, "column": 0, "text": "hello" },
+            { "row": 0, "column": 1, "text": "world" },
+            { "row": 0, "column": 2, "text": "again" },
+            { "row": 0, "column": 3, "text": "later" },
+        ]))?;
+        entry.update_vocabulary(lookups[..3].iter(), None)?;
+
+        entry.update_vocabulary(lookups[3..].iter(), Some((0, 1)))?;
+
+        let positions: Vec<_> = entry
+            .load_vocabulary()?
+            .iter()
+            .map(Lookup::position)
+            .collect();
+        assert_eq!(positions, [(0, 0), (0, 2), (0, 3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_moves_legacy_history_and_preserves_its_contents() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        let contents = |folder: &Path| {
+            [TRANSCRIPT, AUDIO, "source.mp4", "captions.srt"]
+                .map(|name| fs::read(folder.join(name)).unwrap())
+        };
+        let before = contents(&entry.folder);
+
+        let renamed = entry.rename(RenameTitle::normalize("  訪談／ Cafe\u{301} : 第二集.  ")?)?;
+
+        assert_eq!(renamed.folder, sandbox.path().join("訪談／ Café 第二集"));
+        assert!(!entry.folder.exists());
+        assert_eq!(contents(&renamed.folder), before);
+        let entries = scan(sandbox.path())?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title(), "訪談／ Café 第二集");
+        assert_eq!(entries[0].source_name(), "original.mp4");
+        let metadata: Metadata = read_json(&renamed.folder.join(METADATA))?;
+        assert_eq!(metadata.title, renamed.title());
+        assert!(metadata.pending_title.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_collision_keeps_original_entry_and_existing_destination() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        let destination = sandbox.path().join("訪談");
+        fs::create_dir(&destination)?;
+
+        assert!(entry.rename(RenameTitle::normalize("訪談")?).is_err());
+
+        assert!(destination.is_dir());
+        assert!(destination.read_dir()?.next().is_none());
+        let entries = scan(sandbox.path())?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].folder, entry.folder);
+        assert_eq!(entries[0].title(), "original");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_rename_uses_the_title_matching_the_current_folder() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        let mut metadata = entry.metadata.clone();
+        metadata.pending_title = Some("新名稱".into());
+        write_json(&entry.folder.join(METADATA), &metadata)?;
+        assert_eq!(scan(sandbox.path())?[0].title(), "original");
+
+        let moved = sandbox.path().join("新名稱");
+        fs::rename(&entry.folder, &moved)?;
+
+        let reloaded = scan(sandbox.path())?;
+        assert_eq!(reloaded[0].folder, moved);
+        assert_eq!(reloaded[0].title(), "新名稱");
+        let renamed = reloaded[0].rename(RenameTitle::normalize("再改名")?)?;
+        assert_eq!(renamed.title(), "再改名");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_can_change_only_the_case_on_windows() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        let lower = entry.rename(RenameTitle::normalize("case")?)?;
+        let upper = lower.rename(RenameTitle::normalize("Case")?)?;
+
+        assert_eq!(upper.title(), "Case");
+        let entries = scan(sandbox.path())?;
+        assert_eq!(entries[0].title(), "Case");
+        assert_eq!(entries[0].folder.file_name().unwrap(), "Case");
+        Ok(())
+    }
+
+    fn archived_entry(root: &Path) -> Result<Entry> {
+        let source = root.join("original.mp4");
+        let audio = root.join("playback.mp3");
+        fs::write(&source, b"original video")?;
+        fs::write(&audio, b"playback audio")?;
+        let transcript = Transcript {
+            duration: Duration::ZERO,
+            segments: Vec::new(),
+        };
+        let entry = store(
+            root,
+            &Source::Local(source),
+            &Audio::from_path(audio),
+            &transcript,
+        )?;
+        fs::write(entry.folder.join("captions.srt"), b"exported subtitles")?;
+        Ok(entry)
+    }
+
+    #[test]
+    fn deleting_an_archive_leaves_other_entries_and_source_media() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?.rename(RenameTitle::normalize("訪談")?)?;
+        let other = archived_entry(sandbox.path())?;
+
+        let staging = entry.stage_deletion(sandbox.path())?;
+        assert_eq!(scan(sandbox.path())?[0].folder, other.folder);
+        staging.close()?;
+
+        assert!(!entry.folder.exists());
+        assert!(other.audio_path().is_file());
+        assert!(sandbox.path().join("original.mp4").is_file());
+        assert_eq!(scan(sandbox.path())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_rejects_an_archive_outside_the_history_root() -> Result<()> {
+        let history = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let entry = archived_entry(external.path())?;
+
+        assert!(entry.stage_deletion(history.path()).is_err());
+        assert!(entry.audio_path().is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_history_orders_newest_first_and_deduplicates_folders() {
+        let entry = |folder: &str, created_secs: u64| Entry {
+            folder: PathBuf::from(folder),
+            metadata: Metadata {
+                title: folder.into(),
+                pending_title: None,
+                source_name: format!("{folder}.mp3"),
+                source_url: None,
+                media_type: "音訊".into(),
+                duration: Duration::from_secs(10),
+                created_at: Duration::from_secs(created_secs),
+            },
+        };
+        let mut history = vec![entry("oldest", 10), entry("same-b", 20)];
+
+        merge_history(
+            &mut history,
+            vec![entry("newest", 30), entry("same-a", 20), entry("oldest", 10)],
+        );
+
+        let folders: Vec<_> = history
+            .iter()
+            .map(|entry| entry.folder.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders, ["newest", "same-a", "same-b", "oldest"]);
+    }
+
+    #[test]
+    fn stores_and_preserves_youtube_and_x_source_urls_across_reload_and_rename() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let audio = sandbox.path().join("playback.mp3");
+        fs::write(&audio, b"playback audio")?;
+        let transcript = Transcript {
+            duration: Duration::ZERO,
+            segments: Vec::new(),
+        };
+
+        let youtube = store(
+            sandbox.path(),
+            &Source::YouTube {
+                id: "jNQXAC9IVRw".into(),
+                options: Default::default(),
+            },
+            &Audio::from_path(audio.clone()),
+            &transcript,
+        )?;
+        let x = store(
+            sandbox.path(),
+            &Source::X {
+                id: "1845123456789012345".into(),
+                video_index: Some(2),
+                options: Default::default(),
+            },
+            &Audio::from_path(audio.clone()),
+            &transcript,
+        )?;
+        let mp3 = store(
+            sandbox.path(),
+            &Source::from_url("https://example.com/podcast/clip.mp3").unwrap(),
+            &Audio::from_path(audio),
+            &transcript,
+        )?;
+
+        let renamed_youtube = youtube.rename(RenameTitle::normalize("YouTube 測試")?)?;
+        let entries = scan(sandbox.path())?;
+        let reloaded_youtube = entries
+            .iter()
+            .find(|entry| entry.folder == renamed_youtube.folder)
+            .context("找不到重新命名後的 YouTube 逐字稿")?;
+        let reloaded_x = entries
+            .iter()
+            .find(|entry| entry.folder == x.folder)
+            .context("找不到 X 逐字稿")?;
+        let reloaded_mp3 = entries
+            .iter()
+            .find(|entry| entry.folder == mp3.folder)
+            .context("找不到 MP3 網址逐字稿")?;
+
+        assert_eq!(
+            reloaded_youtube.source_link(),
+            SourceLink::from_url("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        );
+        assert_eq!(
+            reloaded_x.source_link(),
+            SourceLink::from_url("https://x.com/i/status/1845123456789012345")
+        );
+        assert_eq!(
+            reloaded_mp3.source_link(),
+            SourceLink::from_url("https://example.com/podcast/clip.mp3")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_and_untrusted_metadata_source_urls_do_not_expose_links() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+        assert_eq!(entry.source_link(), None);
+
+        let mut metadata = entry.metadata.clone();
+        metadata.source_url = Some("javascript:alert(1)".into());
+        write_json(&entry.folder.join(METADATA), &metadata)?;
+
+        let reloaded = scan(sandbox.path())?;
+        assert_eq!(reloaded[0].source_link(), None);
+        Ok(())
+    }
+}

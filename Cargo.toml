@@ -1,0 +1,45 @@
+[package]
+name = "listenfolio"
+version = "0.1.3"
+edition = "2024"
+default-run = "listenfolio"
+
+[workspace]
+members = ["crates/transcription", "crates/cuda-worker"]
+default-members = [".", "crates/transcription"]
+resolver = "3"
+
+[workspace.dependencies]
+whisper-rs = { version = "=0.16.0", features = ["log_backend"] }
+
+[dependencies]
+anyhow = "1"
+async-fs = "2"
+async_zip = { version = "0.0.17", features = ["deflate"] }
+directories = "6"
+futures-lite = "2"
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+image = { version = "0.25.10", default-features = false }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+libc = "0.2"
+listenfolio-transcription = { path = "crates/transcription", features = ["playback"] }
+raw-window-handle = "0.6"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+unicode-segmentation = "1"
+ureq = { version = "2.12", features = ["gzip"] }
+url = "2"
+zhconv = { version = "0.4", default-features = false, features = ["compress", "opencc-hant", "opencc-tw", "opencc-twp"] }
+log = "0.4"
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
+] }
+
+[build-dependencies]
+embed-resource = "=3.0.12"

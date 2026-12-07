@@ -1,0 +1,453 @@
+use super::{AnkiSettings, ExportCard, escape_html, render_templates};
+use anyhow::{Context, Result};
+use async_zip::{Compression, ZipEntryBuilder, base::write::ZipFileWriter};
+use rusqlite::{Connection, params};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MODEL_ID: i64 = 1_735_689_600_101;
+const MODEL_NAME: &str = "ListenFolio Vocabulary";
+const FIELD_NAMES: [&str; 8] = [
+    "Word",
+    "Headword",
+    "Definition",
+    "DictionarySource",
+    "Sentence",
+    "SentenceCloze",
+    "Source",
+    "Timestamp",
+];
+
+pub(super) fn write_apkg(
+    destination: &Path,
+    replace_existing: bool,
+    settings: &AnkiSettings,
+    cards: &[ExportCard],
+) -> Result<usize> {
+    let deck_ids = collect_deck_ids(cards);
+    let target_deck_count = cards
+        .iter()
+        .map(|card| card.deck_name.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+
+    let db_temp = tempfile::NamedTempFile::new().context("無法建立 Anki 暫存資料庫")?;
+    build_sqlite_collection(db_temp.path(), settings, &deck_ids, cards)?;
+    let db_bytes = fs::read(db_temp.path()).context("無法讀取 Anki 暫存資料庫")?;
+
+    let archive_bytes = package_zip(&db_bytes)?;
+    write_atomic(destination, &archive_bytes, replace_existing)?;
+    Ok(target_deck_count)
+}
+
+fn build_sqlite_collection(
+    db_path: &Path,
+    settings: &AnkiSettings,
+    deck_ids: &BTreeMap<String, i64>,
+    cards: &[ExportCard],
+) -> Result<()> {
+    let now_secs = unix_seconds();
+    let now_millis = now_secs * 1000;
+    let mut conn = Connection::open(db_path).context("無法開啟 SQLite 資料庫")?;
+    create_schema(&conn)?;
+
+    let (front, back, css) = render_templates(settings);
+    let models_json = build_models_json(now_secs, &front, &back, &css)?;
+    let decks_json = build_decks_json(now_secs, deck_ids)?;
+    let conf_json = build_conf_json()?;
+    let dconf_json = build_dconf_json(now_secs)?;
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags)
+         VALUES (?1, ?2, ?3, ?4, 11, 0, 0, 0, ?5, ?6, ?7, ?8, '{}')",
+        params![
+            1_i64,
+            now_secs,
+            now_millis,
+            now_millis,
+            conf_json,
+            models_json,
+            decks_json,
+            dconf_json,
+        ],
+    )?;
+
+    for (index, card) in cards.iter().enumerate() {
+        let offset = index as i64;
+        let note_id = now_millis + offset * 2;
+        let card_id = note_id + 1;
+        let deck_id = deck_ids.get(&card.deck_name).copied().unwrap_or(1);
+        let fields = format_note_fields(card, settings);
+        let checksum = field_checksum(&card.word);
+        let tags = format_tags(&card.tags);
+
+        tx.execute(
+            "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
+             VALUES (?1, ?2, ?3, ?4, -1, ?5, ?6, ?7, ?8, 0, '')",
+            params![
+                note_id,
+                card.guid,
+                MODEL_ID,
+                now_secs,
+                tags,
+                fields,
+                card.word,
+                checksum,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO cards
+             (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
+             VALUES (?1, ?2, ?3, 0, ?4, -1, 0, 0, ?5, 0, 0, 0, 0, 0, 0, 0, 0, '{}')",
+            params![card_id, note_id, deck_id, now_secs, offset + 1],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE col (
+            id integer primary key,
+            crt integer not null,
+            mod integer not null,
+            scm integer not null,
+            ver integer not null,
+            dty integer not null,
+            usn integer not null,
+            ls integer not null,
+            conf text not null,
+            models text not null,
+            decks text not null,
+            dconf text not null,
+            tags text not null
+        );
+        CREATE TABLE notes (
+            id integer primary key,
+            guid text not null,
+            mid integer not null,
+            mod integer not null,
+            usn integer not null,
+            tags text not null,
+            flds text not null,
+            sfld integer not null,
+            csum integer not null,
+            flags integer not null,
+            data text not null
+        );
+        CREATE TABLE cards (
+            id integer primary key,
+            nid integer not null,
+            did integer not null,
+            ord integer not null,
+            mod integer not null,
+            usn integer not null,
+            type integer not null,
+            queue integer not null,
+            due integer not null,
+            ivl integer not null,
+            factor integer not null,
+            reps integer not null,
+            lapses integer not null,
+            left integer not null,
+            odue integer not null,
+            odid integer not null,
+            flags integer not null,
+            data text not null
+        );
+        CREATE TABLE revlog (
+            id integer primary key,
+            cid integer not null,
+            usn integer not null,
+            ease integer not null,
+            ivl integer not null,
+            lastIvl integer not null,
+            factor integer not null,
+            time integer not null,
+            type integer not null
+        );
+        CREATE TABLE graves (
+            usn integer not null,
+            oid integer not null,
+            type integer not null
+        );
+        CREATE INDEX ix_notes_usn ON notes (usn);
+        CREATE INDEX ix_cards_usn ON cards (usn);
+        CREATE INDEX ix_revlog_usn ON revlog (usn);
+        CREATE INDEX ix_cards_nid ON cards (nid);
+        CREATE INDEX ix_cards_sched ON cards (did, queue, due);
+        CREATE INDEX ix_revlog_cid ON revlog (cid);
+        CREATE INDEX ix_notes_csum ON notes (csum);
+        ",
+    )
+    .context("無法建立 Anki 資料表結構")
+}
+
+fn collect_deck_ids(cards: &[ExportCard]) -> BTreeMap<String, i64> {
+    let mut decks = BTreeMap::new();
+    for card in cards {
+        let mut prefix = String::new();
+        for segment in card.deck_name.split("::") {
+            if !prefix.is_empty() {
+                prefix.push_str("::");
+            }
+            prefix.push_str(segment);
+            decks
+                .entry(prefix.clone())
+                .or_insert_with(|| stable_deck_id(&prefix));
+        }
+    }
+    decks
+}
+
+fn stable_deck_id(name: &str) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"listenfolio-deck-v1:");
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&digest[..8]);
+    let value = u64::from_le_bytes(raw) % 899_999_999_999;
+    1_000_000_000_000 + value as i64
+}
+
+fn build_models_json(now_secs: i64, front: &str, back: &str, css: &str) -> Result<String> {
+    let fields: Vec<Value> = FIELD_NAMES
+        .iter()
+        .enumerate()
+        .map(|(ord, name)| {
+            json!({
+                "name": name,
+                "ord": ord,
+                "sticky": false,
+                "rtl": false,
+                "font": "Arial",
+                "size": 20,
+                "media": []
+            })
+        })
+        .collect();
+
+    let model = json!({
+        "id": MODEL_ID,
+        "name": MODEL_NAME,
+        "type": 0,
+        "mod": now_secs,
+        "usn": -1,
+        "sortf": 0,
+        "did": 1,
+        "tmpls": [{
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": front,
+            "afmt": back,
+            "bqfmt": "",
+            "bafmt": "",
+            "did": null
+        }],
+        "flds": fields,
+        "css": css,
+        "latexPre": "",
+        "latexPost": "",
+        "req": [[0, "any", [0, 4, 5]]],
+        "tags": [],
+        "vers": []
+    });
+
+    let mut map = Map::new();
+    map.insert(MODEL_ID.to_string(), model);
+    serde_json::to_string(&map).context("無法序列化 Anki 卡片模型")
+}
+
+fn build_decks_json(now_secs: i64, deck_ids: &BTreeMap<String, i64>) -> Result<String> {
+    let mut map = Map::new();
+    map.insert("1".to_owned(), deck_entry(1, "Default", now_secs));
+    for (name, &id) in deck_ids {
+        map.insert(id.to_string(), deck_entry(id, name, now_secs));
+    }
+    serde_json::to_string(&map).context("無法序列化 Anki 牌組設定")
+}
+
+fn deck_entry(id: i64, name: &str, now_secs: i64) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "mod": now_secs,
+        "usn": -1,
+        "lrnToday": [0, 0],
+        "revToday": [0, 0],
+        "newToday": [0, 0],
+        "timeToday": [0, 0],
+        "collapsed": false,
+        "browserCollapsed": false,
+        "desc": "",
+        "dyn": 0,
+        "conf": 1,
+        "extendNew": 10,
+        "extendRev": 50
+    })
+}
+
+fn build_conf_json() -> Result<String> {
+    serde_json::to_string(&json!({
+        "activeDecks": [1],
+        "curDeck": 1,
+        "newSpread": 0,
+        "collapseTime": 1200,
+        "timeLim": 0,
+        "estTimes": true,
+        "dueCounts": true,
+        "curModel": MODEL_ID.to_string(),
+        "nextPos": 1,
+        "sortType": "noteFld",
+        "sortBackwards": false,
+        "addToCur": true
+    }))
+    .context("無法序列化 Anki 集合設定")
+}
+
+fn build_dconf_json(now_secs: i64) -> Result<String> {
+    serde_json::to_string(&json!({
+        "1": {
+            "id": 1,
+            "name": "Default",
+            "mod": now_secs,
+            "usn": 0,
+            "maxTaken": 60,
+            "autoplay": true,
+            "timer": 0,
+            "replayq": true,
+            "new": {
+                "bury": false,
+                "delays": [1, 10],
+                "initialFactor": 2500,
+                "ints": [1, 4, 7],
+                "order": 1,
+                "perDay": 20
+            },
+            "rev": {
+                "bury": false,
+                "ease4": 1.3,
+                "fuzz": 0.05,
+                "ivlFct": 1,
+                "maxIvl": 36500,
+                "perDay": 200
+            },
+            "lapse": {
+                "delays": [10],
+                "leechAction": 0,
+                "leechFails": 8,
+                "minInt": 1,
+                "mult": 0
+            }
+        }
+    }))
+    .context("無法序列化 Anki 牌組選項")
+}
+
+fn format_note_fields(card: &ExportCard, settings: &AnkiSettings) -> String {
+    let word = escape_html(&card.word);
+    let headword = card.headword.as_deref().map(escape_html).unwrap_or_default();
+    let definition = card
+        .senses
+        .iter()
+        .map(|sense| format!("<div class=\"lf-sense\">{}</div>", escape_html(sense)))
+        .collect::<Vec<_>>()
+        .join("");
+    let dictionary_source = card
+        .dictionary_source
+        .map(escape_html)
+        .unwrap_or_default();
+    let (sentence, sentence_cloze) = match &card.sentence {
+        Some(parts) => {
+            let before = escape_html(&parts.before);
+            let target = escape_html(&parts.target);
+            let after = escape_html(&parts.after);
+            let full = if settings.highlight_word {
+                format!("{before}<span class=\"lf-target\">{target}</span>{after}")
+            } else {
+                format!("{before}{target}{after}")
+            };
+            let cloze = format!("{before}<span class=\"lf-blank\">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>{after}");
+            (full, cloze)
+        }
+        None => (String::new(), String::new()),
+    };
+    let source = escape_html(&card.source_title);
+    let timestamp = escape_html(&card.timestamp);
+
+    [
+        word,
+        headword,
+        definition,
+        dictionary_source,
+        sentence,
+        sentence_cloze,
+        source,
+        timestamp,
+    ]
+    .join("\x1f")
+}
+
+fn format_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", tags.join(" "))
+    }
+}
+
+fn field_checksum(text: &str) -> i64 {
+    let digest = Sha256::digest(text.as_bytes());
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as i64
+}
+
+fn package_zip(collection_db: &[u8]) -> Result<Vec<u8>> {
+    futures_lite::future::block_on(async {
+        let mut writer = ZipFileWriter::new(Vec::<u8>::new());
+        let db_entry = ZipEntryBuilder::new("collection.anki2".into(), Compression::Deflate);
+        writer
+            .write_entry_whole(db_entry, collection_db)
+            .await
+            .context("無法壓縮 Anki 資料庫")?;
+        let media_entry = ZipEntryBuilder::new("media".into(), Compression::Deflate);
+        writer
+            .write_entry_whole(media_entry, b"{}")
+            .await
+            .context("無法寫入 Anki 媒體索引")?;
+        let bytes = writer.close().await.context("無法封裝 .apkg 檔案")?;
+        Ok(bytes)
+    })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], replace_existing: bool) -> Result<()> {
+    let parent = path.parent().context("找不到儲存目錄")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    if replace_existing {
+        temporary.persist(path)?;
+    } else {
+        temporary.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(1_735_689_600)
+}

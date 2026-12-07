@@ -1,0 +1,933 @@
+use super::{Palette, button, error_banner, outline_button, progress, text_tooltip, timestamp};
+use crate::app::{
+    Document, ExportFormat, HistoryRename, RenameLocation, RenameState, Workspace,
+    history::{DOCUMENT_TITLE_LINE_HEIGHT, Entry},
+};
+use crate::i18n::Text;
+use crate::import::{Source, SourceLink, SourcePlatform};
+use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+mod radial;
+mod row;
+
+pub(in crate::app) use radial::{WordCopyBubble, WordGesture};
+use row::TranscriptRow;
+
+const SOURCE_LINK_GROUP: &str = "source-link";
+
+impl Workspace {
+    pub(super) fn document(
+        &self,
+        document: &Arc<Document>,
+        stack_player: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.theme.palette();
+        let transcript = &document.transcript;
+        let count = transcript.segments.len();
+        let segments = self.locale.with_value(
+            if count == 1 {
+                Text::Segment
+            } else {
+                Text::Segments
+            },
+            count,
+        );
+        let media_type = self.active_entry.as_ref().map_or_else(
+            || {
+                self.source
+                    .as_ref()
+                    .map_or(self.locale.text(Text::Audio), |source| {
+                        source.label(self.locale)
+                    })
+            },
+            |entry| entry.media_type(self.locale),
+        );
+        let duration_and_segments = format!("{}  ·  {segments}", timestamp(transcript.duration));
+        let active = self.active_word;
+        let entity = cx.weak_entity();
+        let rows = Arc::clone(document);
+        let editing = self.editing_word;
+        let word_input = self.word_input.clone();
+        let word_edit_focus = self.word_edit_focus.clone();
+        let document_rename = self
+            .history_rename
+            .as_ref()
+            .filter(|rename| rename.location == RenameLocation::DocumentTitle);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                document_width()
+                    .flex_shrink_0()
+                    .pt_7()
+                    .pb_4()
+                    .child(self.document_summary(media_type, &duration_and_segments))
+                    .child(match document_rename {
+                        Some(rename) => self.document_title_rename(rename, cx).into_any_element(),
+                        None => div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(self.document_title_heading(cx))
+                            .child(self.export_menu(cx))
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette.muted))
+                            .child(if self.saving_document {
+                                if self.active_entry.is_some() {
+                                    self.locale.text(Text::SavingCorrections)
+                                } else {
+                                    self.locale.text(Text::SavingTranscriptAndMedia)
+                                }
+                            } else if self.editing_word.is_some() || document_rename.is_some() {
+                                self.locale.text(Text::EditShortcuts)
+                            } else {
+                                self.locale.text(Text::WordGestures)
+                            }),
+                    )
+                    .when_some(self.error.as_ref(), |page, error| {
+                        page.child(error_banner(palette, self.locale.text(*error)))
+                    })
+                    .when_some(self.storage_error.as_ref(), |page, error| {
+                        page.child(error_banner(palette, self.locale.text(*error)))
+                            .child(
+                                button(
+                                    palette,
+                                    "retry-history-save",
+                                    self.locale.text(Text::RetrySave),
+                                    false,
+                                )
+                                .mt_2()
+                                .tab_index(0)
+                                .focus(|style| style.bg(rgb(palette.hover)))
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.store_transcription(cx);
+                                    },
+                                )),
+                            )
+                    })
+                    .when_some(self.export_notice.as_ref(), |page, notice| {
+                        page.child(
+                            div()
+                                .mt_2()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.ready))
+                                .truncate()
+                                .child(self.locale.with_value(Text::SavedPath, notice.display())),
+                        )
+                    }),
+            )
+            .when(self.has_video(), |page| {
+                page.child(
+                    document_width()
+                        .flex_shrink_0()
+                        .h(px(self.clamped_video_height(window)))
+                        .min_h_0()
+                        .child(self.video_surface()),
+                )
+                .child(self.video_resize_handle(cx))
+            })
+            .when(transcript.segments.is_empty(), |page| {
+                page.child(
+                    document_width()
+                        .flex_1()
+                        .py_6()
+                        .when(!self.has_video(), |row| {
+                            row.border_t_1().border_color(rgb(palette.line))
+                        })
+                        .text_color(rgb(palette.muted))
+                        .child(self.locale.text(Text::NoSpeech)),
+                )
+            })
+            .when(!transcript.segments.is_empty(), |page| {
+                let has_video = self.has_video();
+                page.child(
+                    list(self.list.clone(), move |row, _, cx| {
+                        let active_column = active
+                            .filter(|(active_row, _)| *active_row == row)
+                            .map(|(_, column)| column);
+                        TranscriptRow {
+                            document: Arc::clone(&rows),
+                            workspace: entity.clone(),
+                            palette,
+                            row,
+                            show_top_border: row > 0 || !has_video,
+                        }
+                        .render(
+                            active_column,
+                            cx,
+                            editing.filter(|edit| edit.row == row).map(|word| {
+                                row::InlineWordEdit {
+                                    word,
+                                    input: word_input.clone(),
+                                    focus: word_edit_focus.clone(),
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                    })
+                    .with_sizing_behavior(ListSizingBehavior::Auto)
+                    .flex_1()
+                    .min_h_0(),
+                )
+            })
+            .child(self.player_bar(stack_player, cx))
+            .children(self.word_radial(window, cx))
+            .children(self.word_copy_bubble(window))
+    }
+
+    fn document_summary(&self, media_type: &str, duration_and_segments: &str) -> Div {
+        let palette = self.theme.palette();
+        let row = div()
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(rgb(palette.muted));
+        match self.active_source_link() {
+            Some(link) => row
+                .child(self.source_link_chip(link))
+                .child(div().ml(px(2.)).child(format!("·  {duration_and_segments}"))),
+            None => row.child(format!("{media_type}  ·  {duration_and_segments}")),
+        }
+    }
+
+    fn source_link_chip(&self, link: SourceLink) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let tooltip = self.locale.text(match link.platform {
+            SourcePlatform::YouTube => Text::OpenOnYouTube,
+            SourcePlatform::X => Text::OpenOnX,
+            SourcePlatform::Web => Text::OpenSourceUrl,
+        });
+        let url = link.url;
+        div()
+            .id("open-source-url")
+            .group(SOURCE_LINK_GROUP)
+            .ml(px(-6.))
+            .my(px(-4.))
+            .px(px(5.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(transparent_black())
+            .cursor_pointer()
+            .tab_index(0)
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .active(move |style| style.bg(rgb(palette.highlight)))
+            .focus(move |style| style.border_color(rgb(palette.muted)))
+            .tooltip(move |_, cx| text_tooltip(tooltip.into(), palette, cx))
+            .child(source_platform_icon(link.platform, palette))
+            .on_click(move |_, _, cx| cx.open_url(&url))
+    }
+
+    fn active_source_link(&self) -> Option<SourceLink> {
+        self.active_entry.as_ref().map_or_else(
+            || self.source.as_ref().and_then(Source::source_link),
+            Entry::source_link,
+        )
+    }
+
+    fn document_title_heading(&self, cx: &Context<Self>) -> Div {
+        let can_rename = self.active_entry.is_some() && self.can_show_history_actions();
+        if !can_rename {
+            return self.static_document_title().flex_1();
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .child(self.renamable_document_title(cx).max_w_full())
+    }
+
+    fn static_document_title(&self) -> Div {
+        div()
+            .min_w_0()
+            .text_size(px(30.))
+            .line_height(DOCUMENT_TITLE_LINE_HEIGHT)
+            .font_weight(FontWeight::BOLD)
+            .truncate()
+            .child(self.document_title().to_owned())
+    }
+
+    fn renamable_document_title(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let rename_tip = self.locale.text(Text::Rename);
+        div()
+            .id("document-title")
+            .min_w_0()
+            .ml(px(-9.))
+            .my(px(-3.))
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(transparent_black())
+            .cursor_pointer()
+            .tab_index(0)
+            .track_focus(&self.document_title_focus)
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus(move |style| style.border_color(rgb(palette.muted)))
+            .tooltip(move |_, cx| text_tooltip(rename_tip.into(), palette, cx))
+            .text_size(px(30.))
+            .line_height(DOCUMENT_TITLE_LINE_HEIGHT)
+            .font_weight(FontWeight::BOLD)
+            .truncate()
+            .child(self.document_title().to_owned())
+            .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
+                let return_focus = if matches!(event, ClickEvent::Keyboard(_)) {
+                    view.document_title_focus.clone()
+                } else {
+                    view.focus.clone()
+                };
+                view.start_active_document_rename(return_focus, window, cx);
+            }))
+    }
+
+    fn document_title_rename(&self, rename: &HistoryRename, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let saving = matches!(rename.state, RenameState::Saving);
+        let error = match &rename.state {
+            RenameState::Editing(error) => error.map(|error| self.locale.text(error)),
+            RenameState::Saving => None,
+        };
+        div()
+            .id("document-title-rename")
+            .mt_2()
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                view.cancel_history_rename(window, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    view.cancel_history_rename(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ml(px(-9.))
+                            .my(px(-3.))
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(palette.outline))
+                            .bg(rgb(palette.surface))
+                            .text_size(px(30.))
+                            .line_height(DOCUMENT_TITLE_LINE_HEIGHT)
+                            .font_weight(FontWeight::BOLD)
+                            .child(self.rename_input.clone()),
+                    )
+                    .child(
+                        button(
+                            palette,
+                            "cancel-document-rename",
+                            self.locale.text(Text::Cancel),
+                            false,
+                        )
+                        .when(!saving, |btn| {
+                            btn.tab_index(0)
+                                .border_1()
+                                .border_color(transparent_black())
+                                .focus(move |style| style.border_color(rgb(palette.muted)))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.cancel_history_rename(window, cx);
+                                }))
+                        })
+                        .when(saving, |btn| btn.opacity(0.5).cursor_default()),
+                    )
+                    .child(
+                        button(
+                            palette,
+                            "save-document-rename",
+                            self.locale.text(if saving { Text::Saving } else { Text::Save }),
+                            true,
+                        )
+                        .when(!saving, |btn| {
+                            btn.tab_index(0)
+                                .border_1()
+                                .border_color(transparent_black())
+                                .focus(move |style| style.border_color(rgb(palette.muted)))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.commit_history_rename(window, cx);
+                                }))
+                        })
+                        .when(saving, |btn| btn.opacity(0.5).cursor_default()),
+                    ),
+            )
+            .when_some(error, |form, error| form.child(error_banner(palette, error)))
+    }
+
+    fn export_menu(&self, cx: &Context<Self>) -> Div {
+        let palette = self.theme.palette();
+        let can_export = self.can_switch_history();
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                button(
+                    palette,
+                    "transcript-download",
+                    if self.exporting {
+                        self.locale.text(Text::Saving)
+                    } else {
+                        self.locale.text(Text::Export)
+                    },
+                    false,
+                )
+                .border_1()
+                .border_color(rgb(palette.line))
+                .text_color(rgb(palette.ink))
+                .track_focus(&self.export_button_focus)
+                .tab_index(0)
+                .tab_stop(can_export)
+                .focus(|style| style.border_color(rgb(palette.muted)))
+                .when(!can_export, |trigger| {
+                    trigger.opacity(0.5).cursor_default()
+                })
+                .when(can_export, |trigger| {
+                    trigger.on_click(cx.listener(|view, _, window, cx| {
+                        if !view.can_import() {
+                            return;
+                        }
+                        view.export_menu_open = !view.export_menu_open;
+                        if view.export_menu_open {
+                            window.focus(&view.export_menu_focus);
+                        } else {
+                            window.focus(&view.export_button_focus);
+                        }
+                        cx.notify();
+                    }))
+                }),
+            )
+            .when(self.export_menu_open && self.can_import(), |trigger| {
+                trigger.child(deferred(
+                    div()
+                        .id("transcript-download-popover")
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(264.))
+                        // Include the trigger so a second click can toggle the menu closed.
+                        .pt(px(37.))
+                        .track_focus(&self.export_menu_focus)
+                        .tab_index(0)
+                        .tab_group()
+                        .tab_stop(false)
+                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                            view.export_menu_open = false;
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                view.export_menu_open = false;
+                                window.focus(&view.export_button_focus);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .occlude()
+                                .p_1()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(palette.outline))
+                                .bg(rgb(palette.surface))
+                                .shadow_md()
+                                .children(
+                                    [
+                                        (
+                                            "export-txt",
+                                            self.locale.text(Text::ExportPlain),
+                                            ExportFormat::Txt,
+                                        ),
+                                        (
+                                            "export-srt",
+                                            self.locale.text(Text::ExportSubtitles),
+                                            ExportFormat::Srt,
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(id, label, format)| {
+                                            button(palette, id, label, false)
+                                                .w_full()
+                                                .justify_start()
+                                                .text_color(rgb(palette.ink))
+                                                .tab_index(0)
+                                                .focus(|style| style.bg(rgb(palette.hover)))
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        window.focus(&view.export_button_focus);
+                                                        view.save_transcript(format, cx);
+                                                    },
+                                                ))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .my_1()
+                                        .h(px(1.))
+                                        .bg(rgb(palette.line)),
+                                )
+                                .child(
+                                    button(
+                                        palette,
+                                        "export-anki",
+                                        self.locale.text(Text::ExportAnkiMenu),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .text_color(rgb(palette.ink))
+                                    .tab_index(0)
+                                    .focus(|style| style.bg(rgb(palette.hover)))
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.export_menu_open = false;
+                                            let return_focus =
+                                                Some(view.export_button_focus.clone());
+                                            view.open_anki_export_modal(return_focus, window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                ))
+            })
+    }
+
+    fn video_resize_handle(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let dragging = self.video_resize.is_some();
+        let line_color = rgb(if dragging {
+            palette.outline
+        } else {
+            palette.line
+        });
+        let grip_color = if dragging {
+            Hsla::from(rgb(palette.muted))
+        } else {
+            Hsla::from(rgb(palette.muted)).opacity(0.35)
+        };
+        document_width()
+            .id("video-resize-handle")
+            .group("video-divider")
+            .flex_shrink_0()
+            .h(px(14.))
+            .flex()
+            .items_center()
+            .cursor(CursorStyle::ResizeUpDown)
+            .tab_index(0)
+            .focus(move |style| style.bg(rgb(palette.hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        view.reset_video_height(cx);
+                    } else {
+                        view.begin_video_resize(event.position.y, window, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => -20.,
+                    "down" => 20.,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                view.step_video_height(delta, window, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(line_color)
+                    .group_hover("video-divider", move |style| style.bg(rgb(palette.outline)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(grip_color)
+                            .group_hover("video-divider", move |style| {
+                                style.bg(rgb(palette.muted))
+                            }),
+                    ),
+            )
+    }
+
+    fn has_video(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.video.is_some())
+    }
+
+    fn video_surface(&self) -> Div {
+        let palette = self.theme.palette();
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(palette.panel))
+            .child(match (&self.video_frame, &self.video_error) {
+                (Some(frame), None) => img(Arc::clone(frame))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                (_, error) => div()
+                    .px_3()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.muted))
+                    .text_center()
+                    .child(self.locale.text(error.unwrap_or(Text::LoadingVideo)))
+                    .into_any_element(),
+            })
+    }
+
+    fn player_bar(&self, stack: bool, cx: &Context<Self>) -> Div {
+        let palette = self.theme.palette();
+        let controls = self.transport_controls(cx);
+        let timeline = self.playback_timeline(cx);
+        let content = document_width().py_3();
+        let content = if stack {
+            content
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(timeline)
+                .child(controls)
+        } else {
+            content.child(controls.child(timeline.mx_2()))
+        };
+        div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(palette.line))
+            .bg(rgb(palette.surface))
+            .when_some(self.playback_error, |bar, error| {
+                bar.child(document_width().child(error_banner(palette, self.locale.text(error))))
+            })
+            .child(content)
+    }
+
+    fn playback_timeline(&self, cx: &Context<Self>) -> Div {
+        let palette = self.theme.palette();
+        let duration = self.playback_duration();
+        let playable_duration = duration.filter(|duration| !duration.is_zero());
+        let ratio = playable_duration.map_or(0., |duration| {
+            self.position.as_secs_f32() / duration.as_secs_f32()
+        });
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_3()
+            .when(self.transcript.is_some(), |timeline| {
+                timeline.child(self.follow_toggle(cx))
+            })
+            .child(self.seek_bar(playable_duration, ratio, cx))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .flex_shrink_0()
+                    .child(format!(
+                        "{} / {}",
+                        timestamp(self.position),
+                        duration.map_or_else(|| "–".into(), timestamp)
+                    )),
+            )
+    }
+
+    fn transport_controls(&self, cx: &Context<Self>) -> Div {
+        let palette = self.theme.palette();
+        let transport_icon = div()
+            .size(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .when(self.playing, |icon| {
+                icon.children((0..2).map(|_| div().w(px(3.)).h(px(10.)).bg(rgb(palette.surface))))
+            })
+            .when(!self.playing, |icon| icon.text_size(px(11.)).child("▶"));
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    palette,
+                    "play-pause",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(transport_icon)
+                        .child(if self.playing {
+                            self.locale.text(Text::Pause)
+                        } else {
+                            self.locale.text(Text::Play)
+                        }),
+                    true,
+                )
+                .tab_index(0)
+                .focus(|style| style.border_1().border_color(rgb(palette.outline)))
+                .on_click(cx.listener(|view, _, _, cx| view.play(None, cx))),
+            )
+            .child(
+                outline_button(palette, "restart", self.locale.text(Text::PlayFromStart))
+                    .on_click(cx.listener(|view, _, _, cx| view.play(Some(Duration::ZERO), cx))),
+            )
+    }
+
+    fn follow_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        div()
+            .id("follow")
+            .h(px(33.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .rounded_md()
+            .tab_index(0)
+            .focus(|style| style.bg(rgb(palette.hover)))
+            .text_size(px(12.))
+            .text_color(rgb(if self.follow {
+                palette.ink
+            } else {
+                palette.muted
+            }))
+            .hover(|style| style.bg(rgb(palette.hover)))
+            .cursor_pointer()
+            .child(self.locale.text(Text::FollowPlayback))
+            .child(
+                div()
+                    .w(px(28.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .when(self.follow, |track| track.justify_end())
+                    .px(px(2.))
+                    .rounded_full()
+                    .bg(rgb(if self.follow {
+                        palette.ink
+                    } else {
+                        palette.outline
+                    }))
+                    .child(div().size(px(12.)).rounded_full().bg(rgb(palette.surface))),
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.follow = !view.follow;
+                if view.follow
+                    && let Some((row, _)) = view.active_word
+                {
+                    view.list.scroll_to_reveal_item(row);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn seek_bar(
+        &self,
+        duration: Option<Duration>,
+        ratio: f32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.theme.palette();
+        let bounds = Rc::new(Cell::<Bounds<Pixels>>::default());
+        let measured = Rc::clone(&bounds);
+        div()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(child) = children.first() {
+                    measured.set(*child);
+                }
+            })
+            .id("playback-timeline")
+            .flex_1()
+            .min_w_0()
+            .py_3()
+            .child(progress(palette, ratio))
+            .when_some(duration, |bar, duration| {
+                let limit = duration.saturating_sub(Duration::from_millis(50));
+                bar.cursor_pointer()
+                    .rounded_md()
+                    .tab_index(0)
+                    .focus(|style| style.bg(rgb(palette.hover)))
+                    .hover(|style| style.bg(rgb(palette.hover)))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                        let bounds = bounds.get();
+                        if let Some(position) = event.mouse_position()
+                            && bounds.size.width > px(0.)
+                        {
+                            let ratio = (position.x - bounds.origin.x) / bounds.size.width;
+                            let at = duration.mul_f32(ratio.clamp(0., 1.)).min(limit);
+                            view.play(Some(at), cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                        let step = Duration::from_secs(5);
+                        let at = match event.keystroke.key.as_str() {
+                            "left" => view.position.saturating_sub(step),
+                            "right" => (view.position + step).min(limit),
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        view.play(Some(at), cx);
+                    }))
+            })
+    }
+}
+
+fn source_platform_icon(platform: SourcePlatform, palette: Palette) -> AnyElement {
+    let ink: Hsla = rgb(palette.ink).into();
+    match platform {
+        SourcePlatform::YouTube => youtube_icon(palette),
+        SourcePlatform::X => muted_source_icon(x_icon(ink)),
+        SourcePlatform::Web => muted_source_icon(link_icon(ink)),
+    }
+}
+
+fn muted_source_icon(icon: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .opacity(0.68)
+        .group_hover(SOURCE_LINK_GROUP, |style| style.opacity(1.))
+        .child(icon)
+        .into_any_element()
+}
+
+fn youtube_icon(palette: Palette) -> AnyElement {
+    let red: Hsla = rgb(palette.youtube_red).into();
+    let play_color: Hsla = rgb(palette.youtube_play).into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor();
+            let snap = |value: Pixels| px((f32::from(value) * scale).round() / scale);
+            let snapped = Bounds::from_corners(
+                point(snap(bounds.left()), snap(bounds.top())),
+                point(snap(bounds.right()), snap(bounds.bottom())),
+            );
+            window.paint_quad(fill(snapped, red).corner_radii(px(3.5)));
+            // Nudge slightly up so the small play mark sits at optical center across fractional DPI scales.
+            let center = snapped.center() - point(px(0.), px(0.35));
+            let mut play = PathBuilder::fill();
+            play.add_polygon(
+                &[
+                    center + point(px(-2.), px(-2.5)),
+                    center + point(px(2.5), px(0.)),
+                    center + point(px(-2.), px(2.5)),
+                ],
+                true,
+            );
+            if let Ok(path) = play.build() {
+                window.paint_path(path, play_color);
+            }
+        },
+    )
+    .w(px(18.))
+    .h(px(12.))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn x_icon(color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let mut path = PathBuilder::stroke(px(1.2));
+            path.add_polygon(
+                &[
+                    origin + point(px(1.25), px(1.25)),
+                    origin + point(px(4.25), px(1.25)),
+                    origin + point(px(11.75), px(11.75)),
+                    origin + point(px(8.75), px(11.75)),
+                ],
+                true,
+            );
+            path.move_to(origin + point(px(11.35), px(1.25)));
+            path.line_to(origin + point(px(7.35), px(5.58)));
+            path.move_to(origin + point(px(5.65), px(7.42)));
+            path.line_to(origin + point(px(1.65), px(11.75)));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn link_icon(color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let radius = point(px(2.5), px(2.5));
+            let mut path = PathBuilder::stroke(px(1.2));
+            path.move_to(origin + point(px(5.5), px(3.5)));
+            path.line_to(origin + point(px(3.5), px(3.5)));
+            path.arc_to(radius, px(0.), false, false, origin + point(px(3.5), px(8.5)));
+            path.line_to(origin + point(px(5.5), px(8.5)));
+            path.move_to(origin + point(px(8.5), px(3.5)));
+            path.line_to(origin + point(px(10.5), px(3.5)));
+            path.arc_to(radius, px(0.), false, true, origin + point(px(10.5), px(8.5)));
+            path.line_to(origin + point(px(8.5), px(8.5)));
+            path.move_to(origin + point(px(4.75), px(6.)));
+            path.line_to(origin + point(px(9.25), px(6.)));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(14.))
+    .h(px(12.))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn document_width() -> Div {
+    div().w_full().px_6()
+}

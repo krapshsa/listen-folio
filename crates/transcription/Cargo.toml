@@ -1,0 +1,19 @@
+[package]
+name = "listenfolio-transcription"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+playback = ["rodio/playback"]
+
+[dependencies]
+anyhow = "1"
+rodio = { version = "=0.21.1", default-features = false, features = ["symphonia-mp3"] }
+rubato = "0.16"
+serde = { version = "1", features = ["derive"] }
+unicode-segmentation = "1"
+whisper-rs.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

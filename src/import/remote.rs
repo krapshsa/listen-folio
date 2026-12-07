@@ -1,0 +1,841 @@
+use super::{
+    Audio, Format, Preparation, RemoteStream, Tool,
+    subtitles::{SubtitleCue, parse_subtitles},
+    wait_for_audio_tool,
+};
+use crate::{
+    diagnostics::ChildLog,
+    i18n::{Locale, Text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use listenfolio_transcription::transcript::TranscriptionControl;
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use url::Url;
+
+mod preview;
+pub use preview::{
+    PreviewItem, PreviewThumbnail, RemotePreview, ThumbnailFormat, probe,
+};
+
+const YT_DLP_PROGRESS_PREFIX: &str = "LISTENFOLIO_PROGRESS\t";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePlatform {
+    YouTube,
+    X,
+    Web,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLink {
+    pub platform: SourcePlatform,
+    pub url: String,
+}
+
+impl SourceLink {
+    pub fn from_url(input: &str) -> Option<Self> {
+        let url = parse_http_url(input).ok()?;
+        if let Some(Ok(source)) = parse_youtube_url(&url) {
+            return source.source_link();
+        }
+        if let Some(Ok(source)) = parse_x_url(&url) {
+            return source.source_link();
+        }
+        Some(Self {
+            platform: SourcePlatform::Web,
+            url: url.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteOptions {
+    pub title: Option<String>,
+    pub subtitle_lang: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum Source {
+    Local(PathBuf),
+    Mp3 { url: Url, name: String },
+    YouTube { id: String, options: RemoteOptions },
+    X {
+        id: String,
+        video_index: Option<u32>,
+        options: RemoteOptions,
+    },
+}
+
+impl Source {
+    pub fn from_url(input: &str) -> std::result::Result<Self, Text> {
+        let url = parse_http_url(input)?;
+        if let Some(parsed) = parse_youtube_url(&url) {
+            return parsed;
+        }
+        if let Some(parsed) = parse_x_url(&url) {
+            return parsed;
+        }
+        let name = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .unwrap_or_default();
+        if !matches!(Format::from_path(Path::new(name)), Some(Format::Mp3)) {
+            return Err(Text::UnsupportedUrl);
+        }
+        Ok(Self::Mp3 {
+            name: name.to_owned(),
+            url,
+        })
+    }
+
+    pub fn supports_preview(&self) -> bool {
+        matches!(self, Self::YouTube { .. } | Self::X { .. })
+    }
+
+    pub fn with_preview_options(&self, video_index: u32, options: RemoteOptions) -> Self {
+        match self {
+            Self::YouTube { id, .. } => Self::YouTube {
+                id: id.clone(),
+                options,
+            },
+            Self::X { id, .. } => Self::X {
+                id: id.clone(),
+                video_index: Some(video_index),
+                options,
+            },
+            other => other.clone(),
+        }
+    }
+
+    pub fn name(&self, locale: Locale) -> String {
+        match self {
+            Self::Local(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(locale.text(Text::MediaFile))
+                .to_owned(),
+            Self::Mp3 { name, .. } => name.clone(),
+            Self::YouTube { id, options } => options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("YouTube · {id}")),
+            Self::X { id, options, .. } => options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("X · {id}")),
+        }
+    }
+
+    pub fn stem(&self, locale: Locale) -> &str {
+        match self {
+            Self::Local(path) => path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or(locale.text(Text::Transcript)),
+            Self::Mp3 { name, .. } => Path::new(name)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or(locale.text(Text::Transcript)),
+            Self::YouTube { id, options } | Self::X { id, options, .. } => options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(id),
+        }
+    }
+
+    pub fn label(&self, locale: Locale) -> &'static str {
+        match self {
+            Self::Local(path) => {
+                Format::from_path(path).map_or(locale.text(Text::Audio), Format::label)
+            }
+            Self::Mp3 { .. } => "MP3",
+            Self::YouTube { .. } => "YouTube",
+            Self::X { .. } => "X",
+        }
+    }
+
+    pub fn source_link(&self) -> Option<SourceLink> {
+        match self {
+            Self::YouTube { id, .. } => Some(SourceLink {
+                platform: SourcePlatform::YouTube,
+                url: youtube_watch_url(id),
+            }),
+            Self::X { id, .. } => Some(SourceLink {
+                platform: SourcePlatform::X,
+                url: x_status_url(id),
+            }),
+            Self::Mp3 { url, .. } => Some(SourceLink {
+                platform: SourcePlatform::Web,
+                url: url.as_str().to_owned(),
+            }),
+            Self::Local(_) => None,
+        }
+    }
+}
+
+fn parse_http_url(input: &str) -> std::result::Result<Url, Text> {
+    let url = Url::parse(input.trim()).map_err(|_| Text::InvalidUrl)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Text::UrlCredentials);
+    }
+    Ok(url)
+}
+
+pub(super) fn youtube_watch_url(id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={id}")
+}
+
+pub(super) fn x_status_url(id: &str) -> String {
+    format!("https://x.com/i/status/{id}")
+}
+
+fn parse_youtube_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
+    let mut parts = url.path_segments().into_iter().flatten();
+    let first = parts.next();
+    let youtube_id = match (url.host_str(), first) {
+        (Some("youtu.be"), id) => id.map(str::to_owned),
+        (
+            Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"),
+            Some("watch"),
+        ) => url
+            .query_pairs()
+            .find(|(key, _)| key == "v")
+            .map(|(_, id)| id.into_owned()),
+        (
+            Some("youtube.com" | "www.youtube.com" | "m.youtube.com"),
+            Some("shorts" | "live" | "embed"),
+        ) => parts.next().map(str::to_owned),
+        _ => None,
+    }?;
+    if youtube_id.len() != 11
+        || !youtube_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Some(Err(Text::InvalidYouTubeId));
+    }
+    Some(Ok(Source::YouTube {
+        id: youtube_id,
+        options: RemoteOptions::default(),
+    }))
+}
+
+fn parse_x_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
+    if !matches!(
+        url.host_str(),
+        Some(
+            "x.com"
+                | "www.x.com"
+                | "mobile.x.com"
+                | "twitter.com"
+                | "www.twitter.com"
+                | "mobile.twitter.com"
+        )
+    ) {
+        return None;
+    }
+    let mut segments: Vec<&str> = url.path_segments().into_iter().flatten().collect();
+    while segments.last() == Some(&"") {
+        segments.pop();
+    }
+    if matches!(segments.as_slice(), ["i", "spaces", ..] | ["spaces", ..]) {
+        return Some(Err(Text::XSpacesUnsupported));
+    }
+    let (id, rest) = match segments.as_slice() {
+        ["i", "web", "status" | "statuses", id, rest @ ..]
+        | ["i", "status" | "statuses", id, rest @ ..] => (*id, rest),
+        [user, "status" | "statuses", id, rest @ ..]
+            if !user.is_empty() && !user.eq_ignore_ascii_case("i") =>
+        {
+            (*id, rest)
+        }
+        ["i", "web", "status" | "statuses"]
+        | ["i", "status" | "statuses"]
+        | [_, "status" | "statuses"] => return Some(Err(Text::InvalidXStatusId)),
+        _ => return Some(Err(Text::UnsupportedUrl)),
+    };
+    if id.is_empty() || id.len() > 20 || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(Err(Text::InvalidXStatusId));
+    }
+    let video_index = match parse_x_video_index(rest) {
+        Ok(index) => index,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(Ok(Source::X {
+        id: id.to_owned(),
+        video_index,
+        options: RemoteOptions::default(),
+    }))
+}
+
+fn parse_x_video_index(rest: &[&str]) -> std::result::Result<Option<u32>, Text> {
+    match rest {
+        [] => Ok(None),
+        ["video", index] => match index.parse::<u32>() {
+            Ok(index) if index >= 1 => Ok(Some(index)),
+            _ => Err(Text::InvalidXStatusId),
+        },
+        _ => Err(Text::UnsupportedUrl),
+    }
+}
+
+pub(super) fn download_mp3(
+    url: &Url,
+    control: &TranscriptionControl,
+    on_stage: &impl Fn(Preparation),
+) -> Result<Audio> {
+    let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
+    let path = directory.path().join("audio.mp3");
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(10))
+        .build()
+        .get(url.as_str())
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::Status(status, _) => anyhow::anyhow!("MP3 伺服器回傳 HTTP {status}"),
+            ureq::Error::Transport(transport) => {
+                anyhow::anyhow!("無法連線下載 MP3（{:?}）", transport.kind())
+            }
+        })?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&bytes| bytes > 0);
+    on_stage(Preparation::Downloading {
+        downloaded: 0,
+        total,
+    });
+    let mut body = response.into_reader();
+    let mut file = File::create(&path).context("無法建立 MP3 暫存檔")?;
+    let mut buffer = [0; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_report = Instant::now();
+    loop {
+        ensure!(!control.cancelled(), "轉錄已停止");
+        let bytes = body.read(&mut buffer).context("MP3 下載中斷")?;
+        if bytes == 0 {
+            break;
+        }
+        file.write_all(&buffer[..bytes])
+            .context("無法寫入 MP3 暫存檔")?;
+        downloaded = downloaded.saturating_add(bytes as u64);
+        if last_report.elapsed() >= Duration::from_millis(120) {
+            last_report = Instant::now();
+            on_stage(Preparation::Downloading { downloaded, total });
+        }
+    }
+    on_stage(Preparation::Downloading { downloaded, total });
+    ensure!(file.metadata()?.len() > 0, "MP3 網址回傳空檔案");
+    Ok(Audio {
+        path,
+        video: None,
+        subtitles: None,
+        _directory: Some(directory),
+    })
+}
+
+pub(super) struct DownloadedMedia {
+    pub path: PathBuf,
+    pub has_video: bool,
+    pub subtitles: Option<Vec<SubtitleCue>>,
+}
+
+struct YtDlpRequest<'a> {
+    url: &'a str,
+    format: &'a str,
+    playlist_item: Option<u32>,
+    subtitle_lang: Option<&'a str>,
+    use_js_runtime: bool,
+}
+
+enum YtDlpOutcome {
+    Succeeded,
+    Failed(String),
+}
+
+pub(super) fn download_youtube(
+    id: &str,
+    options: &RemoteOptions,
+    directory: &Path,
+    control: &TranscriptionControl,
+    on_stage: &impl Fn(Preparation),
+) -> Result<DownloadedMedia> {
+    let url = youtube_watch_url(id);
+    let request = YtDlpRequest {
+        url: &url,
+        format: "bv[height<=720]+ba/b[ext=mp4]/bv+ba/ba[ext=m4a]/ba[ext=webm]",
+        playlist_item: None,
+        subtitle_lang: options.subtitle_lang.as_deref(),
+        use_js_runtime: true,
+    };
+    if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
+        bail!("無法下載 YouTube 媒體：{details}");
+    }
+    // Separate video and audio are merged to MKV, while the pre-muxed fallback is MP4.
+    let (path, has_video) = find_downloaded_media(
+        directory,
+        &[
+            ("source.mkv", true),
+            ("source.mp4", true),
+            ("source.m4a", false),
+            ("source.webm", false),
+        ],
+    )
+    .context("YouTube 未回傳支援的媒體格式")?;
+    let subtitles = load_downloaded_subtitles(directory, request.subtitle_lang);
+    Ok(DownloadedMedia {
+        path,
+        has_video,
+        subtitles,
+    })
+}
+
+pub(super) fn download_x(
+    id: &str,
+    video_index: Option<u32>,
+    options: &RemoteOptions,
+    directory: &Path,
+    control: &TranscriptionControl,
+    on_stage: &impl Fn(Preparation),
+) -> Result<DownloadedMedia> {
+    let url = x_status_url(id);
+    let request = YtDlpRequest {
+        url: &url,
+        format: "b[ext=mp4][height<=720]/bv[height<=720]+ba/b[ext=mp4]/bv+ba/b",
+        // Default to the first video on multi-video posts unless a specific /video/N was requested.
+        playlist_item: Some(video_index.unwrap_or(1)),
+        subtitle_lang: options.subtitle_lang.as_deref(),
+        use_js_runtime: false,
+    };
+    if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
+        if let Some(reason) = classify_x_download_error(&details) {
+            return Err(anyhow::anyhow!("無法下載 X 媒體：{details}").context(reason));
+        }
+        bail!("無法下載 X 媒體：{details}");
+    }
+    let (path, has_video) = find_downloaded_media(
+        directory,
+        &[
+            ("source.mp4", true),
+            ("source.mkv", true),
+            ("source.webm", true),
+            ("source.m4a", false),
+        ],
+    )
+    .ok_or_else(|| anyhow::anyhow!("X 未回傳支援的媒體格式").context(Text::XNoVideo))?;
+    let subtitles = load_downloaded_subtitles(directory, request.subtitle_lang);
+    Ok(DownloadedMedia {
+        path,
+        has_video,
+        subtitles,
+    })
+}
+
+fn run_yt_dlp(
+    request: &YtDlpRequest<'_>,
+    directory: &Path,
+    control: &TranscriptionControl,
+    on_stage: &impl Fn(Preparation),
+) -> Result<YtDlpOutcome> {
+    ensure!(!control.cancelled(), "轉錄已停止");
+    let mut command = Tool::YtDlp.command()?;
+    let ffmpeg = Tool::Ffmpeg.command()?;
+    command.arg("--ffmpeg-location").arg(ffmpeg.get_program());
+    if request.use_js_runtime {
+        let js_runtime = Tool::js_runtime_arg()?;
+        command.arg("--js-runtimes").arg(js_runtime);
+    }
+    let mut output_log = ChildLog::new("yt-dlp", directory)?;
+    command.args(["--ignore-config", "--no-plugin-dirs"]);
+    match request.playlist_item {
+        Some(item) => {
+            command.args(["--playlist-items", &item.to_string()]);
+        }
+        None => {
+            command.arg("--no-playlist");
+        }
+    }
+    if let Some(lang) = request.subtitle_lang {
+        command.args([
+            "--write-subs",
+            "--sub-langs",
+            lang,
+            "--sub-format",
+            "vtt/srt/best",
+            "--convert-subs",
+            "vtt",
+        ]);
+    }
+    command
+        .args([
+            "--newline",
+            "--progress-delta",
+            "0.25",
+            "--progress-template",
+            "download:LISTENFOLIO_PROGRESS\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(info.vcodec)s\t%(info.acodec)s",
+            "--no-mtime",
+            "--socket-timeout",
+            "12",
+            "--retries",
+            "2",
+            "-f",
+            request.format,
+            "--merge-output-format",
+            "mkv",
+            "-o",
+            "source.%(ext)s",
+            "--",
+        ])
+        .arg(request.url)
+        .current_dir(directory)
+        .stdout(output_log.writer()?)
+        .stderr(output_log.writer()?);
+    let mut child = command.spawn().context("無法啟動 yt-dlp")?;
+    let _job = crate::child_process::bind_child_to_parent(&mut child)?;
+    let status = wait_for_audio_tool(&mut child, control, &mut output_log, |line| {
+        if let Some(stage) = parse_yt_dlp_progress(line) {
+            on_stage(stage);
+            return !line.starts_with(YT_DLP_PROGRESS_PREFIX);
+        }
+        true
+    })?;
+    if !status.success() {
+        return Ok(YtDlpOutcome::Failed(output_log.tail()?));
+    }
+    Ok(YtDlpOutcome::Succeeded)
+}
+
+fn load_downloaded_subtitles(
+    directory: &Path,
+    subtitle_lang: Option<&str>,
+) -> Option<Vec<SubtitleCue>> {
+    let lang = subtitle_lang?;
+    let entries = fs::read_dir(directory).ok()?;
+    let mut subtitle_files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("source.")
+                            && (name.ends_with(".vtt") || name.ends_with(".srt"))
+                    })
+        })
+        .collect();
+    subtitle_files.sort();
+    let Some(path) = subtitle_files.into_iter().next() else {
+        log::warn!(target: "匯入", "未下載到語系 {lang} 的來源字幕，將直接使用 Whisper 辨識。");
+        return None;
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::warn!(target: "匯入", "無法讀取來源字幕檔：{error}");
+            return None;
+        }
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    let cues = parse_subtitles(&content);
+    if cues.is_empty() {
+        log::warn!(target: "匯入", "來源字幕檔（{lang}）沒有可用文字，將直接使用 Whisper 辨識。");
+        return None;
+    }
+    log::info!(target: "匯入", "已下載來源字幕（{lang}，共 {} 句）。", cues.len());
+    Some(cues)
+}
+
+fn find_downloaded_media(directory: &Path, candidates: &[(&str, bool)]) -> Option<(PathBuf, bool)> {
+    candidates
+        .iter()
+        .map(|&(name, has_video)| (directory.join(name), has_video))
+        .find(|(path, _)| path.is_file())
+}
+
+fn classify_x_download_error(details: &str) -> Option<Text> {
+    let lower = details.to_ascii_lowercase();
+    if lower.contains("no video could be found") {
+        Some(Text::XNoVideo)
+    } else if lower.contains("nsfw")
+        || lower.contains("age-restricted")
+        || lower.contains("age restricted")
+        || lower.contains("requires authentication")
+        || lower.contains("protected")
+        || lower.contains("login")
+        || lower.contains("log in")
+        || lower.contains("cookies")
+    {
+        Some(Text::XLoginRequired)
+    } else {
+        None
+    }
+}
+
+fn parse_yt_dlp_progress(line: &str) -> Option<Preparation> {
+    if let Some(rest) = line.strip_prefix(YT_DLP_PROGRESS_PREFIX) {
+        let mut fields = rest.split('\t');
+        let downloaded_raw = fields.next()?;
+        let total_raw = fields.next()?;
+        let estimate_raw = fields.next()?;
+        let vcodec = fields.next().unwrap_or_default();
+        let acodec = fields.next().unwrap_or_default();
+        let downloaded = parse_opt_u64(downloaded_raw)?;
+        let total = parse_opt_u64(total_raw)
+            .or_else(|| parse_opt_u64(estimate_raw))
+            .filter(|&bytes| bytes > 0);
+        let has_video = is_present_codec(vcodec);
+        let has_audio = is_present_codec(acodec);
+        let stream = match (has_video, has_audio) {
+            (true, false) => RemoteStream::Video,
+            (false, true) => RemoteStream::Audio,
+            _ => RemoteStream::Media,
+        };
+        return Some(Preparation::DownloadingMedia {
+            stream,
+            downloaded,
+            total,
+        });
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("[Merger]")
+        || trimmed.starts_with("[VideoRemuxer]")
+        || trimmed.starts_with("[FixupM3u8]")
+    {
+        return Some(Preparation::MergingVideo);
+    }
+    None
+}
+
+fn parse_opt_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(value) = trimmed.parse::<u64>() {
+        return Some(value);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.)
+        .map(|value| value as u64)
+}
+
+fn is_present_codec(codec: &str) -> bool {
+    !matches!(codec.trim(), "" | "none" | "NA" | "None")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::thread;
+
+    #[test]
+    fn distinguishes_supported_media_urls() {
+        for link in [
+            " https://www.youtube.com/watch?v=jNQXAC9IVRw&list=ignored ",
+            "https://youtu.be/jNQXAC9IVRw?t=2",
+            "https://m.youtube.com/shorts/jNQXAC9IVRw",
+        ] {
+            assert!(
+                matches!(Source::from_url(link).unwrap(), Source::YouTube { id, .. } if id == "jNQXAC9IVRw")
+            );
+        }
+        assert!(matches!(
+            Source::from_url("https://example.com/clip.MP3?signature=abc").unwrap(),
+            Source::Mp3 { name, .. } if name == "clip.MP3"
+        ));
+        for link in [
+            "file:///tmp/test.mp3",
+            "https://user:password@host.test/test.mp3",
+            "https://youtube.com.host.test/watch?v=jNQXAC9IVRw",
+            "https://www.youtube.com/playlist?list=example",
+            "https://youtu.be/invalid/id",
+        ] {
+            assert!(Source::from_url(link).is_err(), "{link}");
+        }
+    }
+
+    #[test]
+    fn downloads_mp3_to_a_temporary_playback_file() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = io::BufReader::new(&mut socket);
+            use io::BufRead;
+            let mut line = String::new();
+            loop {
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nID3")
+                .unwrap();
+        });
+        let source = Source::from_url(&format!("http://{address}/sample.mp3")).unwrap();
+        let stages = std::cell::RefCell::new(Vec::new());
+        let audio = super::super::prepare(&source, &TranscriptionControl::default(), |stage| {
+            stages.borrow_mut().push(stage);
+        })
+        .unwrap();
+        assert!(matches!(
+            stages.borrow().last(),
+            Some(Preparation::Downloading {
+                downloaded: 3,
+                total: Some(3),
+            })
+        ));
+        assert_eq!(std::fs::read(&audio.path).unwrap(), b"ID3");
+        let path = audio.path.clone();
+        drop(audio);
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_x_video_urls_and_rejects_spaces_and_invalid_paths() {
+        for link in [
+            "https://x.com/rustlang/status/1845123456789012345",
+            "https://www.x.com/rustlang/statuses/1845123456789012345/",
+            "https://mobile.twitter.com/rustlang/status/1845123456789012345?s=20",
+            "https://twitter.com/i/web/status/1845123456789012345",
+            "https://x.com/i/status/1845123456789012345",
+        ] {
+            assert!(
+                matches!(
+                    Source::from_url(link).unwrap(),
+                    Source::X { id, video_index: None, .. } if id == "1845123456789012345"
+                ),
+                "{link}"
+            );
+        }
+        assert!(matches!(
+            Source::from_url("https://x.com/rustlang/status/1845123456789012345/video/2").unwrap(),
+            Source::X { id, video_index: Some(2), .. } if id == "1845123456789012345"
+        ));
+        for link in [
+            "https://x.com/i/spaces/1vOxwExample",
+            "https://twitter.com/i/spaces/1vOxwExample/peek",
+            "https://x.com/spaces/1vOxwExample",
+        ] {
+            assert_eq!(Source::from_url(link).err(), Some(Text::XSpacesUnsupported), "{link}");
+        }
+        for link in [
+            "https://x.com/rustlang/status/not-a-number",
+            "https://x.com/rustlang/status/",
+            "https://x.com/rustlang/status/1845123456789012345/video/0",
+        ] {
+            assert_eq!(Source::from_url(link).err(), Some(Text::InvalidXStatusId), "{link}");
+        }
+        for link in [
+            "https://x.com/rustlang",
+            "https://x.com/rustlang/status/1845123456789012345/photo/1",
+            "https://x.com.host.test/rustlang/status/1845123456789012345",
+        ] {
+            assert_eq!(Source::from_url(link).err(), Some(Text::UnsupportedUrl), "{link}");
+        }
+    }
+
+    #[test]
+    fn classifies_common_x_download_errors() {
+        assert_eq!(
+            classify_x_download_error("ERROR: [twitter] 123: No video could be found in this tweet"),
+            Some(Text::XNoVideo)
+        );
+        assert_eq!(
+            classify_x_download_error(
+                "ERROR: [twitter] 123: NSFW tweet requires authentication. Use --cookies"
+            ),
+            Some(Text::XLoginRequired)
+        );
+        assert_eq!(
+            classify_x_download_error("ERROR: [twitter] 123: Unable to download webpage"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_yt_dlp_progress_and_merger_lines() {
+        assert_eq!(
+            parse_yt_dlp_progress("LISTENFOLIO_PROGRESS\t1048576\t10485760\tNA\tavc1\tnone"),
+            Some(Preparation::DownloadingMedia {
+                stream: RemoteStream::Video,
+                downloaded: 1_048_576,
+                total: Some(10_485_760),
+            })
+        );
+        assert_eq!(
+            parse_yt_dlp_progress("LISTENFOLIO_PROGRESS\t500000\tNA\t2000000.0\tnone\topus"),
+            Some(Preparation::DownloadingMedia {
+                stream: RemoteStream::Audio,
+                downloaded: 500_000,
+                total: Some(2_000_000),
+            })
+        );
+        assert_eq!(
+            parse_yt_dlp_progress("[Merger] Merging formats into \"source.mkv\""),
+            Some(Preparation::MergingVideo)
+        );
+        assert_eq!(
+            parse_yt_dlp_progress("[FixupM3u8] Fixing MPEG-TS in MP4 container of \"source.mp4\""),
+            Some(Preparation::MergingVideo)
+        );
+    }
+
+    #[test]
+    fn builds_and_validates_source_links_for_known_and_generic_web_urls() {
+        assert_eq!(
+            SourceLink::from_url("https://youtu.be/jNQXAC9IVRw?si=tracking"),
+            Some(SourceLink {
+                platform: SourcePlatform::YouTube,
+                url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
+            })
+        );
+        assert_eq!(
+            SourceLink::from_url("https://twitter.com/rustlang/status/1845123456789012345/video/2"),
+            Some(SourceLink {
+                platform: SourcePlatform::X,
+                url: "https://x.com/i/status/1845123456789012345".into(),
+            })
+        );
+        assert_eq!(
+            SourceLink::from_url("https://example.com/podcast/ep1.mp3"),
+            Some(SourceLink {
+                platform: SourcePlatform::Web,
+                url: "https://example.com/podcast/ep1.mp3".into(),
+            })
+        );
+        for untrusted in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/clip.mp3",
+            "not-a-url",
+        ] {
+            assert_eq!(SourceLink::from_url(untrusted), None, "{untrusted}");
+        }
+    }
+}

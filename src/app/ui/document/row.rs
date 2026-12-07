@@ -1,0 +1,478 @@
+use super::{document_width, timestamp};
+use crate::app::{Document, WordEdit, WordMenu, Workspace, theme::Palette, url_input::UrlInput};
+use gpui::{prelude::*, *};
+use std::{ops::Range, sync::Arc, time::Duration};
+
+pub(super) struct TranscriptRow {
+    pub document: Arc<Document>,
+    pub workspace: WeakEntity<Workspace>,
+    pub palette: Palette,
+    pub row: usize,
+    pub show_top_border: bool,
+}
+
+pub(super) struct InlineWordEdit {
+    pub word: WordEdit,
+    pub input: Entity<UrlInput>,
+    pub focus: FocusHandle,
+}
+
+impl InlineWordEdit {
+    fn render(self, workspace: WeakEntity<Workspace>, palette: Palette) -> Stateful<Div> {
+        div()
+            .id("inline-word-edit")
+            .track_focus(&self.focus)
+            .absolute()
+            .left(self.word.offset.x)
+            .top(self.word.offset.y)
+            .w(self.word.width)
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(palette.outline))
+            .bg(rgb(palette.surface))
+            .occlude()
+            .on_mouse_down_out(move |_, window, cx| {
+                let _ = workspace.update(cx, |view, cx| {
+                    if view.editing_word.is_some() && !view.saving_document {
+                        view.cancel_word_edit(window, cx);
+                        cx.stop_propagation();
+                    }
+                });
+            })
+            .child(div().flex_1().min_w_0().child(self.input))
+    }
+}
+
+impl TranscriptRow {
+    pub fn render(
+        self,
+        active_column: Option<usize>,
+        cx: &App,
+        editing: Option<InlineWordEdit>,
+    ) -> impl IntoElement {
+        let start = self.document.transcript.segments[self.row].start;
+        document_width().id(("transcript-row", self.row)).child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .py_3()
+                .when(self.show_top_border, |row| {
+                    row.border_t_1().border_color(rgb(self.palette.line))
+                })
+                .child(self.timestamp_button(start))
+                .child(self.paragraph(active_column, editing, cx)),
+        )
+    }
+
+    fn timestamp_button(&self, start: Duration) -> Stateful<Div> {
+        let workspace = self.workspace.clone();
+        let palette = self.palette;
+        div()
+            .id(("segment", self.row))
+            .w(px(56.))
+            .flex_shrink_0()
+            .py_1()
+            .rounded_md()
+            .text_center()
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .on_click(move |_, _, cx| {
+                let _ = workspace.update(cx, |view, cx| view.play(Some(start), cx));
+            })
+            .child(timestamp(start))
+    }
+
+    fn paragraph(
+        self,
+        active_column: Option<usize>,
+        editing: Option<InlineWordEdit>,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let paragraph = &self.document.paragraphs[self.row];
+        let edited_column = editing.as_ref().map(|edit| edit.word.column);
+        let highlight = active_column
+            .filter(|column| Some(*column) != edited_column)
+            .and_then(|column| paragraph.word_ranges.get(column))
+            .map(|range| {
+                (
+                    range.clone(),
+                    HighlightStyle {
+                        color: Some(rgb(self.palette.ink).into()),
+                        background_color: Some(rgb(self.palette.highlight).into()),
+                        ..Default::default()
+                    },
+                )
+            });
+        let text = StyledText::new(paragraph.text.clone()).with_highlights(highlight);
+        let paragraph_text = paragraph.text.clone();
+        let layout = text.layout().clone();
+        let review = self.review_ranges();
+        let marks = self.lookup_marks(cx);
+        let edit_workspace = self.workspace.clone();
+        let target = WordTarget {
+            document: self.document,
+            row: self.row,
+            layout: layout.clone(),
+            workspace: self.workspace,
+        };
+        let left_target = target.clone();
+        div()
+            .id(("paragraph", self.row))
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(px(16.))
+            .line_height(px(26.))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                left_target.begin_gesture(event, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                target.begin_gesture(event, cx);
+            })
+            .child(text)
+            .when(!review.is_empty(), |paragraph| {
+                paragraph.child(review_marks(
+                    layout.clone(),
+                    paragraph_text.clone(),
+                    review,
+                    self.palette.review,
+                ))
+            })
+            .when(!marks.is_empty(), |paragraph| {
+                paragraph.child(vocabulary_marks(
+                    layout,
+                    paragraph_text,
+                    marks,
+                    self.palette,
+                ))
+            })
+            .when_some(editing, |paragraph, edit| {
+                paragraph.child(edit.render(edit_workspace, self.palette))
+            })
+    }
+
+    fn lookup_marks(&self, cx: &App) -> Vec<(Range<usize>, usize)> {
+        let ranges = &self.document.paragraphs[self.row].word_ranges;
+        self.workspace
+            .read_with(cx, |view, _| {
+                view.vocabulary
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, card)| {
+                        let (row, column) = card.lookup.position();
+                        if row != self.row {
+                            return None;
+                        }
+                        ranges.get(column).map(|range| (range.clone(), index + 1))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn review_ranges(&self) -> Vec<Range<usize>> {
+        self.document.paragraphs[self.row]
+            .word_ranges
+            .iter()
+            .zip(&self.document.transcript.segments[self.row].words)
+            .filter(|(_, word)| word.needs_review())
+            .map(|(range, _)| range.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct WordTarget {
+    document: Arc<Document>,
+    workspace: WeakEntity<Workspace>,
+    row: usize,
+    layout: TextLayout,
+}
+
+impl WordTarget {
+    fn column_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let index = self.layout.index_for_position(position).ok()?;
+        self.document.paragraphs[self.row].column_at(index)
+    }
+
+    fn is_current(&self, view: &Workspace) -> bool {
+        view.transcript
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.document))
+    }
+
+    fn begin_gesture(&self, event: &MouseDownEvent, cx: &mut App) {
+        let position = event.position;
+        let Some(column) = self.column_at(position) else {
+            return;
+        };
+        let Some(word) = self.edit_at(column) else {
+            return;
+        };
+        let anchor = self.word_anchor(column, position);
+        let _ = self.workspace.update(cx, |view, cx| {
+            if self.is_current(view) && view.editing_word.is_none() {
+                view.begin_word_gesture(
+                    WordMenu {
+                        position,
+                        anchor,
+                        word,
+                    },
+                    event.button,
+                    cx,
+                );
+            }
+        });
+    }
+
+    fn word_anchor(&self, column: usize, fallback: Point<Pixels>) -> Point<Pixels> {
+        let paragraph = &self.document.paragraphs[self.row];
+        let range = paragraph.word_ranges[column].clone();
+        let Some(first) =
+            first_visual_segment(&self.layout, paragraph.text.as_ref(), range)
+        else {
+            return fallback;
+        };
+        let x = if first.end_x > first.start.x {
+            (first.start.x + first.end_x) / 2.
+        } else {
+            fallback.x
+        };
+        point(x.round(), first.start.y.round())
+    }
+
+    fn edit_at(&self, column: usize) -> Option<WordEdit> {
+        let paragraph = &self.document.paragraphs[self.row];
+        let range = paragraph.word_ranges[column].clone();
+        let bounds = self.layout.bounds();
+        let segments = visual_segments(&self.layout, paragraph.text.as_ref(), range);
+        let first = segments.first()?;
+        let width = if segments.len() == 1 {
+            (first.end_x - first.start.x).abs() + px(12.)
+        } else {
+            px(120.)
+        };
+        let width = width.max(px(100.)).min(bounds.size.width);
+        let offset = point(
+            (first.start.x - bounds.left())
+                .min(bounds.size.width - width)
+                .max(px(0.)),
+            first.start.y - bounds.top() + px(1.),
+        );
+        Some(WordEdit {
+            row: self.row,
+            column,
+            offset,
+            width,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VisualSegment {
+    start: Point<Pixels>,
+    end_x: Pixels,
+}
+
+fn trim_range_whitespace(text: &str, range: Range<usize>) -> Range<usize> {
+    let Some(slice) = text.get(range.clone()) else {
+        return range;
+    };
+    let leading = slice.len() - slice.trim_start().len();
+    let trimmed = slice[leading..].trim_end();
+    (range.start + leading)..(range.start + leading + trimmed.len())
+}
+
+fn wrapped_line_intervals(boundaries: &[usize], line_len: usize) -> Vec<Range<usize>> {
+    let mut intervals = Vec::with_capacity(boundaries.len() + 1);
+    let mut start = 0;
+    for &boundary in boundaries {
+        intervals.push(start..boundary);
+        start = boundary;
+    }
+    intervals.push(start..line_len);
+    intervals
+}
+
+fn first_visual_segment(
+    layout: &TextLayout,
+    text: &str,
+    range: Range<usize>,
+) -> Option<VisualSegment> {
+    visual_segments(layout, text, range).into_iter().next()
+}
+
+fn visual_segments(layout: &TextLayout, text: &str, range: Range<usize>) -> Vec<VisualSegment> {
+    let range = trim_range_whitespace(text, range);
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let hard_line_start = text
+        .get(..range.start)
+        .and_then(|prefix| prefix.rfind('\n'))
+        .map_or(0, |index| index + 1);
+    let (Some(line_origin), Some(wrapped)) = (
+        layout.position_for_index(hard_line_start),
+        layout.line_layout_for_index(hard_line_start),
+    ) else {
+        return Vec::new();
+    };
+    let local_start = range.start.saturating_sub(hard_line_start);
+    let local_end = range.end.saturating_sub(hard_line_start).min(wrapped.len());
+    if local_start >= local_end {
+        return Vec::new();
+    }
+    let boundaries: Vec<usize> = wrapped
+        .wrap_boundaries()
+        .iter()
+        .filter_map(|boundary| {
+            wrapped
+                .unwrapped_layout
+                .runs
+                .get(boundary.run_ix)?
+                .glyphs
+                .get(boundary.glyph_ix)
+                .map(|glyph| glyph.index)
+        })
+        .collect();
+    let line_height = layout.line_height();
+    wrapped_line_intervals(&boundaries, wrapped.len())
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ix, line)| {
+            let seg_start = local_start.max(line.start);
+            let seg_end = local_end.min(line.end);
+            if seg_start >= seg_end {
+                return None;
+            }
+            let line_start_x = wrapped.unwrapped_layout.x_for_index(line.start);
+            let start_x = line_origin.x + wrapped.unwrapped_layout.x_for_index(seg_start) - line_start_x;
+            let end_x = line_origin.x + wrapped.unwrapped_layout.x_for_index(seg_end) - line_start_x;
+            Some(VisualSegment {
+                start: point(start_x, line_origin.y + line_height * ix as f32),
+                end_x,
+            })
+        })
+        .collect()
+}
+
+fn review_marks(
+    layout: TextLayout,
+    text: SharedString,
+    ranges: Vec<Range<usize>>,
+    color: u32,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let line_height = layout.line_height();
+            for range in ranges {
+                for segment in visual_segments(&layout, text.as_ref(), range) {
+                    paint_dashes(window, segment.start, segment.end_x, line_height, color);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn paint_dashes(
+    window: &mut Window,
+    start: Point<Pixels>,
+    end: Pixels,
+    height: Pixels,
+    color: u32,
+) {
+    let mut x = start.x;
+    while x < end {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(x, start.y + height - px(4.)),
+                size(px(3.).min(end - x), px(1.)),
+            ),
+            rgb(color),
+        ));
+        x += px(5.);
+    }
+}
+
+fn vocabulary_marks(
+    layout: TextLayout,
+    text: SharedString,
+    marks: Vec<(Range<usize>, usize)>,
+    palette: Palette,
+) -> impl IntoElement {
+    canvas(
+        move |_, window, _| {
+            let font = window.text_style().font();
+            marks
+                .into_iter()
+                .map(|(range, number)| {
+                    let label = number.to_string();
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font.clone(),
+                        color: rgb(palette.vocabulary_number).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window
+                        .text_system()
+                        .shape_line(label.into(), px(9.), &[run], None);
+                    (range, line)
+                })
+                .collect::<Vec<_>>()
+        },
+        move |_, marks, window, cx| {
+            for (range, label) in marks {
+                if let Some(segment) = first_visual_segment(&layout, text.as_ref(), range) {
+                    let origin = point(segment.start.x, segment.start.y - px(6.));
+                    let _ = label.paint(origin, px(10.), window, cx);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trim_range_whitespace, wrapped_line_intervals};
+
+    #[test]
+    fn trim_range_whitespace_excludes_leading_and_trailing_spaces() {
+        let text = "adults or 14 and up,  which  does";
+        assert_eq!(trim_range_whitespace(text, 21..29), 22..27);
+        assert_eq!(trim_range_whitespace(text, 20..22), 22..22);
+    }
+
+    #[test]
+    fn wrapped_line_intervals_assign_boundary_word_to_next_visual_line() {
+        let intervals = wrapped_line_intervals(&[22, 48], 60);
+        assert_eq!(intervals, vec![0..22, 22..48, 48..60]);
+        let word = 22..27;
+        let matching: Vec<_> = intervals
+            .into_iter()
+            .enumerate()
+            .filter(|(_, line)| word.start.max(line.start) < word.end.min(line.end))
+            .map(|(ix, _)| ix)
+            .collect();
+        assert_eq!(matching, vec![1]);
+    }
+}
