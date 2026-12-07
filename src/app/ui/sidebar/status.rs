@@ -1,11 +1,10 @@
-use super::{SettingsTab, Tone, Workspace};
+use super::{Tone, Workspace};
 use crate::{
     app::{
-        Cuda, CudaFailure, Model,
+        GpuFailure, GpuState, Model,
         theme::Palette,
         ui::{DownloadProgress, button, download_progress, format_mb_pair, outline_button, radio_dot},
     },
-    cuda,
     i18n::{Locale, Text},
     import::{Tool, ToolStatus},
     model::ModelKind,
@@ -26,7 +25,7 @@ impl Workspace {
     }
 
     pub(super) fn acceleration_summary(&self) -> (SharedString, Tone) {
-        acceleration_status(&self.cuda, self.cuda_eligible(), self.locale)
+        acceleration_status(&self.gpu, self.locale)
     }
 
     pub(in crate::app::ui) fn model_download_button(
@@ -87,12 +86,8 @@ impl Workspace {
     pub(in crate::app::ui) fn model_details(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         let (status, tone, progress) = self.model_status();
-        let cuda_ready = matches!(self.cuda, Cuda::Ready(_));
-        let slow = self.hardware.may_be_slow(self.selected_model, cuda_ready);
-        let slow_without_cuda = slow
-            && !cuda_ready
-            && self.cuda_eligible()
-            && !self.hardware.may_be_slow(self.selected_model, true);
+        let gpu_ready = matches!(self.gpu, GpuState::Ready(_));
+        let slow = self.hardware.may_be_slow(self.selected_model, gpu_ready);
         let status_row = match progress {
             Some(state) => {
                 labeled_progress_row(palette, self.selected_model.label(), status, state)
@@ -121,11 +116,7 @@ impl Workspace {
             .gap_3()
             .child(self.settings_model_picker(cx))
             .when(slow, |row| {
-                if slow_without_cuda {
-                    row.child(self.model_slow_cuda_notice(palette, cx))
-                } else {
-                    row.child(detail_note(palette, self.locale.text(Text::ModelSlowWarning)))
-                }
+                row.child(detail_note(palette, self.locale.text(Text::ModelSlowWarning)))
             })
             .child(status_row)
             .when_some(self.model_error, |row, error| {
@@ -140,7 +131,9 @@ impl Workspace {
     fn settings_model_picker(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         let can_switch = self.transcribing.is_none() && !matches!(self.model, Model::Downloading(_));
-        let recommended = self.hardware.recommended_model(cuda::available());
+        let recommended = self
+            .hardware
+            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
         div()
             .flex()
             .flex_col()
@@ -302,17 +295,12 @@ impl Workspace {
 
     pub(in crate::app::ui) fn acceleration_details(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
-        let processor = match self.cuda {
-            Cuda::Ready(_) => Some("NVIDIA GPU"),
-            Cuda::Off | Cuda::Failed(_) => Some("CPU"),
-            Cuda::Checking | Cuda::Downloading(..) => None,
+        let processor = match self.gpu {
+            GpuState::Ready(_) => Some("Vulkan GPU"),
+            GpuState::Unavailable | GpuState::Failed(_) => Some("CPU"),
+            GpuState::Checking => None,
         };
-        let (status, tone, progress) = self.cuda_status();
-        let header_status = if progress.is_some() {
-            ""
-        } else {
-            status.as_str()
-        };
+        let (status, tone) = self.gpu_status();
         div()
             .when_some(processor, |pane, processor| {
                 pane.child(
@@ -328,21 +316,13 @@ impl Workspace {
             .child(detail_row(
                 palette,
                 self.locale.text(Text::GpuAcceleration),
-                (header_status, tone),
+                (status, tone),
             ))
-            .when_some(progress, |pane, state| {
-                pane.child(labeled_progress_row(
-                    palette,
-                    self.locale.text(Text::GpuAcceleration),
-                    status,
-                    state,
-                ))
-            })
-            .when_some(self.cuda_failure_notice(cx), |pane, notice| {
+            .when_some(self.gpu_failure_notice(cx), |pane, notice| {
                 pane.child(notice)
             })
             .when_some(
-                self.cuda_primary_install_button("settings-cuda-enable", cx),
+                self.gpu_primary_retry_button("settings-gpu-retry", cx),
                 |pane, button| pane.child(div().mt_2().mb_2().flex().child(button)),
             )
             .child(self.acceleration_hardware_rows(palette))
@@ -350,7 +330,8 @@ impl Workspace {
 
     fn acceleration_hardware_rows(&self, palette: Palette) -> Div {
         let not_detected = self.locale.text(Text::NotDetected);
-        let Some(gpu) = &self.hardware.nvidia_gpu else {
+        let gpu_name = self.gpu_display_name();
+        let Some(name) = gpu_name else {
             return div()
                 .child(divided_detail_row(
                     palette,
@@ -371,114 +352,58 @@ impl Workspace {
                 ));
         };
 
-        let driver = gpu.driver_version.as_deref().unwrap_or(not_detected);
-        let driver_cuda = gpu.cuda_driver_version.as_deref().unwrap_or(not_detected);
-        let runtime_installed =
-            matches!(self.cuda, Cuda::Ready(_)) || self.cuda_runtime_installed;
-        let cuda_runtime = if runtime_installed {
-            cuda::runtime_version().to_owned()
-        } else {
-            self.locale
-                .with_value(Text::NotInstalledVersion, cuda::runtime_version())
-        };
+        let discrete_vram = self
+            .hardware
+            .gpu
+            .as_ref()
+            .filter(|gpu| gpu.discrete)
+            .map(|gpu| format!("{} GB", gpu.vram_gb()));
 
         div()
             .child(divided_detail_row(
                 palette,
                 self.locale.text(Text::GraphicsCard),
-                &gpu.name,
+                name,
             ))
+            .when_some(discrete_vram, |rows, vram| {
+                rows.child(divided_detail_row(
+                    palette,
+                    self.locale.text(Text::VideoMemory),
+                    &vram,
+                ))
+            })
+            .when(self.hardware.ram_bytes > 0, |rows| {
+                rows.child(divided_detail_row(
+                    palette,
+                    self.locale.text(Text::SystemMemory),
+                    &format!("{} GB", self.hardware.ram_gb()),
+                ))
+            })
             .child(divided_detail_row(
                 palette,
-                self.locale.text(Text::VideoMemory),
-                &format!("{} GB", gpu.vram_gb()),
-            ))
-            .child(divided_detail_row(
-                palette,
-                self.locale.text(Text::NvidiaDriverVersion),
-                driver,
-            ))
-            .child(divided_detail_row(
-                palette,
-                self.locale.text(Text::CudaRuntimeVersion),
-                &cuda_runtime,
-            ))
-            .child(divided_detail_row(
-                palette,
-                self.locale.text(Text::DriverCudaVersion),
-                driver_cuda,
+                self.locale.text(Text::CpuThreads),
+                &self.hardware.cpu_threads.to_string(),
             ))
     }
 
-    pub(in crate::app::ui) fn cuda_status(&self) -> (String, Tone, Option<DownloadProgress>) {
-        let (status, tone) = match self.cuda {
-            Cuda::Off if !cuda::available() => (Text::Unavailable, Tone::Neutral),
-            Cuda::Off if self.cuda_eligible() => (Text::NotEnabled, Tone::Attention),
-            Cuda::Off => (Text::NotEnabled, Tone::Neutral),
-            Cuda::Checking => (Text::Checking, Tone::Neutral),
-            Cuda::Ready(_) => (Text::CudaEnabled, Tone::Ready),
-            Cuda::Downloading(0, _) => (Text::Preparing, Tone::Neutral),
-            Cuda::Downloading(bytes, Some(total)) if total > 0 && bytes >= total => {
-                return (
-                    self.locale.text(Text::Installing).into(),
-                    Tone::Neutral,
-                    Some(DownloadProgress::Determinate(1.)),
-                );
-            }
-            Cuda::Downloading(bytes, total) => {
-                let (label, progress) = format_transfer(self.locale, bytes, total);
-                return (label, Tone::Neutral, Some(progress));
-            }
-            Cuda::Failed(CudaFailure::Setup) => (Text::AccelerationSetupFailed, Tone::Attention),
-            Cuda::Failed(CudaFailure::Transcription) => {
+    fn gpu_status(&self) -> (&'static str, Tone) {
+        let (status, tone) = match self.gpu {
+            GpuState::Unavailable => (Text::Unavailable, Tone::Neutral),
+            GpuState::Checking => (Text::Checking, Tone::Neutral),
+            GpuState::Ready(_) => (Text::VulkanEnabled, Tone::Ready),
+            GpuState::Failed(GpuFailure::Setup) => (Text::AccelerationSetupFailed, Tone::Attention),
+            GpuState::Failed(GpuFailure::Transcription) => {
                 (Text::AccelerationRunFailed, Tone::Attention)
             }
         };
-        (self.locale.text(status).into(), tone, None)
+        (self.locale.text(status), tone)
     }
 
-    fn model_slow_cuda_notice(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(Hsla::from(rgb(palette.review)).opacity(0.08))
-            .border_1()
-            .border_color(Hsla::from(rgb(palette.review)).opacity(0.35))
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(200.))
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.ink))
-                    .whitespace_normal()
-                    .child(self.locale.text(Text::ModelSlowWithoutCudaWarning)),
-            )
-            .child(
-                outline_button(
-                    palette,
-                    "model-open-acceleration",
-                    self.locale.text(Text::GpuAcceleration),
-                )
-                .h(px(26.))
-                .px_2p5()
-                .text_size(px(12.))
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.select_settings_tab(SettingsTab::Acceleration, cx);
-                })),
-            )
-    }
-
-    fn cuda_failure_notice(&self, cx: &Context<Self>) -> Option<Div> {
+    fn gpu_failure_notice(&self, cx: &Context<Self>) -> Option<Div> {
         let palette = self.palette();
-        let explanation = match self.cuda {
-            Cuda::Failed(CudaFailure::Setup) => Text::CpuAfterSetupFailed,
-            Cuda::Failed(CudaFailure::Transcription) => Text::CpuAfterRunFailed,
+        let explanation = match self.gpu {
+            GpuState::Failed(GpuFailure::Setup) => Text::CpuAfterSetupFailed,
+            GpuState::Failed(GpuFailure::Transcription) => Text::CpuAfterRunFailed,
             _ => return None,
         };
         let diagnostics = outline_button(
@@ -496,42 +421,43 @@ impl Workspace {
         )
     }
 
-    fn cuda_install_label(&self) -> Option<Text> {
-        if !cuda::available() {
-            return None;
-        }
-        match self.cuda {
-            Cuda::Off => Some(Text::InstallAcceleration),
-            Cuda::Failed(_) => Some(Text::RetryAcceleration),
-            _ => None,
-        }
+    fn can_retry_gpu(&self) -> bool {
+        matches!(self.gpu, GpuState::Failed(_))
     }
 
-    pub(in crate::app::ui) fn cuda_primary_install_button(
+    pub(in crate::app::ui) fn gpu_primary_retry_button(
         &self,
         id: &'static str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let label = self.cuda_install_label()?;
+        if !self.can_retry_gpu() {
+            return None;
+        }
         let palette = self.palette();
-        let control = button(palette, id, self.locale.text(label), true)
+        let control = button(palette, id, self.locale.text(Text::RetryAcceleration), true)
             .cursor_default()
             .tab_index(0)
             .focus(move |style| style.border_2().border_color(rgb(palette.muted)));
-        Some(self.wire_cuda_install_button(control, cx))
+        Some(self.wire_gpu_retry_button(control, cx))
     }
 
-    pub(in crate::app::ui) fn cuda_outline_install_button(
+    pub(in crate::app::ui) fn gpu_outline_retry_button(
         &self,
         id: &'static str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let label = self.cuda_install_label()?;
-        let control = outline_button(self.palette(), id, self.locale.text(label));
-        Some(self.wire_cuda_install_button(control, cx))
+        if !self.can_retry_gpu() {
+            return None;
+        }
+        let control = outline_button(
+            self.palette(),
+            id,
+            self.locale.text(Text::RetryAcceleration),
+        );
+        Some(self.wire_gpu_retry_button(control, cx))
     }
 
-    fn wire_cuda_install_button(
+    fn wire_gpu_retry_button(
         &self,
         control: Stateful<Div>,
         cx: &Context<Self>,
@@ -540,7 +466,7 @@ impl Workspace {
         control
             .tab_stop(enabled)
             .when(enabled, |button| {
-                button.on_click(cx.listener(|view, _, _, cx| view.enable_cuda(cx)))
+                button.on_click(cx.listener(|view, _, _, cx| view.retry_gpu(cx)))
             })
             .when(!enabled, |button| button.opacity(0.5))
     }
@@ -674,28 +600,15 @@ pub(in crate::app::ui) fn format_transfer(
     }
 }
 
-fn acceleration_status(cuda: &Cuda, cuda_eligible: bool, locale: Locale) -> (SharedString, Tone) {
-    match cuda {
-        Cuda::Ready(_) => (SharedString::new_static("CUDA"), Tone::Ready),
-        Cuda::Checking => (locale.text(Text::Checking).into(), Tone::Neutral),
-        Cuda::Downloading(0, _) => (locale.text(Text::Preparing).into(), Tone::Neutral),
-        Cuda::Downloading(bytes, Some(total)) if *total > 0 && bytes >= total => {
-            (locale.text(Text::Installing).into(), Tone::Neutral)
-        }
-        Cuda::Downloading(bytes, Some(total)) if *total > 0 => {
-            let percent = ((*bytes as f32 / *total as f32).clamp(0., 1.) * 100.).round() as u32;
-            (format!("{percent}%").into(), Tone::Neutral)
-        }
-        Cuda::Downloading(..) => (locale.text(Text::Preparing).into(), Tone::Neutral),
-        Cuda::Failed(_) => (
+fn acceleration_status(gpu: &GpuState, locale: Locale) -> (SharedString, Tone) {
+    match gpu {
+        GpuState::Ready(_) => (SharedString::new_static("Vulkan"), Tone::Ready),
+        GpuState::Checking => (locale.text(Text::Checking).into(), Tone::Neutral),
+        GpuState::Failed(_) => (
             locale.text(Text::AccelerationFailedBadge).into(),
             Tone::Attention,
         ),
-        Cuda::Off if cuda_eligible => (
-            locale.text(Text::AccelerationNotEnabledBadge).into(),
-            Tone::Attention,
-        ),
-        Cuda::Off => (SharedString::new_static("CPU"), Tone::Neutral),
+        GpuState::Unavailable => (SharedString::new_static("CPU"), Tone::Neutral),
     }
 }
 
@@ -799,34 +712,24 @@ pub(in crate::app::ui) fn labeled_progress_row(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cuda, CudaFailure, Locale, Model, Text, Tone, ToolStatus, acceleration_status,
+        GpuFailure, GpuState, Locale, Model, Text, Tone, ToolStatus, acceleration_status,
         environment_status,
     };
 
     #[test]
-    fn acceleration_status_highlights_unready_eligible_gpu_and_failures() {
-        let (off_eligible, tone) = acceleration_status(&Cuda::Off, true, Locale::English);
-        assert_eq!(off_eligible.as_ref(), "Not ready");
-        assert!(matches!(tone, Tone::Attention));
+    fn acceleration_status_reflects_vulkan_cpu_checking_and_failures() {
+        let (cpu, tone) = acceleration_status(&GpuState::Unavailable, Locale::English);
+        assert_eq!(cpu.as_ref(), "CPU");
+        assert!(matches!(tone, Tone::Neutral));
 
-        let (off_cpu, tone) = acceleration_status(&Cuda::Off, false, Locale::English);
-        assert_eq!(off_cpu.as_ref(), "CPU");
+        let (checking, tone) = acceleration_status(&GpuState::Checking, Locale::English);
+        assert_eq!(checking.as_ref(), "Checking");
         assert!(matches!(tone, Tone::Neutral));
 
         let (failed, tone) =
-            acceleration_status(&Cuda::Failed(CudaFailure::Setup), true, Locale::English);
+            acceleration_status(&GpuState::Failed(GpuFailure::Setup), Locale::English);
         assert_eq!(failed.as_ref(), "Failed");
         assert!(matches!(tone, Tone::Attention));
-
-        let (downloading, tone) =
-            acceleration_status(&Cuda::Downloading(42, Some(100)), true, Locale::English);
-        assert_eq!(downloading.as_ref(), "42%");
-        assert!(matches!(tone, Tone::Neutral));
-
-        let (installing, tone) =
-            acceleration_status(&Cuda::Downloading(100, Some(100)), true, Locale::English);
-        assert_eq!(installing.as_ref(), "Installing");
-        assert!(matches!(tone, Tone::Neutral));
     }
 
     #[test]

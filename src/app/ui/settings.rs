@@ -8,7 +8,7 @@ use super::{
     toolbar_icon_button,
 };
 use crate::{
-    app::{Cuda, Model, Workspace},
+    app::{GpuState, Model, Workspace},
     i18n::Text,
     import::{Tool, ToolStatus},
 };
@@ -260,7 +260,7 @@ impl Workspace {
                 }
             }
             SettingsTab::Acceleration => {
-                if self.cuda_needs_attention() {
+                if self.gpu_needs_attention() {
                     Tone::Attention
                 } else {
                     Tone::Neutral
@@ -376,12 +376,11 @@ impl Workspace {
 
     fn acceleration_settings_pane(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
-        let cuda_active = matches!(self.cuda, Cuda::Ready(_));
-        let subtitle = match &self.hardware.nvidia_gpu {
-            Some(gpu) if cuda_active => self
-                .locale
-                .with_value(Text::GpuAccelerationReadyHint, &gpu.name),
-            Some(gpu) => self.locale.with_value(Text::GpuAccelerationHint, &gpu.name),
+        let gpu_active = matches!(self.gpu, GpuState::Ready(_));
+        let gpu_name = self.gpu_display_name();
+        let subtitle = match gpu_name {
+            Some(name) if gpu_active => self.locale.with_value(Text::GpuAccelerationReadyHint, name),
+            Some(name) => self.locale.with_value(Text::GpuAccelerationHint, name),
             None => self.locale.text(Text::GpuAccelerationUnavailableHint).into(),
         };
         div()
@@ -393,10 +392,10 @@ impl Workspace {
                 self.locale.text(Text::GpuAcceleration),
                 subtitle,
             ))
-            .when_some(self.hardware.nvidia_gpu.as_ref(), |pane, gpu| {
+            .when_some(gpu_name, |pane, name| {
                 pane.child(gpu_card::gpu_showcase_card(
-                    &gpu.name,
-                    cuda_active,
+                    name,
+                    gpu_active,
                     palette,
                     self.theme,
                 ))

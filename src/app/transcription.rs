@@ -1,5 +1,5 @@
 use super::{CompletedTranscription, Message};
-use crate::{cuda, import, model::ModelKind};
+use crate::{gpu, import, model::ModelKind};
 use async_channel::Sender;
 use listenfolio_transcription::transcript::{
     self, DtwPreset, TranscribeJob, Transcript, TranscriptionControl,
@@ -10,7 +10,7 @@ pub(super) struct TranscriptionRequest {
     pub audio: Arc<import::Audio>,
     pub model_kind: ModelKind,
     pub model_path: PathBuf,
-    pub cuda_worker: Option<cuda::Worker>,
+    pub gpu_worker: Option<gpu::Worker>,
     pub control: Arc<TranscriptionControl>,
 }
 
@@ -41,13 +41,13 @@ impl TranscriptionRequest {
             let _ = sender.try_send(Message::TranscriptionStarted);
         };
         let path = &self.audio.path;
-        if let Some(worker) = &self.cuda_worker {
-            match cuda::transcribe(worker, &self.model_path, path, &self.control, ready) {
+        if let Some(worker) = &self.gpu_worker {
+            match gpu::transcribe(worker, &self.model_path, path, &self.control, ready) {
                 Ok(transcript) => return Ok((transcript, true)),
                 Err(error) if self.control.cancelled() => return Err(error),
                 Err(error) => {
                     self.control.set_progress(0);
-                    let _ = sender.try_send(Message::CudaFallback(format!("{error:#}")));
+                    let _ = sender.try_send(Message::GpuFallback(format!("{error:#}")));
                 }
             }
         }
@@ -60,7 +60,7 @@ impl TranscriptionRequest {
             TranscribeJob {
                 model: &self.model_path,
                 input: path,
-                use_gpu: false,
+                gpu_device: None,
                 dtw_preset,
             },
             &self.control,

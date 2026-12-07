@@ -285,7 +285,7 @@ mod tests {
             path: Some(file.path().to_owned()),
         };
         session.record(Level::Info, "App", "程式啟動");
-        session.record(Level::Warn, "CUDA", "第一行\r\n第二行");
+        session.record(Level::Warn, "Vulkan", "第一行\r\n第二行");
         let saved = fs::read_to_string(file.path()).unwrap();
         let expected: Vec<_> = session
             .entries

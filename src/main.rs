@@ -7,8 +7,8 @@ use gpui::{
 mod app;
 mod app_dirs;
 mod child_process;
-mod cuda;
 mod diagnostics;
+mod gpu;
 mod hardware;
 mod i18n;
 mod import;

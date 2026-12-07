@@ -20,28 +20,13 @@ struct GpuBadge {
 impl GpuBadge {
     fn from_name(name: &str) -> Self {
         let trimmed = name.trim();
-        let without_brand = strip_prefix_ignore_ascii_case(trimmed, "NVIDIA").unwrap_or(trimmed);
-        let (header, (series, remainder)) =
-            if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "GeForce RTX") {
-                ("NVIDIA GEFORCE RTX", ("RTX", rest))
-            } else if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "GeForce GTX")
-            {
-                ("NVIDIA GEFORCE GTX", ("GTX", rest))
-            } else if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "GeForce") {
-                ("NVIDIA GEFORCE", ("GEFORCE", rest))
-            } else if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "RTX") {
-                ("NVIDIA RTX", ("RTX", rest))
-            } else if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "Quadro") {
-                ("NVIDIA QUADRO", ("QUADRO", rest))
-            } else if let Some(rest) = strip_prefix_ignore_ascii_case(without_brand, "TITAN") {
-                ("NVIDIA TITAN", ("TITAN", rest))
-            } else {
-                ("NVIDIA", ("NVIDIA", without_brand))
-            };
+        let (header, (series, remainder)) = parse_vendor_and_series(trimmed);
 
         let tokens: Vec<&str> = remainder
             .split_whitespace()
-            .filter(|token| !token.eq_ignore_ascii_case("GPU"))
+            .filter(|token| {
+                !token.eq_ignore_ascii_case("GPU") && !token.eq_ignore_ascii_case("Graphics")
+            })
             .collect();
 
         let (model, suffix) = match tokens.as_slice() {
@@ -62,6 +47,81 @@ impl GpuBadge {
             model,
             suffix,
         }
+    }
+}
+
+fn parse_vendor_and_series(name: &str) -> (&'static str, (&'static str, &str)) {
+    if let Some(without_nvidia) = strip_prefix_ignore_ascii_case(name, "NVIDIA") {
+        return parse_nvidia_series(without_nvidia);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "GeForce RTX") {
+        return ("NVIDIA GEFORCE RTX", ("RTX", rest));
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "GeForce GTX") {
+        return ("NVIDIA GEFORCE GTX", ("GTX", rest));
+    }
+    if let Some(without_amd) = strip_prefix_ignore_ascii_case(name, "AMD") {
+        return parse_amd_series(without_amd);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Radeon RX") {
+        return ("AMD RADEON RX", ("RX", rest));
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Radeon") {
+        return ("AMD RADEON", ("RADEON", rest));
+    }
+    if let Some(without_intel) = strip_prefix_ignore_ascii_case(name, "Intel(R)")
+        .or_else(|| strip_prefix_ignore_ascii_case(name, "Intel"))
+    {
+        return parse_intel_series(without_intel);
+    }
+    ("GPU", ("GPU", name))
+}
+
+fn parse_nvidia_series(name: &str) -> (&'static str, (&'static str, &str)) {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "GeForce RTX") {
+        ("NVIDIA GEFORCE RTX", ("RTX", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "GeForce GTX") {
+        ("NVIDIA GEFORCE GTX", ("GTX", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "GeForce") {
+        ("NVIDIA GEFORCE", ("GEFORCE", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "RTX") {
+        ("NVIDIA RTX", ("RTX", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Quadro") {
+        ("NVIDIA QUADRO", ("QUADRO", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "TITAN") {
+        ("NVIDIA TITAN", ("TITAN", rest))
+    } else {
+        ("NVIDIA", ("NVIDIA", name))
+    }
+}
+
+fn parse_amd_series(name: &str) -> (&'static str, (&'static str, &str)) {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Radeon RX") {
+        ("AMD RADEON RX", ("RX", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Radeon PRO") {
+        ("AMD RADEON PRO", ("PRO", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Radeon(TM)")
+        .or_else(|| strip_prefix_ignore_ascii_case(name, "Radeon"))
+    {
+        ("AMD RADEON", ("RADEON", rest))
+    } else {
+        ("AMD", ("AMD", name))
+    }
+}
+
+fn parse_intel_series(name: &str) -> (&'static str, (&'static str, &str)) {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Arc(TM)")
+        .or_else(|| strip_prefix_ignore_ascii_case(name, "Arc"))
+    {
+        ("INTEL ARC", ("ARC", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "Iris(R) Xe")
+        .or_else(|| strip_prefix_ignore_ascii_case(name, "Iris Xe"))
+    {
+        ("INTEL IRIS XE", ("IRIS", rest))
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(name, "UHD") {
+        ("INTEL UHD", ("UHD", rest))
+    } else {
+        ("INTEL", ("INTEL", name))
     }
 }
 
@@ -95,12 +155,12 @@ fn format_suffix(tokens: &[&str]) -> String {
 
 pub(super) fn gpu_showcase_card(
     gpu_name: &str,
-    cuda_active: bool,
+    gpu_active: bool,
     palette: Palette,
     theme: Theme,
 ) -> Div {
     let badge = GpuBadge::from_name(gpu_name);
-    let accent = if cuda_active {
+    let accent = if gpu_active {
         rgb(palette.ready)
     } else {
         rgb(palette.muted)
@@ -131,12 +191,12 @@ pub(super) fn gpu_showcase_card(
                 .relative()
                 .w(px(CARD_WIDTH))
                 .h(px(CARD_HEIGHT))
-                .child(gpu_vector_canvas(cuda_active, dark_theme, palette))
-                .child(center_badge_overlay(badge, cuda_active, palette)),
+                .child(gpu_vector_canvas(gpu_active, dark_theme, palette))
+                .child(center_badge_overlay(badge, gpu_active, palette)),
         )
 }
 
-fn center_badge_overlay(badge: GpuBadge, cuda_active: bool, palette: Palette) -> Div {
+fn center_badge_overlay(badge: GpuBadge, gpu_active: bool, palette: Palette) -> Div {
     let model_text_size = if badge.model.len() <= 5 {
         px(18.)
     } else if badge.model.len() <= 7 {
@@ -175,7 +235,7 @@ fn center_badge_overlay(badge: GpuBadge, cuda_active: bool, palette: Palette) ->
                 div()
                     .text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if cuda_active {
+                    .text_color(if gpu_active {
                         rgb(palette.ready)
                     } else {
                         rgb(0xb8bec8)
@@ -185,7 +245,7 @@ fn center_badge_overlay(badge: GpuBadge, cuda_active: bool, palette: Palette) ->
         })
 }
 
-fn gpu_vector_canvas(cuda_active: bool, dark_theme: bool, palette: Palette) -> Canvas<()> {
+fn gpu_vector_canvas(gpu_active: bool, dark_theme: bool, palette: Palette) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -196,7 +256,7 @@ fn gpu_vector_canvas(cuda_active: bool, dark_theme: bool, palette: Palette) -> C
             painter.shadow(dark_theme);
             painter.pcie_bracket(dark_theme);
             painter.pcie_connector();
-            painter.shroud(dark_theme, cuda_active, palette);
+            painter.shroud(dark_theme, gpu_active, palette);
             painter.fan(point(px(82.), px(54.)));
             painter.fan(point(px(250.), px(54.)));
         },
@@ -276,7 +336,7 @@ impl GpuPainter<'_> {
         }
     }
 
-    fn shroud(&mut self, dark_theme: bool, cuda_active: bool, palette: Palette) {
+    fn shroud(&mut self, dark_theme: bool, gpu_active: bool, palette: Palette) {
         let border = if dark_theme { rgb(0x0c0d10) } else { rgb(0x9ca3af) };
         let body_fill = linear_gradient(
             180.,
@@ -312,7 +372,7 @@ impl GpuPainter<'_> {
         self.rect((104., 9.5, 124., 2.2), 0., rgb(0xe6e9ee));
         self.rect((104., 96.3, 124., 2.2), 0., rgb(0xcbd0d8));
 
-        let led_color = if cuda_active {
+        let led_color = if gpu_active {
             rgb(palette.ready)
         } else {
             rgb(0x343842)
@@ -525,6 +585,37 @@ mod tests {
                 header: "NVIDIA QUADRO".into(),
                 series: "QUADRO".into(),
                 model: "P5000".into(),
+                suffix: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_amd_and_intel_gpu_models() {
+        assert_eq!(
+            GpuBadge::from_name("AMD Radeon RX 7800 XT"),
+            GpuBadge {
+                header: "AMD RADEON RX".into(),
+                series: "RX".into(),
+                model: "7800".into(),
+                suffix: Some("XT".into()),
+            }
+        );
+        assert_eq!(
+            GpuBadge::from_name("Intel(R) Arc(TM) A770 Graphics"),
+            GpuBadge {
+                header: "INTEL ARC".into(),
+                series: "ARC".into(),
+                model: "A770".into(),
+                suffix: None,
+            }
+        );
+        assert_eq!(
+            GpuBadge::from_name("Intel(R) UHD Graphics 770"),
+            GpuBadge {
+                header: "INTEL UHD".into(),
+                series: "UHD".into(),
+                model: "770".into(),
                 suffix: None,
             }
         );

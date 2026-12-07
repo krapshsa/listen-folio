@@ -1,24 +1,24 @@
 param(
-    [string] $CudaWorker
+    [string] $VulkanWorker
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $target = Join-Path $repo 'target'
-$workerName = 'listenfolio-cuda.exe'
+$workerName = 'listenfolio-vulkan.exe'
 
-if (!$CudaWorker) {
-    $CudaWorker = @(
+if (!$VulkanWorker) {
+    $VulkanWorker = @(
         Join-Path $target "release\$workerName"
-        Join-Path $target "cuda-worker\x86_64-pc-windows-msvc\release\$workerName"
+        Join-Path $target "vk\x86_64-pc-windows-msvc\release\$workerName"
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
-if (!$CudaWorker) {
-    throw "CUDA worker missing. Run scripts/build-cuda-worker.ps1 or pass -CudaWorker."
+if (!$VulkanWorker) {
+    throw "Vulkan worker missing. Run scripts/build-vulkan-worker.ps1 or pass -VulkanWorker."
 }
-$worker = Get-Item -LiteralPath $CudaWorker
+$worker = Get-Item -LiteralPath $VulkanWorker
 if ($worker.PSIsContainer) {
-    throw "Expected a CUDA worker executable: $CudaWorker"
+    throw "Expected a Vulkan worker executable: $VulkanWorker"
 }
 
 cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --locked -p listenfolio --target-dir $target

@@ -2,11 +2,11 @@ use super::{
     DownloadProgress, button, download_progress, error_banner, format_mb, format_mb_pair,
     outline_button,
     sidebar::{SettingsTab, Tone, status::labeled_progress_row},
-    text_tooltip, timestamp,
+    timestamp,
 };
 use crate::{
     app::{
-        Cuda, CudaFailure, LoadedPreview, Model, Transcription, TranscriptionPhase, UrlPreview,
+        GpuFailure, GpuState, LoadedPreview, Model, Transcription, TranscriptionPhase, UrlPreview,
         Workspace, theme::Palette,
     },
     i18n::{Locale, Text},
@@ -549,12 +549,9 @@ impl Workspace {
             return None;
         }
         let processor = if job.using_gpu {
-            ActiveProcessor::Gpu(self.nvidia_gpu_name())
+            ActiveProcessor::Gpu(self.gpu_name())
         } else {
-            ActiveProcessor::Cpu {
-                cuda: &self.cuda,
-                cuda_eligible: self.cuda_eligible(),
-            }
+            ActiveProcessor::Cpu { gpu: &self.gpu }
         };
         let (label, tone) = transcription_processor_status(processor, self.locale);
         let color = tone.color(palette);
@@ -582,42 +579,15 @@ impl Workspace {
     }
 
     fn gpu_acceleration_notice(&self, surface: NoticeSurface, cx: &Context<Self>) -> Option<Div> {
-        let notice = resolve_gpu_notice(
-            &self.cuda,
-            GpuNoticeContext {
-                cuda_eligible: self.cuda_eligible(),
-                has_source: self.source.is_some(),
-                dismissed: self.gpu_notice_dismissed,
-            },
-        )?;
+        let notice = resolve_gpu_notice(&self.gpu, self.source.is_some())?;
         let palette = self.palette();
         match notice {
-            GpuNotice::Progress(kind) => Some(self.gpu_progress_notice(kind, surface, palette)),
+            GpuNotice::Checking => Some(self.gpu_checking_notice(surface, palette)),
             GpuNotice::Attention(kind) => Some(self.gpu_attention_notice(kind, palette, cx)),
         }
     }
 
-    fn gpu_progress_notice(
-        &self,
-        kind: GpuProgressNotice,
-        surface: NoticeSurface,
-        palette: Palette,
-    ) -> Div {
-        let (title, status, progress) = match kind {
-            GpuProgressNotice::Downloading => {
-                let (status, _, progress) = self.cuda_status();
-                (
-                    self.locale.text(Text::GpuNoticeInstallingTitle),
-                    status,
-                    progress.unwrap_or(DownloadProgress::Indeterminate),
-                )
-            }
-            GpuProgressNotice::Checking => (
-                self.locale.text(Text::GpuNoticeCheckingTitle),
-                self.locale.text(Text::Checking).into(),
-                DownloadProgress::Indeterminate,
-            ),
-        };
+    fn gpu_checking_notice(&self, surface: NoticeSurface, palette: Palette) -> Div {
         let background = match surface {
             NoticeSurface::Page => palette.panel,
             NoticeSurface::Card => palette.surface,
@@ -630,7 +600,12 @@ impl Workspace {
             .bg(rgb(background))
             .border_1()
             .border_color(rgb(palette.line))
-            .child(labeled_progress_row(palette, title, status, progress))
+            .child(labeled_progress_row(
+                palette,
+                self.locale.text(Text::GpuNoticeCheckingTitle),
+                self.locale.text(Text::Checking).into(),
+                DownloadProgress::Indeterminate,
+            ))
     }
 
     fn gpu_attention_notice(
@@ -639,20 +614,14 @@ impl Workspace {
         palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let (title, detail): (&'static str, SharedString) = match kind {
-            GpuAttentionNotice::NotEnabled => (
-                self.locale.text(Text::GpuNoticeNotEnabledTitle),
-                self.locale
-                    .with_value(Text::GpuNoticeNotEnabledDetail, self.nvidia_gpu_name())
-                    .into(),
-            ),
+        let (title, detail) = match kind {
             GpuAttentionNotice::SetupFailed => (
                 self.locale.text(Text::GpuNoticeSetupFailedTitle),
-                self.locale.text(Text::CpuAfterSetupFailed).into(),
+                self.locale.text(Text::CpuAfterSetupFailed),
             ),
             GpuAttentionNotice::RunFailed => (
                 self.locale.text(Text::GpuNoticeRunFailedTitle),
-                self.locale.text(Text::CpuAfterRunFailed).into(),
+                self.locale.text(Text::CpuAfterRunFailed),
             ),
         };
         div()
@@ -663,64 +632,41 @@ impl Workspace {
             .border_1()
             .border_color(Hsla::from(rgb(palette.review)).opacity(0.35))
             .flex()
-            .items_start()
-            .justify_between()
-            .gap_3()
+            .flex_col()
+            .gap_1()
+            .child(gpu_notice_heading(palette, title))
             .child(
                 div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(gpu_notice_heading(palette, title))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.muted))
-                            .whitespace_normal()
-                            .child(detail),
-                    )
-                    .child(self.gpu_notice_actions(kind, palette, cx)),
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_normal()
+                    .child(detail),
             )
-            .when(matches!(kind, GpuAttentionNotice::NotEnabled), |banner| {
-                banner.child(self.gpu_notice_dismiss_button(palette, cx))
-            })
+            .child(self.gpu_notice_actions(palette, cx))
     }
 
-    fn gpu_notice_actions(
-        &self,
-        kind: GpuAttentionNotice,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let install_action = self
-            .cuda_outline_install_button("import-gpu-enable", cx)
+    fn gpu_notice_actions(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let retry_action = self
+            .gpu_outline_retry_button("import-gpu-retry", cx)
             .map(|control| control.h(px(28.)).px_3().text_size(px(12.)));
-        let show_diagnostics = matches!(
-            kind,
-            GpuAttentionNotice::SetupFailed | GpuAttentionNotice::RunFailed
-        );
         div()
             .mt_1p5()
             .flex()
             .items_center()
             .flex_wrap()
             .gap_2()
-            .when_some(install_action, |row, control| row.child(control))
-            .when(show_diagnostics, |row| {
-                row.child(
-                    outline_button(
-                        palette,
-                        "import-gpu-diagnostics",
-                        self.locale.text(Text::ViewDiagnosticLog),
-                    )
-                    .h(px(28.))
-                    .px_3()
-                    .text_size(px(12.))
-                    .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
+            .when_some(retry_action, |row, control| row.child(control))
+            .child(
+                outline_button(
+                    palette,
+                    "import-gpu-diagnostics",
+                    self.locale.text(Text::ViewDiagnosticLog),
                 )
-            })
+                .h(px(28.))
+                .px_3()
+                .text_size(px(12.))
+                .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
+            )
             .child(
                 button(
                     palette,
@@ -742,27 +688,6 @@ impl Workspace {
             )
     }
 
-    fn gpu_notice_dismiss_button(&self, palette: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let dismiss_tip = self.locale.text(Text::Later);
-        div()
-            .id("dismiss-import-gpu-notice")
-            .size(px(22.))
-            .flex_shrink_0()
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .tab_index(0)
-            .text_size(px(14.))
-            .text_color(rgb(palette.muted))
-            .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
-            .focus(move |style| style.border_1().border_color(rgb(palette.muted)))
-            .tooltip(move |_, cx| text_tooltip(dismiss_tip.into(), palette, cx))
-            .on_click(cx.listener(|view, _, _, cx| view.dismiss_gpu_notice(cx)))
-            .child("×")
-    }
-
     fn import_actions(&self, zone: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
         let file = self.file_name();
@@ -771,7 +696,7 @@ impl Workspace {
             Some(name) if self.error.is_some() => {
                 (name, self.locale.text(Text::RetryOrChangeSource))
             }
-            Some(name) if matches!(self.cuda, Cuda::Downloading(..)) => {
+            Some(name) if matches!(self.gpu, GpuState::Checking) => {
                 (name, self.locale.text(Text::WaitingForAcceleration))
             }
             Some(name) => (name, self.locale.text(Text::WaitingForModel)),
@@ -1210,56 +1135,32 @@ enum NoticeSurface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GpuNotice {
-    Progress(GpuProgressNotice),
+    Checking,
     Attention(GpuAttentionNotice),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuProgressNotice {
-    Downloading,
-    Checking,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GpuAttentionNotice {
-    NotEnabled,
     SetupFailed,
     RunFailed,
 }
 
-#[derive(Clone, Copy)]
-struct GpuNoticeContext {
-    cuda_eligible: bool,
-    has_source: bool,
-    dismissed: bool,
-}
-
-fn resolve_gpu_notice(cuda: &Cuda, ctx: GpuNoticeContext) -> Option<GpuNotice> {
-    match cuda {
-        Cuda::Ready(_) => None,
-        Cuda::Downloading(..) => Some(GpuNotice::Progress(GpuProgressNotice::Downloading)),
-        Cuda::Checking => ctx
-            .has_source
-            .then_some(GpuNotice::Progress(GpuProgressNotice::Checking)),
-        Cuda::Failed(CudaFailure::Setup) => {
+fn resolve_gpu_notice(gpu: &GpuState, has_source: bool) -> Option<GpuNotice> {
+    match gpu {
+        GpuState::Ready(_) | GpuState::Unavailable => None,
+        GpuState::Checking => has_source.then_some(GpuNotice::Checking),
+        GpuState::Failed(GpuFailure::Setup) => {
             Some(GpuNotice::Attention(GpuAttentionNotice::SetupFailed))
         }
-        Cuda::Failed(CudaFailure::Transcription) => {
+        GpuState::Failed(GpuFailure::Transcription) => {
             Some(GpuNotice::Attention(GpuAttentionNotice::RunFailed))
         }
-        Cuda::Off if ctx.cuda_eligible && !ctx.dismissed => {
-            Some(GpuNotice::Attention(GpuAttentionNotice::NotEnabled))
-        }
-        Cuda::Off => None,
     }
 }
 
 enum ActiveProcessor<'a> {
     Gpu(&'a str),
-    Cpu {
-        cuda: &'a Cuda,
-        cuda_eligible: bool,
-    },
+    Cpu { gpu: &'a GpuState },
 }
 
 fn transcription_processor_status(
@@ -1272,17 +1173,9 @@ fn transcription_processor_status(
             Tone::Ready,
         ),
         ActiveProcessor::Cpu {
-            cuda: Cuda::Failed(_),
-            ..
+            gpu: GpuState::Failed(_),
         } => (
             locale.text(Text::TranscribingWithCpuAfterFallback).into(),
-            Tone::Attention,
-        ),
-        ActiveProcessor::Cpu {
-            cuda_eligible: true,
-            ..
-        } => (
-            locale.text(Text::TranscribingWithCpuGpuAvailable).into(),
             Tone::Attention,
         ),
         ActiveProcessor::Cpu { .. } => (locale.text(Text::TranscribingWithCpu).into(), Tone::Neutral),
@@ -1292,110 +1185,38 @@ fn transcription_processor_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveProcessor, Cuda, CudaFailure, GpuAttentionNotice, GpuNotice, GpuNoticeContext,
-        GpuProgressNotice, Locale, Tone, resolve_gpu_notice, transcription_processor_status,
+        ActiveProcessor, GpuAttentionNotice, GpuFailure, GpuNotice, GpuState, Locale, Tone,
+        resolve_gpu_notice, transcription_processor_status,
     };
 
     #[test]
-    fn gpu_notice_shows_for_eligible_unready_gpu_and_respects_dismissal() {
+    fn gpu_notice_shows_failures_and_checking_when_source_selected() {
+        assert_eq!(resolve_gpu_notice(&GpuState::Unavailable, false), None);
+        assert_eq!(resolve_gpu_notice(&GpuState::Checking, false), None);
         assert_eq!(
-            resolve_gpu_notice(
-                &Cuda::Off,
-                GpuNoticeContext {
-                    cuda_eligible: true,
-                    has_source: false,
-                    dismissed: false,
-                },
-            ),
-            Some(GpuNotice::Attention(GpuAttentionNotice::NotEnabled))
+            resolve_gpu_notice(&GpuState::Checking, true),
+            Some(GpuNotice::Checking)
         );
         assert_eq!(
-            resolve_gpu_notice(
-                &Cuda::Off,
-                GpuNoticeContext {
-                    cuda_eligible: true,
-                    has_source: false,
-                    dismissed: true,
-                },
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_gpu_notice(
-                &Cuda::Off,
-                GpuNoticeContext {
-                    cuda_eligible: false,
-                    has_source: false,
-                    dismissed: false,
-                },
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn gpu_notice_always_shows_failures_and_downloads() {
-        let dismissed_ctx = GpuNoticeContext {
-            cuda_eligible: true,
-            has_source: false,
-            dismissed: true,
-        };
-        assert_eq!(
-            resolve_gpu_notice(&Cuda::Failed(CudaFailure::Setup), dismissed_ctx),
+            resolve_gpu_notice(&GpuState::Failed(GpuFailure::Setup), false),
             Some(GpuNotice::Attention(GpuAttentionNotice::SetupFailed))
         );
         assert_eq!(
-            resolve_gpu_notice(&Cuda::Failed(CudaFailure::Transcription), dismissed_ctx),
+            resolve_gpu_notice(&GpuState::Failed(GpuFailure::Transcription), false),
             Some(GpuNotice::Attention(GpuAttentionNotice::RunFailed))
-        );
-        assert_eq!(
-            resolve_gpu_notice(&Cuda::Downloading(10, Some(100)), dismissed_ctx),
-            Some(GpuNotice::Progress(GpuProgressNotice::Downloading))
-        );
-        assert_eq!(
-            resolve_gpu_notice(
-                &Cuda::Checking,
-                GpuNoticeContext {
-                    cuda_eligible: true,
-                    has_source: false,
-                    dismissed: false,
-                },
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_gpu_notice(
-                &Cuda::Checking,
-                GpuNoticeContext {
-                    cuda_eligible: true,
-                    has_source: true,
-                    dismissed: false,
-                },
-            ),
-            Some(GpuNotice::Progress(GpuProgressNotice::Checking))
         );
     }
 
     #[test]
-    fn transcription_processor_status_flags_cpu_when_gpu_is_available_or_failed() {
+    fn transcription_processor_status_formats_vulkan_cpu_and_fallback() {
         let (gpu_label, tone) =
-            transcription_processor_status(ActiveProcessor::Gpu("RTX 4060"), Locale::English);
-        assert_eq!(gpu_label.as_ref(), "Using CUDA · RTX 4060");
+            transcription_processor_status(ActiveProcessor::Gpu("RTX 4080"), Locale::English);
+        assert_eq!(gpu_label.as_ref(), "Using Vulkan · RTX 4080");
         assert!(matches!(tone, Tone::Ready));
 
         let (_, tone) = transcription_processor_status(
             ActiveProcessor::Cpu {
-                cuda: &Cuda::Off,
-                cuda_eligible: true,
-            },
-            Locale::English,
-        );
-        assert!(matches!(tone, Tone::Attention));
-
-        let (_, tone) = transcription_processor_status(
-            ActiveProcessor::Cpu {
-                cuda: &Cuda::Failed(CudaFailure::Transcription),
-                cuda_eligible: true,
+                gpu: &GpuState::Failed(GpuFailure::Transcription),
             },
             Locale::English,
         );
@@ -1403,8 +1224,7 @@ mod tests {
 
         let (cpu_label, tone) = transcription_processor_status(
             ActiveProcessor::Cpu {
-                cuda: &Cuda::Off,
-                cuda_eligible: false,
+                gpu: &GpuState::Unavailable,
             },
             Locale::English,
         );

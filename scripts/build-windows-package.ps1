@@ -14,9 +14,9 @@ if ([IO.Path]::GetExtension($output) -ne '.zip') { throw 'The output path must e
 
 $target = Join-Path $repo 'target'
 $release = Join-Path $target 'release'
-$cudaWorker = Join-Path $release 'listenfolio-cuda.exe'
-if (!(Test-Path -LiteralPath $cudaWorker -PathType Leaf)) {
-    throw "Missing CUDA worker: $cudaWorker. Run scripts/build-cuda-worker.ps1 first."
+$vulkanWorker = Join-Path $release 'listenfolio-vulkan.exe'
+if (!(Test-Path -LiteralPath $vulkanWorker -PathType Leaf)) {
+    throw "Missing Vulkan worker: $vulkanWorker. Run scripts/build-vulkan-worker.ps1 first."
 }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -39,7 +39,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $executable = Join-Path $release 'listenfolio.exe'
 Copy-Item -LiteralPath $runtime.FullName -Destination $release
-$files = @($executable, $cudaWorker) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
+$files = @($executable, $vulkanWorker) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
 Compress-Archive -LiteralPath $files -DestinationPath $output
 Get-FileHash -LiteralPath $output -Algorithm SHA256

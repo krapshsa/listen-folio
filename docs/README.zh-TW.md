@@ -7,7 +7,7 @@ Windows 桌面學習工具，使用 Rust 與 GPUI 製作。把課程音訊或影
 ## 功能
 
 - **匯入來源**：本機 MP3 / MP4 / M4A、MP3 直連網址，以及 YouTube / X 影片（支援原文字幕對齊）
-- **離線轉錄**：內建 Whisper（`small` / `large-v3-turbo` / `large-v3`），支援 NVIDIA CUDA GPU 加速
+- **離線轉錄**：內建 Whisper（`small` / `large-v3-turbo` / `large-v3`），開箱支援 Vulkan GPU 加速（NVIDIA、AMD、Intel）並自動退回 CPU
 - **閱讀與複習**：影音同步播放、點擊單字跳轉、圓盤選單（查字典、建立單字卡、編輯、複製）
 - **離線詞庫**：按需下載 Open English WordNet、ECDICT（繁／簡）、EJDict-hand
 - **匯出**：TXT、SRT 字幕，以及單份或批次 Anki `.apkg`
@@ -17,15 +17,14 @@ Windows 桌面學習工具，使用 Rust 與 GPUI 製作。把課程音訊或影
 
 從 GitHub Releases 下載 `listenfolio-windows-x64.zip`，解壓到有寫入權限的資料夾後執行 `listenfolio.exe`。
 
-Whisper 模型、FFmpeg / yt-dlp / QuickJS、離線詞庫與 NVIDIA CUDA 12.9.1 Runtime 都會在程式的「設定」中按需下載，不需額外手動安裝系統依賴。
+Whisper 模型、FFmpeg / yt-dlp / QuickJS 與離線詞庫都會在程式的「設定」中按需下載；Vulkan GPU 加速直接使用系統顯示卡驅動程式，免額外下載任何 GPU Runtime。
 
 所有資料皆以執行檔所在位置為基準存放（可攜式結構，備份時直接複製整個資料夾即可）：
 
 ```text
 ListenFolio/
 ├── listenfolio.exe
-├── listenfolio-cuda.exe     # CUDA 加速工作程序
-├── cuda/12.9.1/             # NVIDIA CUDA Runtime（按需下載）
+├── listenfolio-vulkan.exe   # Vulkan GPU 加速工作程序
 └── data/
     ├── config/              # 偏好設定
     ├── dictionaries/        # 離線詞庫
@@ -45,15 +44,15 @@ $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 cargo run --release
 ```
 
-若要建置 CUDA worker（需 CUDA Toolkit 12.9.1 並設定 `CUDA_PATH`）或打包發行檔：
+若要建置 Vulkan worker（需 Windows Vulkan SDK 並設定 `VULKAN_SDK`）或打包發行檔：
 
 ```powershell
-.\scripts\build-cuda-worker.ps1       # 輸出 target\release\listenfolio-cuda.exe
-.\scripts\build-debug.ps1             # 建置附帶 CUDA worker 的 Debug 主程式
+.\scripts\build-vulkan-worker.ps1     # 輸出 target\release\listenfolio-vulkan.exe
+.\scripts\build-debug.ps1             # 建置附帶 Vulkan worker 的 Debug 主程式
 .\scripts\build-windows-package.ps1   # 打包 target\release\listenfolio-windows-x64.zip
 ```
 
-Workspace 包含主程式 `listenfolio`、共用轉錄與協定 `crates/transcription`，以及 `crates/cuda-worker`。
+Workspace 包含主程式 `listenfolio`、共用轉錄與協定 `crates/transcription`，以及 `crates/vulkan-worker`。
 
 ## 授權
 

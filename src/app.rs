@@ -1,5 +1,5 @@
 use crate::{
-    cuda, diagnostics,
+    diagnostics, gpu,
     hardware::Hardware,
     i18n::{Locale, Text},
     import::{self, Tool, ToolProgress, ToolStatus},
@@ -137,9 +137,8 @@ enum Message {
     Preparing(import::Preparation),
     MediaPrepared(anyhow::Result<(import::Audio, Option<Duration>)>),
     TranscriptionStarted,
-    CudaDownload(u64, Option<u64>),
-    CudaChecked(anyhow::Result<cuda::Worker>),
-    CudaFallback(String),
+    GpuChecked(anyhow::Result<gpu::ProbedGpu>),
+    GpuFallback(String),
     Transcribed(anyhow::Result<CompletedTranscription>),
     HistoryLoaded(anyhow::Result<Vec<Entry>>),
     HistoryStored(anyhow::Result<Entry>),
@@ -167,15 +166,14 @@ struct CompletedTranscription {
     gpu: bool,
 }
 
-enum Cuda {
-    Off,
+enum GpuState {
+    Unavailable,
     Checking,
-    Downloading(u64, Option<u64>),
-    Ready(cuda::Worker),
-    Failed(CudaFailure),
+    Ready(gpu::ProbedGpu),
+    Failed(GpuFailure),
 }
 
-enum CudaFailure {
+enum GpuFailure {
     Setup,
     Transcription,
 }
@@ -312,7 +310,6 @@ pub struct Workspace {
     model: Model,
     model_present: [bool; ModelKind::ALL.len()],
     model_check_generation: u64,
-    cuda_runtime_installed: bool,
     import_tools: [ToolStatus; Tool::ALL.len()],
     tool_check_generation: [u64; Tool::ALL.len()],
     sidebar_status: ui::SidebarStatus,
@@ -386,8 +383,7 @@ pub struct Workspace {
     transcript: Option<Arc<Document>>,
     transcribing: Option<Transcription>,
     stopped: bool,
-    cuda: Cuda,
-    gpu_notice_dismissed: bool,
+    gpu: GpuState,
     terminal: bool,
     terminal_list: ListState,
     error: Option<Text>,
@@ -415,7 +411,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hardware = Hardware::detect();
-        let selected_model = model::load_preferred(hardware.recommended_model(cuda::available()));
+        let gpu_worker = gpu::worker();
+        let selected_model = model::load_preferred(hardware.recommended_model(gpu_worker.is_some()));
         log::info!(
             target: "App",
             "ListenFolio 已啟動，正在檢查 {}。",
@@ -450,19 +447,17 @@ impl Workspace {
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
         Self::spawn_tool_checks(&sender, tool_check_generation, cx);
-        let cuda_worker = cuda::installed_worker();
-        let cuda_runtime_installed = cuda_worker.is_some();
-        let cuda = if let Some(worker) = cuda_worker {
+        let gpu = if let Some(worker) = gpu_worker {
             let sender = sender.clone();
             executor
                 .spawn(async move {
-                    let checked = cuda::probe(&worker).map(|()| worker);
-                    let _ = sender.try_send(Message::CudaChecked(checked));
+                    let checked = gpu::probe(&worker);
+                    let _ = sender.try_send(Message::GpuChecked(checked));
                 })
                 .detach();
-            Cuda::Checking
+            GpuState::Checking
         } else {
-            Cuda::Off
+            GpuState::Unavailable
         };
         let focus = cx.focus_handle();
         window.focus(&focus);
@@ -587,7 +582,6 @@ impl Workspace {
             model: Model::Checking,
             model_present,
             model_check_generation: 0,
-            cuda_runtime_installed,
             import_tools: [ToolStatus::Checking; Tool::ALL.len()],
             tool_check_generation,
             sidebar_status: ui::SidebarStatus::new(cx),
@@ -662,8 +656,7 @@ impl Workspace {
             transcript: None,
             transcribing: None,
             stopped: false,
-            cuda,
-            gpu_notice_dismissed: false,
+            gpu,
             terminal: false,
             terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
             error: None,
@@ -1210,17 +1203,17 @@ impl Workspace {
         let Model::Ready(model) = &self.model else {
             return;
         };
-        if matches!(self.cuda, Cuda::Checking | Cuda::Downloading(..)) {
+        if matches!(self.gpu, GpuState::Checking) {
             return;
         }
         self.error = None;
         self.stopped = false;
         let control = Arc::new(TranscriptionControl::default());
-        let cuda_worker = match &self.cuda {
-            Cuda::Ready(path) => Some(path.clone()),
+        let gpu_worker = match &self.gpu {
+            GpuState::Ready(probed) => Some(probed.worker.clone()),
             _ => None,
         };
-        let using_gpu = cuda_worker.is_some();
+        let using_gpu = gpu_worker.is_some();
         self.transcribing = Some(Transcription {
             control: Arc::clone(&control),
             phase: TranscriptionPhase::LoadingModel,
@@ -1228,7 +1221,7 @@ impl Workspace {
             using_gpu,
         });
         self.log(if using_gpu {
-            "準備使用 CUDA 轉錄。"
+            "準備使用 Vulkan GPU 轉錄。"
         } else {
             "準備使用 CPU 轉錄。"
         });
@@ -1236,7 +1229,7 @@ impl Workspace {
             audio: Arc::clone(audio),
             model_kind: self.selected_model,
             model_path: model.clone(),
-            cuda_worker,
+            gpu_worker,
             control,
         };
         let sender = self.sender.clone();
@@ -1269,7 +1262,7 @@ impl Workspace {
                 },
             }),
             progress: 0,
-            using_gpu: matches!(self.cuda, Cuda::Ready(_)),
+            using_gpu: matches!(self.gpu, GpuState::Ready(_)),
         });
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1295,43 +1288,39 @@ impl Workspace {
         }
     }
 
-    fn cuda_eligible(&self) -> bool {
-        self.hardware.nvidia_gpu.is_some() && cuda::available()
+    fn gpu_needs_attention(&self) -> bool {
+        matches!(self.gpu, GpuState::Failed(_))
     }
 
-    fn cuda_needs_attention(&self) -> bool {
-        matches!(self.cuda, Cuda::Failed(_))
-            || (self.cuda_eligible() && matches!(self.cuda, Cuda::Off))
-    }
-
-    fn nvidia_gpu_name(&self) -> &str {
-        self.hardware
-            .nvidia_gpu
-            .as_ref()
-            .map_or("NVIDIA GPU", |gpu| gpu.name.as_str())
-    }
-
-    fn dismiss_gpu_notice(&mut self, cx: &mut Context<Self>) {
-        self.gpu_notice_dismissed = true;
-        cx.notify();
-    }
-
-    fn enable_cuda(&mut self, cx: &mut Context<Self>) {
-        if self.transcribing.is_some()
-            || !matches!(self.cuda, Cuda::Off | Cuda::Failed(_))
-            || !cuda::available()
+    fn gpu_display_name(&self) -> Option<&str> {
+        if let GpuState::Ready(probed) = &self.gpu
+            && let Some(name) = probed.device_name.as_deref()
         {
+            return Some(name);
+        }
+        self.hardware.gpu.as_ref().map(|gpu| gpu.name.as_str())
+    }
+
+    fn gpu_name(&self) -> &str {
+        self.gpu_display_name().unwrap_or("GPU")
+    }
+
+    fn retry_gpu(&mut self, cx: &mut Context<Self>) {
+        if self.transcribing.is_some() || !matches!(self.gpu, GpuState::Failed(_)) {
             return;
         }
-        self.cuda = Cuda::Downloading(0, None);
-        self.log("正在準備 NVIDIA 加速包。");
+        let Some(worker) = gpu::worker() else {
+            self.gpu = GpuState::Unavailable;
+            cx.notify();
+            return;
+        };
+        self.gpu = GpuState::Checking;
+        self.log("正在重新檢查 Vulkan GPU 加速。");
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let result = cuda::enable(|bytes, total| {
-                    let _ = sender.try_send(Message::CudaDownload(bytes, total));
-                });
-                let _ = sender.try_send(Message::CudaChecked(result));
+                let result = gpu::probe(&worker);
+                let _ = sender.try_send(Message::GpuChecked(result));
             })
             .detach();
         cx.notify();
@@ -1692,27 +1681,27 @@ impl Workspace {
                 }
                 self.log("Whisper 已載入模型，開始辨識。");
             }
-            Message::CudaDownload(bytes, total) => self.cuda = Cuda::Downloading(bytes, total),
-            Message::CudaChecked(Ok(worker)) => {
-                self.cuda_runtime_installed = true;
-                self.cuda = Cuda::Ready(worker);
-                self.log("NVIDIA 加速已啟用。");
+            Message::GpuChecked(Ok(probed)) => {
+                self.gpu = GpuState::Ready(probed);
+                self.log("Vulkan GPU 加速已就緒。");
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
             }
-            Message::CudaChecked(Err(error)) => {
-                self.cuda = Cuda::Failed(CudaFailure::Setup);
-                self.gpu_notice_dismissed = false;
-                log::warn!(target: "CUDA", "加速無法使用，改用 CPU：{error:#}");
+            Message::GpuChecked(Err(error)) => {
+                self.gpu = if self.hardware.gpu.is_some() {
+                    GpuState::Failed(GpuFailure::Setup)
+                } else {
+                    GpuState::Unavailable
+                };
+                log::warn!(target: "Vulkan", "加速無法使用，改用 CPU：{error:#}");
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
             }
-            Message::CudaFallback(error) => {
-                self.cuda = Cuda::Failed(CudaFailure::Transcription);
-                self.gpu_notice_dismissed = false;
-                log::warn!(target: "CUDA", "轉錄失敗，改用 CPU：{error}");
+            Message::GpuFallback(error) => {
+                self.gpu = GpuState::Failed(GpuFailure::Transcription);
+                log::warn!(target: "Vulkan", "轉錄失敗，改用 CPU：{error}");
                 if let Some(job) = &mut self.transcribing {
                     job.using_gpu = false;
                     if matches!(job.phase, TranscriptionPhase::Recognizing) {
@@ -1846,7 +1835,7 @@ impl Workspace {
                         self.ensure_dictionaries_loaded(cx);
                         self.store_transcription(cx);
                         self.log(if gpu {
-                            "CUDA 轉錄完成（NVIDIA GPU）。"
+                            "Vulkan 轉錄完成（GPU）。"
                         } else {
                             "CPU 轉錄完成。"
                         });

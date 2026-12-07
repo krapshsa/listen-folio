@@ -139,7 +139,7 @@ impl DtwPreset {
 pub struct TranscribeJob<'a> {
     pub model: &'a Path,
     pub input: &'a Path,
-    pub use_gpu: bool,
+    pub gpu_device: Option<i32>,
     pub dtw_preset: DtwPreset,
 }
 
@@ -152,7 +152,15 @@ pub fn transcribe(
     let duration = Duration::from_secs_f64(samples.len() as f64 / audio::WHISPER_RATE as f64);
 
     let mut options = WhisperContextParameters::new();
-    options.use_gpu(job.use_gpu);
+    match job.gpu_device {
+        Some(device) => {
+            options.use_gpu(true);
+            options.gpu_device(device);
+        }
+        None => {
+            options.use_gpu(false);
+        }
+    }
     options.dtw_parameters(DtwParameters {
         mode: DtwMode::ModelPreset {
             model_preset: job.dtw_preset.into_whisper(),

@@ -7,7 +7,7 @@ Rust と GPUI で作られた Windows デスクトップ向け学習ツールで
 ## 機能
 
 - **インポート**：ローカルの MP3 / MP4 / M4A、MP3 直リンク URL、YouTube / X 動画（原語字幕のアライメント対応）
-- **オフライン文字起こし**：Whisper（`small` / `large-v3-turbo` / `large-v3`）内蔵、NVIDIA CUDA GPU アクセラレーション対応
+- **オフライン文字起こし**：Whisper（`small` / `large-v3-turbo` / `large-v3`）内蔵、Vulkan GPU アクセラレーション対応（NVIDIA・AMD・Intel）および CPU 自動フォールバック
 - **閲覧・復習**：音声／動画の同期再生、単語クリックでのシーク、ラジアルメニュー（辞書検索・単語カード作成・編集・コピー）
 - **オフライン辞書**：Open English WordNet、ECDICT（繁体字／簡体字）、EJDict-hand をオンデマンドでダウンロード
 - **エクスポート**：TXT、SRT 字幕、単体または一括の Anki `.apkg`
@@ -17,15 +17,14 @@ Rust と GPUI で作られた Windows デスクトップ向け学習ツールで
 
 GitHub Releases から `listenfolio-windows-x64.zip` をダウンロードし、書き込み可能なフォルダに展開して `listenfolio.exe` を起動します。
 
-Whisper モデル、FFmpeg / yt-dlp / QuickJS、オフライン辞書、NVIDIA CUDA 12.9.1 ランタイムはすべてアプリ内の「設定」から必要に応じてダウンロードでき、システムへの手動インストールは不要です。
+Whisper モデル、FFmpeg / yt-dlp / QuickJS、オフライン辞書はすべてアプリ内の「設定」から必要に応じてダウンロードできます。Vulkan GPU 高速化はシステムのグラフィックドライバーをそのまま利用するため、追加の GPU ランタイムのダウンロードは不要です。
 
 データはすべて実行ファイルと同じフォルダ配下に保存されるポータブル構成です（バックアップや移行はフォルダごとコピーするだけ）：
 
 ```text
 ListenFolio/
 ├── listenfolio.exe
-├── listenfolio-cuda.exe     # CUDA ワーカー
-├── cuda/12.9.1/             # NVIDIA CUDA ランタイム（オンデマンド取得）
+├── listenfolio-vulkan.exe   # Vulkan GPU ワーカー
 └── data/
     ├── config/              # 設定ファイル
     ├── dictionaries/        # オフライン辞書
@@ -45,15 +44,15 @@ $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 cargo run --release
 ```
 
-CUDA ワーカーのビルド（CUDA Toolkit 12.9.1 と `CUDA_PATH` の設定が必要）およびリリース ZIP の作成：
+Vulkan ワーカーのビルド（Windows Vulkan SDK と `VULKAN_SDK` の設定が必要）およびリリース ZIP の作成：
 
 ```powershell
-.\scripts\build-cuda-worker.ps1       # target\release\listenfolio-cuda.exe を出力
-.\scripts\build-debug.ps1             # CUDA ワーカー同梱の Debug ビルドを作成
+.\scripts\build-vulkan-worker.ps1     # target\release\listenfolio-vulkan.exe を出力
+.\scripts\build-debug.ps1             # Vulkan ワーカー同梱の Debug ビルドを作成
 .\scripts\build-windows-package.ps1   # target\release\listenfolio-windows-x64.zip を作成
 ```
 
-ワークスペースはデスクトップアプリ（`listenfolio`）、共通の文字起こし・ワーカープロトコル（`crates/transcription`）、CUDA ワーカー（`crates/cuda-worker`）で構成されています。
+ワークスペースはデスクトップアプリ（`listenfolio`）、共通の文字起こし・ワーカープロトコル（`crates/transcription`）、Vulkan ワーカー（`crates/vulkan-worker`）で構成されています。
 
 ## ライセンス
 

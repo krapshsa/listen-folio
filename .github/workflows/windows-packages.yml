@@ -12,23 +12,23 @@ permissions:
 jobs:
   package:
     runs-on: windows-2022
-    timeout-minutes: 360
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
       GGML_NATIVE: 'OFF'
-      CUDA_WORKER_PATH: target/release/listenfolio-cuda.exe
+      VULKAN_WORKER_PATH: target/release/listenfolio-vulkan.exe
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Fingerprint CUDA build dependencies
-        id: cuda-inputs
+      - name: Fingerprint Vulkan build dependencies
+        id: vulkan-inputs
         run: |
-          # An application-only version bump does not change the CUDA worker.
+          # An application-only version bump does not change the Vulkan worker.
           $appVersion = '(?m)(^name = "listenfolio"\r?\n)version = "[^"]+"'
           $cargoInputs = foreach ($path in 'Cargo.toml', 'Cargo.lock') {
             (Get-Content -LiteralPath $path -Raw) -replace $appVersion, '$1'
@@ -39,12 +39,12 @@ jobs:
           $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputBytes)).ToLowerInvariant()
           "fingerprint=$fingerprint" >> $env:GITHUB_OUTPUT
 
-      - name: Restore the CUDA worker
-        id: cuda-worker
+      - name: Restore the Vulkan worker
+        id: vulkan-worker
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ env.CUDA_WORKER_PATH }}
-          key: windows-2022-x64-cuda-12.9.1-${{ steps.cuda-inputs.outputs.fingerprint }}-${{ hashFiles('crates/cuda-worker/**', 'crates/transcription/**', '.cargo/**', 'scripts/cuda/**', 'scripts/build-cuda-worker.ps1', '.github/workflows/windows-packages.yml') }}
+          path: ${{ env.VULKAN_WORKER_PATH }}
+          key: windows-2022-x64-vulkan-1.4.363.1-${{ steps.vulkan-inputs.outputs.fingerprint }}-${{ hashFiles('crates/vulkan-worker/**', 'crates/transcription/**', '.cargo/**', 'scripts/vulkan/**', 'scripts/build-vulkan-worker.ps1', '.github/workflows/windows-packages.yml') }}
 
       - name: Check MSVC and configure the Windows shader compiler
         run: |
@@ -72,69 +72,61 @@ jobs:
           "GPUI_FXC_PATH=$wrapper" >> $env:GITHUB_ENV
           "LISTENFOLIO_FXC=$($fxc.FullName)" >> $env:GITHUB_ENV
 
-      - name: Install CUDA Toolkit 12.9 Update 1
-        if: steps.cuda-worker.outputs.cache-hit != 'true'
-        timeout-minutes: 35
+      - name: Install Vulkan SDK 1.4.363.1
+        if: steps.vulkan-worker.outputs.cache-hit != 'true'
+        timeout-minutes: 15
         run: |
-          $installer = Join-Path $env:RUNNER_TEMP 'cuda_12.9.1_windows_network.exe'
-          $url = 'https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkansdk-windows-X64-1.4.363.1.exe'
+          $url = 'https://sdk.lunarg.com/sdk/download/1.4.363.1/windows/vulkansdk-windows-X64-1.4.363.1.exe'
           curl.exe --fail --location --retry 3 --connect-timeout 30 --max-time 180 --silent --show-error --output $installer $url
-          if ($LASTEXITCODE -ne 0) { throw 'CUDA toolkit download failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed.' }
           $sha = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
-          if ($sha -ne 'DE45C336AB4E9825018B546357DC9DE5DED9F89C4F5200EF52B8EEAC3B1B4072') {
-            throw 'CUDA toolkit installer SHA-256 mismatch.'
+          if ($sha -ne 'C02932BD9A968B22D404536108ADAACAC908C081CD6B0113F5BFEFC523DD0A6A') {
+            throw 'Vulkan SDK installer SHA-256 mismatch.'
           }
           $signature = Get-AuthenticodeSignature -LiteralPath $installer
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=NVIDIA Corporation(?:,|$)') {
-            throw 'CUDA toolkit installer does not have a valid NVIDIA signature.'
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN="LunarG, Inc\."') {
+            throw 'Vulkan SDK installer does not have a valid LunarG signature.'
           }
-          $components = '-s', '-n', 'nvcc_12.9', 'cudart_12.9', 'cublas_12.9', 'cublas_dev_12.9',
-                        'thrust_12.9', 'cuda_profiler_api_12.9', 'visual_studio_integration_12.9'
-          $install = Start-Process -FilePath $installer -ArgumentList $components -WindowStyle Hidden -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "CUDA toolkit installation failed ($($install.ExitCode))." }
+          $sdk = 'C:\VulkanSDK\1.4.363.1'
+          $install = Start-Process -FilePath $installer -ArgumentList '--root', $sdk, '--accept-licenses', '--default-answer', '--confirm-command', 'install', 'com.lunarg.vulkan.core' -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Vulkan SDK installation failed ($($install.ExitCode))." }
           Remove-Item -LiteralPath $installer
-          $toolkit = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA\v12.9'
-          $version = Get-Content -LiteralPath (Join-Path $toolkit 'version.json') -Raw | ConvertFrom-Json
-          if ($version.cuda.version -ne '12.9.1') { throw 'Expected CUDA Toolkit 12.9.1.' }
-          $props = Join-Path $env:VS2022_PATH 'MSBuild\Microsoft\VC\v170\BuildCustomizations\CUDA 12.9.props'
-          if (!(Test-Path -LiteralPath $props -PathType Leaf)) { throw 'CUDA integration for Visual Studio 2022 is missing.' }
-          & (Join-Path $toolkit 'bin\nvcc.exe') --version
-          if ($LASTEXITCODE -ne 0) { throw 'The installed CUDA compiler is unusable.' }
-          "CUDA_PATH=$toolkit" >> $env:GITHUB_ENV
-          "CUDA_PATH_V12_9=$toolkit" >> $env:GITHUB_ENV
-          (Join-Path $toolkit 'bin') >> $env:GITHUB_PATH
+          if (!(Test-Path -LiteralPath (Join-Path $sdk 'Lib\vulkan-1.lib') -PathType Leaf)) {
+            throw 'Vulkan import library is missing.'
+          }
+          & (Join-Path $sdk 'Bin\glslc.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'The installed Vulkan shader compiler is unusable.' }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          (Join-Path $sdk 'Bin') >> $env:GITHUB_PATH
 
-      - name: Build the CUDA worker
-        if: steps.cuda-worker.outputs.cache-hit != 'true'
-        timeout-minutes: 300
-        env:
-          NVCC_PREPEND_FLAGS: '--threads 2'
-          # Whisper uses DTW token timestamps, which cannot run with Flash Attention.
-          GGML_CUDA_FA: 'OFF'
+      - name: Build the Vulkan worker
+        if: steps.vulkan-worker.outputs.cache-hit != 'true'
+        timeout-minutes: 45
         run: |
-          .\scripts\build-cuda-worker.ps1 -VerboseBuild
-          if ($LASTEXITCODE -ne 0) { throw 'CUDA worker build failed.' }
+          .\scripts\build-vulkan-worker.ps1 -VerboseBuild
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan worker build failed.' }
 
-      - name: Verify the new CUDA worker
-        if: steps.cuda-worker.outputs.cache-hit != 'true'
-        run: .\scripts\verify-windows-packages.ps1 -CudaOnly
+      - name: Verify the new Vulkan worker
+        if: steps.vulkan-worker.outputs.cache-hit != 'true'
+        run: .\scripts\verify-windows-packages.ps1 -VulkanOnly
 
-      - name: Save the verified CUDA worker
-        if: steps.cuda-worker.outputs.cache-hit != 'true'
+      - name: Save the verified Vulkan worker
+        if: steps.vulkan-worker.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ env.CUDA_WORKER_PATH }}
-          key: ${{ steps.cuda-worker.outputs.cache-primary-key }}
+          path: ${{ env.VULKAN_WORKER_PATH }}
+          key: ${{ steps.vulkan-worker.outputs.cache-primary-key }}
 
       - name: Build the Windows application package
         run: |
-          if (!(Test-Path -LiteralPath $env:CUDA_WORKER_PATH -PathType Leaf)) {
-            throw 'The build requires a CUDA worker executable.'
+          if (!(Test-Path -LiteralPath $env:VULKAN_WORKER_PATH -PathType Leaf)) {
+            throw 'The build requires a Vulkan worker executable.'
           }
           .\scripts\build-windows-package.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Windows application packaging failed.' }
 
-      - name: Inspect ZIP contents and verify the CUDA worker
+      - name: Inspect ZIP contents and verify the Vulkan worker
         run: .\scripts\verify-windows-packages.ps1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

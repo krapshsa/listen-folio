@@ -7,7 +7,7 @@ repository = "https://github.com/krapshsa/listen-folio"
 default-run = "listenfolio"
 
 [workspace]
-members = ["crates/transcription", "crates/cuda-worker"]
+members = ["crates/transcription", "crates/vulkan-worker"]
 default-members = [".", "crates/transcription"]
 resolver = "3"
 

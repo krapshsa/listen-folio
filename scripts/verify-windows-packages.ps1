@@ -1,6 +1,6 @@
 param(
     [string] $ReleaseDirectory = (Join-Path $PSScriptRoot '..\target\release'),
-    [switch] $CudaOnly
+    [switch] $VulkanOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,7 +34,7 @@ function Confirm-BinaryBytes {
 }
 
 function Confirm-Archive {
-    param([string] $Name, [string[]] $ExpectedEntries, [string] $CudaWorkerHash)
+    param([string] $Name, [string[]] $ExpectedEntries, [string] $VulkanWorkerHash)
 
     $path = Join-Path $ReleaseDirectory $Name
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
@@ -55,10 +55,10 @@ function Confirm-Archive {
                     $bytes = $buffer.GetBuffer()
                     $length = [int]$buffer.Length
                     Confirm-BinaryBytes -Label "$Name / $($entry.Name)" -Bytes $bytes -Length $length
-                    if ($entry.Name -eq 'listenfolio-cuda.exe') {
+                    if ($entry.Name -eq 'listenfolio-vulkan.exe') {
                         $hash = [BitConverter]::ToString($sha256.ComputeHash($bytes, 0, $length)).Replace('-', '')
-                        if (![string]::Equals($hash, $CudaWorkerHash, [StringComparison]::OrdinalIgnoreCase)) {
-                            throw "$Name / listenfolio-cuda.exe does not match the built CUDA worker."
+                        if (![string]::Equals($hash, $VulkanWorkerHash, [StringComparison]::OrdinalIgnoreCase)) {
+                            throw "$Name / listenfolio-vulkan.exe does not match the built Vulkan worker."
                         }
                     }
                 } finally {
@@ -74,19 +74,19 @@ function Confirm-Archive {
     }
 }
 
-$cudaWorker = Join-Path $ReleaseDirectory 'listenfolio-cuda.exe'
-if (!(Test-Path -LiteralPath $cudaWorker -PathType Leaf)) {
-    throw "Missing CUDA worker: $cudaWorker"
+$vulkanWorker = Join-Path $ReleaseDirectory 'listenfolio-vulkan.exe'
+if (!(Test-Path -LiteralPath $vulkanWorker -PathType Leaf)) {
+    throw "Missing Vulkan worker: $vulkanWorker"
 }
-$workerBytes = [IO.File]::ReadAllBytes($cudaWorker)
-Confirm-BinaryBytes -Label 'listenfolio-cuda.exe' -Bytes $workerBytes -Length $workerBytes.Length
-if ($CudaOnly) {
-    Write-Output 'CUDA worker passed the signature and privacy checks.'
+$workerBytes = [IO.File]::ReadAllBytes($vulkanWorker)
+Confirm-BinaryBytes -Label 'listenfolio-vulkan.exe' -Bytes $workerBytes -Length $workerBytes.Length
+if ($VulkanOnly) {
+    Write-Output 'Vulkan worker passed the signature and privacy checks.'
     return
 }
 
-$workerHash = (Get-FileHash -LiteralPath $cudaWorker -Algorithm SHA256).Hash
-Confirm-Archive -Name 'listenfolio-windows-x64.zip' -CudaWorkerHash $workerHash -ExpectedEntries @(
-    'listenfolio.exe', 'listenfolio-cuda.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+$workerHash = (Get-FileHash -LiteralPath $vulkanWorker -Algorithm SHA256).Hash
+Confirm-Archive -Name 'listenfolio-windows-x64.zip' -VulkanWorkerHash $workerHash -ExpectedEntries @(
+    'listenfolio.exe', 'listenfolio-vulkan.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 )
-Write-Output 'Windows package passed the contents, privacy, and CUDA worker checks.'
+Write-Output 'Windows package passed the contents, privacy, and Vulkan worker checks.'

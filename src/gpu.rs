@@ -1,50 +1,63 @@
-use super::package::Worker;
 use crate::diagnostics::ChildLog;
 use anyhow::{Context, Result, bail, ensure};
 use listenfolio_transcription::{
     transcript::{Transcript, TranscriptionControl},
-    worker_protocol::{CUDA_VERSION, Event, PROBE_ARGUMENT},
+    worker_protocol::{Event, PROBE_ARGUMENT, ProbeResponse, WORKER_VERSION},
 };
 use std::{
-    ffi::OsString,
     fs::File,
     io::{BufRead, BufReader, Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+const WORKER: &str = "listenfolio-vulkan.exe";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worker {
+    executable: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbedGpu {
+    pub worker: Worker,
+    pub device_name: Option<String>,
+}
+
+pub fn worker() -> Option<Worker> {
+    if !cfg!(target_arch = "x86_64") || !vulkan_runtime_installed() {
+        return None;
+    }
+    bundled_executable().map(|executable| Worker { executable })
+}
+
+fn bundled_executable() -> Option<PathBuf> {
+    let path = crate::app_dirs::executable_dir().ok()?.join(WORKER);
+    path.is_file().then_some(path)
+}
+
+fn vulkan_runtime_installed() -> bool {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `buffer` is writable and its length is passed in UTF-16 code units.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    length > 0
+        && length < buffer.len()
+        && PathBuf::from(OsString::from_wide(&buffer[..length]))
+            .join("vulkan-1.dll")
+            .is_file()
+}
+
 fn command(worker: &Worker) -> Command {
     let mut command = Command::new(&worker.executable);
-    command.current_dir(&worker.runtime_dir);
-    command.env(
-        "PATH",
-        prepend_path(&worker.runtime_dir, std::env::var_os("PATH")),
-    );
     use std::os::windows::process::CommandExt;
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     command.stdin(Stdio::null());
     command
-}
-
-fn prepend_path(runtime_dir: &Path, existing: Option<OsString>) -> OsString {
-    let mut paths = vec![runtime_dir.to_path_buf()];
-    if let Some(existing) = &existing
-        && !existing.is_empty()
-    {
-        paths.extend(std::env::split_paths(existing).filter(|path| !path.as_os_str().is_empty()));
-    }
-    std::env::join_paths(paths).unwrap_or_else(|_| {
-        let mut combined = OsString::from(runtime_dir.as_os_str());
-        if let Some(existing) = existing
-            && !existing.is_empty()
-        {
-            combined.push(";");
-            combined.push(existing);
-        }
-        combined
-    })
 }
 
 fn wait(
@@ -53,18 +66,18 @@ fn wait(
     output: &mut ChildLog,
 ) -> Result<ExitStatus> {
     crate::child_process::wait_with_log(child, output, interrupted, |_| true)?
-        .context("CUDA 程序已中止")
+        .context("Vulkan 程序已中止")
 }
 
-pub fn probe(worker: &Worker) -> Result<()> {
+pub fn probe(worker: &Worker) -> Result<ProbedGpu> {
     let mut output = tempfile::tempfile()?;
-    let mut logs = ChildLog::new("CUDA", &std::env::temp_dir())?;
+    let mut logs = ChildLog::new("Vulkan", &std::env::temp_dir())?;
     let mut child = command(worker)
         .arg(PROBE_ARGUMENT)
         .stdout(output.try_clone()?)
         .stderr(logs.writer()?)
         .spawn()
-        .context("無法啟動 CUDA 程序")?;
+        .context("無法啟動 Vulkan 程序")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let start = Instant::now();
     let status = wait(
@@ -72,15 +85,22 @@ pub fn probe(worker: &Worker) -> Result<()> {
         || start.elapsed() > Duration::from_secs(15),
         &mut logs,
     )
-    .context("CUDA 初始化逾時")?;
+    .context("Vulkan 初始化逾時")?;
     check_exit(status, &logs)?;
     output.rewind()?;
-    let mut protocol = String::new();
-    output.take(256).read_to_string(&mut protocol)?;
-    let protocol = protocol.trim();
-    ensure!(protocol == CUDA_VERSION, "CUDA 加速包版本不相容");
-    log::info!(target: "CUDA", "GPU 初始化成功（{protocol}）。");
-    Ok(())
+    let mut raw = String::new();
+    output.take(512).read_to_string(&mut raw)?;
+    let response = ProbeResponse::parse(&raw).context("Vulkan 加速程式回應格式無效")?;
+    ensure!(response.version == WORKER_VERSION, "Vulkan 加速程式版本不相容");
+    if let Some(device) = &response.device_name {
+        log::info!(target: "Vulkan", "GPU 初始化成功（{} · {device}）。", response.version);
+    } else {
+        log::info!(target: "Vulkan", "GPU 初始化成功（{}）。", response.version);
+    }
+    Ok(ProbedGpu {
+        worker: worker.clone(),
+        device_name: response.device_name,
+    })
 }
 
 fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
@@ -89,9 +109,9 @@ fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
     }
     let detail = output.tail()?;
     if detail.is_empty() {
-        bail!("CUDA 程序執行失敗 ({status})。請確認 NVIDIA 驅動程式與加速包完整性。");
+        bail!("Vulkan 程序執行失敗 ({status})。請確認顯示卡驅動程式與套件完整性。");
     }
-    bail!("CUDA 程序執行失敗 ({status})：{detail}")
+    bail!("Vulkan 程序執行失敗 ({status})：{detail}")
 }
 
 pub fn transcribe(
@@ -104,7 +124,7 @@ pub fn transcribe(
     ensure!(!control.cancelled(), "轉錄已停止");
     let output = tempfile::tempdir()?;
     let result_file = output.path().join("transcript.json");
-    let mut logs = ChildLog::new("CUDA", output.path())?;
+    let mut logs = ChildLog::new("Vulkan", output.path())?;
     let mut child = command(worker)
         .arg(model)
         .arg(input)
@@ -112,9 +132,9 @@ pub fn transcribe(
         .stdout(Stdio::piped())
         .stderr(logs.writer()?)
         .spawn()
-        .context("無法啟動 CUDA 轉錄")?;
+        .context("無法啟動 Vulkan 轉錄")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
-    let stdout = child.stdout.take().context("無法取得 CUDA 轉錄輸出")?;
+    let stdout = child.stdout.take().context("無法取得 Vulkan 轉錄輸出")?;
     let status = thread::scope(|scope| {
         scope.spawn(move || {
             let mut ready = Some(on_ready);
@@ -126,7 +146,7 @@ pub fn transcribe(
                         }
                     }
                     Some(Event::Progress(percent)) => control.set_progress(percent),
-                    None => log::info!(target: "CUDA", "{line}"),
+                    None => log::info!(target: "Vulkan", "{line}"),
                 }
             }
         });
@@ -140,19 +160,19 @@ pub fn transcribe(
     ensure!(
         gpu_log
             .lines()
-            .any(|line| line.contains("using CUDA") && line.contains("backend"))
+            .any(|line| line.contains("using Vulkan") && line.contains("backend"))
             && !gpu_log
                 .lines()
-                .any(|line| line.contains("failed to initialize CUDA")),
-        "Whisper 未確認使用 CUDA 後端"
+                .any(|line| line.contains("failed to initialize Vulkan")),
+        "Whisper 未確認使用 Vulkan 後端"
     );
     read_transcript(&result_file, control)
 }
 
 fn read_transcript(path: &Path, control: &TranscriptionControl) -> Result<Transcript> {
-    let result = File::open(path).context("找不到 CUDA 逐字稿")?;
+    let result = File::open(path).context("找不到 Vulkan 逐字稿")?;
     let transcript =
-        serde_json::from_reader(BufReader::new(result)).context("無法讀取 CUDA 逐字稿")?;
+        serde_json::from_reader(BufReader::new(result)).context("無法讀取 Vulkan 逐字稿")?;
     // A short run can exit before the worker's periodic progress report.
     control.set_progress(100);
     Ok(transcript)
@@ -165,15 +185,16 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    #[ignore = "requires a CUDA release or debug build, an NVIDIA GPU, a model, and an MP3 fixture"]
-    fn transcribes_with_cuda_worker() -> Result<()> {
-        let model = std::env::var_os("LISTENFOLIO_CUDA_TEST_MODEL")
-            .context("設定 LISTENFOLIO_CUDA_TEST_MODEL")?;
-        let audio = std::env::var_os("LISTENFOLIO_CUDA_TEST_AUDIO")
-            .context("設定 LISTENFOLIO_CUDA_TEST_AUDIO")?;
-        let worker = crate::cuda::enable(|_, _| {})?;
+    #[ignore = "requires a Vulkan release or debug build, a Vulkan GPU, a model, and an MP3 fixture"]
+    fn transcribes_with_vulkan_worker() -> Result<()> {
+        let model = std::env::var_os("LISTENFOLIO_GPU_TEST_MODEL")
+            .context("設定 LISTENFOLIO_GPU_TEST_MODEL")?;
+        let audio = std::env::var_os("LISTENFOLIO_GPU_TEST_AUDIO")
+            .context("設定 LISTENFOLIO_GPU_TEST_AUDIO")?;
+        let worker = worker().context("找不到 listenfolio-vulkan.exe 或 vulkan-1.dll")?;
+        let probed = probe(&worker)?;
         let transcript = transcribe(
-            &worker,
+            &probed.worker,
             Path::new(&model),
             Path::new(&audio),
             &TranscriptionControl::default(),
@@ -199,17 +220,5 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&transcript).unwrap()).unwrap();
         read_transcript(&path, &control).unwrap();
         assert_eq!(control.progress(), 100);
-    }
-
-    #[test]
-    fn prepends_runtime_directory_to_path() {
-        let runtime = Path::new(r"C:\ListenFolio\cuda\12.9.1");
-        let existing = OsString::from(r"C:\Windows\System32;C:\Tools");
-        let combined = prepend_path(runtime, Some(existing));
-        let entries: Vec<_> = std::env::split_paths(&combined).collect();
-        assert_eq!(entries.first().map(std::path::PathBuf::as_path), Some(runtime));
-        assert_eq!(entries.len(), 3);
-        assert_eq!(prepend_path(runtime, Some(OsString::new())), runtime.as_os_str());
-        assert_eq!(prepend_path(runtime, None), runtime.as_os_str());
     }
 }
