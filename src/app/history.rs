@@ -523,7 +523,7 @@ impl Workspace {
             return_focus,
         } = target;
         let folder = entry.folder.clone();
-        let resume_at = self.suspend_history_media(&folder);
+        let resume_at = self.suspend_history_media(&folder, cx);
         self.history_deletion = Some(HistoryDeletion::Deleting(folder.clone()));
         let task = cx
             .background_executor()
@@ -674,7 +674,7 @@ impl Workspace {
         };
         let entry = rename.target.entry.clone();
         rename.state = RenameState::Saving;
-        let resume_at = self.suspend_history_media(&entry.folder);
+        let resume_at = self.suspend_history_media(&entry.folder, cx);
         self.rename_input
             .update(cx, |input, _| input.set_read_only(true));
         let task = cx
@@ -773,7 +773,7 @@ impl Workspace {
             || matches!(&self.history_deletion, Some(HistoryDeletion::Deleting(folder)) if self.is_active_history(folder))
     }
 
-    fn suspend_history_media(&mut self, folder: &Path) -> Option<Duration> {
+    fn suspend_history_media(&mut self, folder: &Path, cx: &mut Context<Self>) -> Option<Duration> {
         if !self.is_active_history(folder) {
             return None;
         }
@@ -783,6 +783,7 @@ impl Workspace {
         self.player = None;
         self.video_decoder = None;
         self.playing = false;
+        self.sync_activity_timer(cx);
         resume_at
     }
 
@@ -941,7 +942,7 @@ impl Workspace {
             .spawn(async move {
                 let stored =
                     root().and_then(|root| store(&root, &source, &audio, &document.transcript));
-                let _ = sender.send(Message::HistoryStored(stored));
+                let _ = sender.try_send(Message::HistoryStored(stored));
             })
             .detach();
         cx.notify();

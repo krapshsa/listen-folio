@@ -2730,6 +2730,7 @@ name = "listenfolio"
 version = "0.1.3"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "async_zip",
  "embed-resource",
  "ferrous-opencc",

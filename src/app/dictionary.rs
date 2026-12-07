@@ -582,7 +582,11 @@ impl Workspace {
                 cx.background_executor()
                     .spawn(async move {
                         let result = pack.load().map(Arc::new);
-                        let _ = sender.send(Message::DictionaryPackLoaded(pack, generation, result));
+                        let _ = sender.try_send(Message::DictionaryPackLoaded(
+                            pack,
+                            generation,
+                            result,
+                        ));
                     })
                     .detach();
                 started = true;
@@ -652,9 +656,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = pack.download(|progress| {
-                    let _ = sender.send(Message::DictionaryPackProgress(pack, progress));
+                    let _ = sender.try_send(Message::DictionaryPackProgress(pack, progress));
                 });
-                let _ = sender.send(Message::DictionaryPackDownloaded(pack, result));
+                let _ = sender.try_send(Message::DictionaryPackDownloaded(pack, result));
             })
             .detach();
         cx.notify();

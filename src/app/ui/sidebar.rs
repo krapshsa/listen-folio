@@ -351,11 +351,7 @@ impl Workspace {
             )
             .on_click(cx.listener(|view, _, window, cx| {
                 view.close_settings(window, cx);
-                view.terminal = !view.terminal;
-                if view.terminal {
-                    view.update_terminal();
-                }
-                cx.notify();
+                view.toggle_terminal(cx);
             }))
     }
 

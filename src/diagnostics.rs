@@ -13,6 +13,7 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
     file: None,
     path: None,
 });
+static NOTIFIER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
 
 struct Session {
     entries: Vec<Entry>,
@@ -109,15 +110,28 @@ pub fn init() {
     );
 }
 
+pub fn set_notifier(notifier: Option<async_channel::Sender<()>>) {
+    *NOTIFIER.lock().unwrap_or_else(|error| error.into_inner()) = notifier;
+}
+
 pub fn write(level: Level, source: &str, text: &str) {
-    SESSION
+    let appended = SESSION
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .record(level, source, text);
+    if appended {
+        let notifier = NOTIFIER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(notifier) = notifier {
+            let _ = notifier.try_send(());
+        }
+    }
 }
 
 impl Session {
-    fn record(&mut self, level: Level, source: &str, text: &str) {
+    fn record(&mut self, level: Level, source: &str, text: &str) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -130,6 +144,7 @@ impl Session {
             now.subsec_millis()
         );
         let prefix = format!("{timestamp}  [{level}]  {source}");
+        let mut appended = false;
         for line in text
             .split(['\n', '\r'])
             .filter(|line| !line.trim().is_empty())
@@ -149,7 +164,9 @@ impl Session {
                 prefix: prefix.clone(),
                 text: line.to_owned(),
             });
+            appended = true;
         }
+        appended
     }
 }
 
@@ -302,5 +319,29 @@ mod tests {
             .map(|entry| entry.text)
             .collect();
         assert_eq!(lines, ["第一行", "最後一行"]);
+    }
+
+    #[test]
+    fn record_reports_whether_any_non_empty_entries_were_appended() {
+        let mut session = Session {
+            entries: Vec::new(),
+            file: None,
+            path: None,
+        };
+        assert!(!session.record(Level::Info, "notifier-test", "   \r\n"));
+        assert!(session.record(Level::Info, "notifier-test", "第一筆記錄"));
+    }
+
+    #[test]
+    fn notifies_listener_while_registered_and_stops_when_cleared() {
+        let (tx, rx) = async_channel::bounded(1);
+        set_notifier(Some(tx));
+        write(Level::Info, "notifier-test", "第一筆記錄");
+        assert!(rx.try_recv().is_ok());
+
+        set_notifier(None);
+        while rx.try_recv().is_ok() {}
+        write(Level::Info, "notifier-test", "關閉後不再通知");
+        assert!(rx.try_recv().is_err());
     }
 }

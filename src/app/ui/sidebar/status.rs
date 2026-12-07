@@ -448,9 +448,7 @@ impl Workspace {
         )
         .on_click(cx.listener(|view, _, window, cx| {
             view.close_settings(window, cx);
-            view.terminal = true;
-            view.update_terminal();
-            cx.notify();
+            view.open_terminal(cx);
         }));
         Some(
             detail_note(palette, self.locale.text(explanation))

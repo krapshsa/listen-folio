@@ -5,24 +5,18 @@ use crate::{
     import::{self, Tool, ToolProgress, ToolStatus},
     model::{self, ModelKind},
 };
+use async_channel::Sender;
 use document::Document;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Image, ImageFormat, ListAlignment, ListState, Pixels,
-    Point, RenderImage, ScrollHandle, Window, px,
+    Point, RenderImage, ScrollHandle, Task, Window, px,
 };
 use history::Entry;
 use listenfolio_transcription::{
     audio::Player,
     transcript::{Transcript, TranscriptionControl},
 };
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use subtitles::{ExportFormat, SavedExport};
 use transcription::TranscriptionRequest;
 
@@ -43,6 +37,9 @@ pub(crate) use ui::bind_keys;
 const DEFAULT_VIDEO_HEIGHT: f32 = 240.;
 const MIN_VIDEO_HEIGHT: f32 = 120.;
 const MAX_VIDEO_HEIGHT: f32 = 560.;
+const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
+const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
+const TERMINAL_COALESCE_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy)]
 struct VideoResize {
@@ -346,7 +343,10 @@ pub struct Workspace {
     picker_open: bool,
     list: ListState,
     sender: Sender<Message>,
-    receiver: Receiver<Message>,
+    _message_task: Task<()>,
+    activity_interval: Option<Duration>,
+    activity_task: Option<Task<()>>,
+    terminal_task: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -358,7 +358,7 @@ impl Workspace {
             "ListenFolio 已啟動，正在檢查 {}。",
             selected_model.label()
         );
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = async_channel::unbounded();
         let check_sender = sender.clone();
         let executor = cx.background_executor().clone();
         let dict_sender = sender.clone();
@@ -366,13 +366,13 @@ impl Workspace {
             .spawn(async move {
                 for pack in dictionary::DictionaryPack::ALL {
                     let installed = pack.is_installed();
-                    let _ = dict_sender.send(Message::DictionaryPackChecked(pack, installed));
+                    let _ = dict_sender.try_send(Message::DictionaryPackChecked(pack, installed));
                 }
             })
             .detach();
         executor
             .spawn(async move {
-                let _ = check_sender.send(Message::Checked(
+                let _ = check_sender.try_send(Message::Checked(
                     selected_model,
                     0,
                     model::check(selected_model),
@@ -382,7 +382,7 @@ impl Workspace {
         let history_sender = sender.clone();
         executor
             .spawn(async move {
-                let _ = history_sender.send(Message::HistoryLoaded(history::load()));
+                let _ = history_sender.try_send(Message::HistoryLoaded(history::load()));
             })
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
@@ -394,7 +394,7 @@ impl Workspace {
             executor
                 .spawn(async move {
                     let checked = cuda::probe(&worker).map(|()| worker);
-                    let _ = sender.send(Message::CudaChecked(checked));
+                    let _ = sender.try_send(Message::CudaChecked(checked));
                 })
                 .detach();
             Cuda::Checking
@@ -404,17 +404,21 @@ impl Workspace {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
-        cx.spawn(async move |this, cx| {
-            let mut timeout = Duration::from_millis(80);
-            loop {
-                executor.timer(timeout).await;
-                let Ok(next) = this.update(cx, |view, cx| view.tick(cx)) else {
+        let message_task = cx.spawn(async move |this, cx| {
+            while let Ok(first) = receiver.recv().await {
+                let updated = this.update(cx, |view, cx| {
+                    view.receive(first, cx);
+                    while let Ok(message) = receiver.try_recv() {
+                        view.receive(message, cx);
+                    }
+                    view.sync_activity_timer(cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
                     break;
-                };
-                timeout = next;
+                }
             }
-        })
-        .detach();
+        });
 
         let theme = theme::Theme::preferred(window.appearance());
         let locale = Locale::preferred();
@@ -613,7 +617,10 @@ impl Workspace {
             picker_open: false,
             list: ListState::new(0, ListAlignment::Top, px(320.)),
             sender,
-            receiver,
+            _message_task: message_task,
+            activity_interval: None,
+            activity_task: None,
+            terminal_task: None,
         }
     }
 
@@ -640,9 +647,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let status = tool.check();
-                let _ = sender.send(Message::ImportToolChecked(tool, generation, status));
+                let _ = sender.try_send(Message::ImportToolChecked(tool, generation, status));
                 if status == ToolStatus::Ready && tool.check_update() {
-                    let _ = sender.send(Message::ImportToolUpdateAvailable(tool, generation));
+                    let _ = sender.try_send(Message::ImportToolUpdateAvailable(tool, generation));
                 }
             })
             .detach();
@@ -694,9 +701,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = tool.download(|progress| {
-                    let _ = sender.send(Message::ImportToolProgress(tool, progress));
+                    let _ = sender.try_send(Message::ImportToolProgress(tool, progress));
                 });
-                let _ = sender.send(Message::ImportToolDownloaded(tool, result));
+                let _ = sender.try_send(Message::ImportToolDownloaded(tool, result));
             })
             .detach();
         cx.notify();
@@ -724,7 +731,7 @@ impl Workspace {
         let locale = self.locale;
         cx.background_executor()
             .spawn(async move {
-                let _ = sender.send(Message::Picked(import::pick_media(owner, locale)));
+                let _ = sender.try_send(Message::Picked(import::pick_media(owner, locale)));
             })
             .detach();
         cx.notify();
@@ -781,7 +788,7 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = import::probe_remote_preview(&source, &control);
-                let _ = sender.send(Message::PreviewLoaded(request_id, result));
+                let _ = sender.try_send(Message::PreviewLoaded(request_id, result));
             })
             .detach();
         cx.notify();
@@ -940,6 +947,7 @@ impl Workspace {
         self.active_word = None;
         self.transcript = None;
         self.list.reset(0);
+        self.sync_activity_timer(cx);
     }
 
     fn download_missing_tools(&mut self, cx: &mut Context<Self>) {
@@ -972,7 +980,7 @@ impl Workspace {
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let _ = sender.send(Message::Checked(kind, generation, model::check(kind)));
+                let _ = sender.try_send(Message::Checked(kind, generation, model::check(kind)));
             })
             .detach();
         cx.notify();
@@ -1006,9 +1014,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = model::download(kind, |bytes| {
-                    let _ = sender.send(Message::DownloadedBytes(kind, generation, bytes));
+                    let _ = sender.try_send(Message::DownloadedBytes(kind, generation, bytes));
                 });
-                let _ = sender.send(Message::Downloaded(kind, generation, result));
+                let _ = sender.try_send(Message::Downloaded(kind, generation, result));
             })
             .detach();
         cx.notify();
@@ -1063,7 +1071,7 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let completed = request.run(&sender);
-                let _ = sender.send(Message::Transcribed(completed));
+                let _ = sender.try_send(Message::Transcribed(completed));
             })
             .detach();
         cx.notify();
@@ -1094,13 +1102,13 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let prepared = import::prepare(&source, &control, |stage| {
-                    let _ = sender.send(Message::Preparing(stage));
+                    let _ = sender.try_send(Message::Preparing(stage));
                 })
                 .and_then(|audio| {
                     let duration = listenfolio_transcription::audio::duration(&audio.path)?;
                     Ok((audio, duration))
                 });
-                let _ = sender.send(Message::MediaPrepared(prepared));
+                let _ = sender.try_send(Message::MediaPrepared(prepared));
             })
             .detach();
         cx.notify();
@@ -1127,9 +1135,9 @@ impl Workspace {
         cx.background_executor()
             .spawn(async move {
                 let result = cuda::enable(|bytes, total| {
-                    let _ = sender.send(Message::CudaDownload(bytes, total));
+                    let _ = sender.try_send(Message::CudaDownload(bytes, total));
                 });
-                let _ = sender.send(Message::CudaChecked(result));
+                let _ = sender.try_send(Message::CudaChecked(result));
             })
             .detach();
         cx.notify();
@@ -1137,6 +1145,62 @@ impl Workspace {
 
     fn log(&self, text: impl AsRef<str>) {
         log::info!(target: "App", "{}", text.as_ref());
+    }
+
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal = true;
+        if self.terminal_task.is_some() {
+            self.update_terminal();
+            cx.notify();
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        diagnostics::set_notifier(Some(tx));
+        self.update_terminal();
+        self.terminal_task = Some(self.spawn_terminal_listener(rx, cx));
+        cx.notify();
+    }
+
+    fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal = false;
+        self.terminal_task = None;
+        diagnostics::set_notifier(None);
+        cx.notify();
+    }
+
+    fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal {
+            self.close_terminal(cx);
+        } else {
+            self.open_terminal(cx);
+        }
+    }
+
+    fn spawn_terminal_listener(
+        &self,
+        rx: async_channel::Receiver<()>,
+        cx: &Context<Self>,
+    ) -> Task<()> {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                let Ok(active) = this.update(cx, |view, cx| {
+                    if !view.terminal {
+                        return false;
+                    }
+                    if view.update_terminal() {
+                        cx.notify();
+                    }
+                    true
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+                executor.timer(TERMINAL_COALESCE_INTERVAL).await;
+            }
+        })
     }
 
     fn update_terminal(&self) -> bool {
@@ -1150,12 +1214,44 @@ impl Workspace {
         true
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
-        let mut changed = false;
-        while let Ok(message) = self.receiver.try_recv() {
-            self.receive(message, cx);
-            changed = true;
+    fn active_tick_interval(&self) -> Option<Duration> {
+        ActivityState {
+            playing: self.playing,
+            waiting_for_video_frame: self.video_decoder.is_some() && self.video_frame.is_none(),
+            recognizing: self
+                .transcribing
+                .as_ref()
+                .is_some_and(|job| matches!(job.phase, TranscriptionPhase::Recognizing)),
         }
+        .tick_interval()
+    }
+
+    fn sync_activity_timer(&mut self, cx: &mut Context<Self>) {
+        let desired = self.active_tick_interval();
+        if desired == self.activity_interval {
+            return;
+        }
+        self.activity_interval = desired;
+        self.activity_task = desired.map(|initial| {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let mut interval = initial;
+                loop {
+                    executor.timer(interval).await;
+                    let Ok(next) = this.update(cx, |view, cx| view.tick_active(cx)) else {
+                        break;
+                    };
+                    match next {
+                        Some(next) => interval = next,
+                        None => break,
+                    }
+                }
+            })
+        });
+    }
+
+    fn tick_active(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        let mut changed = false;
         if self.playing {
             changed |= self.refresh_playhead();
         }
@@ -1165,19 +1261,12 @@ impl Workspace {
             changed |= progress != job.progress;
             job.progress = progress;
         }
-        if self.terminal {
-            changed |= self.update_terminal();
-        }
+        let next = self.active_tick_interval();
+        self.activity_interval = next;
         if changed {
             cx.notify();
         }
-        Duration::from_millis(
-            if self.playing || (self.video_decoder.is_some() && self.video_frame.is_none()) {
-                25
-            } else {
-                120
-            },
-        )
+        next
     }
 
     fn receive(&mut self, message: Message, cx: &mut Context<Self>) {
@@ -1429,6 +1518,7 @@ impl Workspace {
                     && matches!(job.phase, TranscriptionPhase::Recognizing)
                 {
                     job.phase = TranscriptionPhase::LoadingModel;
+                    job.progress = 0;
                 }
             }
             Message::HistoryLoaded(result) => {
@@ -1609,6 +1699,7 @@ impl Workspace {
             self.start_video(start, cx);
         }
         self.refresh_playhead();
+        self.sync_activity_timer(cx);
         cx.notify();
     }
 
@@ -1663,6 +1754,7 @@ impl Workspace {
                 Err(error) => self.video_failed(&error),
             }
         }
+        self.sync_activity_timer(cx);
     }
 
     fn clear_video_frame(&mut self, cx: &mut Context<Self>) {
@@ -1775,7 +1867,7 @@ impl Workspace {
                 } else {
                     Err(anyhow::anyhow!("找不到要修改的單字位置"))
                 };
-                let _ = sender.send(Message::EditStored(result));
+                let _ = sender.try_send(Message::EditStored(result));
             })
             .detach();
         cx.notify();
@@ -1789,7 +1881,7 @@ impl Workspace {
             cx.background_executor()
                 .spawn(async move {
                     let result = saved.rewrite_subtitle(&document).map(Some);
-                    let _ = sender.send(Message::Exported(result));
+                    let _ = sender.try_send(Message::Exported(result));
                 })
                 .detach();
         }
@@ -1834,7 +1926,7 @@ impl Workspace {
                     subtitles::save(path, &document, format, &replace).map(Some)
                 }
                 .await;
-                let _ = sender.send(Message::Exported(result));
+                let _ = sender.try_send(Message::Exported(result));
             })
             .detach();
         cx.notify();
@@ -1934,7 +2026,7 @@ impl Workspace {
                     &history,
                     active.as_ref().map(|(folder, count)| (folder.as_path(), *count)),
                 );
-                let _ = sender.send(Message::AnkiBatchScanned(request_id, summaries));
+                let _ = sender.try_send(Message::AnkiBatchScanned(request_id, summaries));
             })
             .detach();
         cx.notify();
@@ -2092,7 +2184,7 @@ impl Workspace {
                     .map(Some)
                 }
                 .await;
-                let _ = sender.send(Message::AnkiExported(result));
+                let _ = sender.try_send(Message::AnkiExported(result));
             })
             .detach();
         cx.notify();
@@ -2161,6 +2253,25 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActivityState {
+    playing: bool,
+    waiting_for_video_frame: bool,
+    recognizing: bool,
+}
+
+impl ActivityState {
+    fn tick_interval(self) -> Option<Duration> {
+        if self.playing || self.waiting_for_video_frame {
+            Some(MEDIA_TICK_INTERVAL)
+        } else if self.recognizing {
+            Some(TRANSCRIPTION_TICK_INTERVAL)
+        } else {
+            None
+        }
+    }
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -2210,6 +2321,7 @@ fn persist_video_height(height: f32) {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        diagnostics::set_notifier(None);
         self.video_decoder = None;
         if let Some(job) = &self.transcribing {
             job.control.cancel();
@@ -2218,7 +2330,7 @@ impl Drop for Workspace {
 }
 
 #[cfg(test)]
-mod video_height_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -2228,5 +2340,48 @@ mod video_height_tests {
         assert_eq!(parse_video_height("2000"), Some(MAX_VIDEO_HEIGHT));
         assert_eq!(parse_video_height("NaN"), None);
         assert_eq!(parse_video_height("invalid"), None);
+    }
+
+    #[test]
+    fn active_tick_interval_is_none_when_idle_and_selects_active_cadence() {
+        let idle = ActivityState {
+            playing: false,
+            waiting_for_video_frame: false,
+            recognizing: false,
+        };
+        assert_eq!(idle.tick_interval(), None);
+        assert_eq!(
+            ActivityState {
+                recognizing: true,
+                ..idle
+            }
+            .tick_interval(),
+            Some(TRANSCRIPTION_TICK_INTERVAL)
+        );
+        assert_eq!(
+            ActivityState {
+                playing: true,
+                ..idle
+            }
+            .tick_interval(),
+            Some(MEDIA_TICK_INTERVAL)
+        );
+        assert_eq!(
+            ActivityState {
+                waiting_for_video_frame: true,
+                ..idle
+            }
+            .tick_interval(),
+            Some(MEDIA_TICK_INTERVAL)
+        );
+        assert_eq!(
+            ActivityState {
+                playing: true,
+                recognizing: true,
+                ..idle
+            }
+            .tick_interval(),
+            Some(MEDIA_TICK_INTERVAL)
+        );
     }
 }

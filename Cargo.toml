@@ -16,6 +16,7 @@ whisper-rs = { version = "=0.16.0", features = ["log_backend"] }
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
 futures-lite = "2"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }

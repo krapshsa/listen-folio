@@ -1,12 +1,10 @@
 use super::{CompletedTranscription, Message};
 use crate::{cuda, import, model::ModelKind};
+use async_channel::Sender;
 use listenfolio_transcription::transcript::{
     self, DtwPreset, TranscribeJob, Transcript, TranscriptionControl,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, mpsc::Sender},
-};
+use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct TranscriptionRequest {
     pub audio: Arc<import::Audio>,
@@ -40,7 +38,7 @@ impl TranscriptionRequest {
 
     fn recognize(&self, sender: &Sender<Message>) -> anyhow::Result<(Transcript, bool)> {
         let ready = || {
-            let _ = sender.send(Message::TranscriptionStarted);
+            let _ = sender.try_send(Message::TranscriptionStarted);
         };
         let path = &self.audio.path;
         if let Some(worker) = &self.cuda_worker {
@@ -49,7 +47,7 @@ impl TranscriptionRequest {
                 Err(error) if self.control.cancelled() => return Err(error),
                 Err(error) => {
                     self.control.set_progress(0);
-                    let _ = sender.send(Message::CudaFallback(format!("{error:#}")));
+                    let _ = sender.try_send(Message::CudaFallback(format!("{error:#}")));
                 }
             }
         }
