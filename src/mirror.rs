@@ -2,7 +2,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
+    path::Path,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -39,6 +40,43 @@ pub struct VerifiedBoundedDownload<'a> {
     pub byte_limit: u64,
     pub expected_sha256: &'a str,
     pub log_target: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct StreamDownload<'a> {
+    pub url: &'a str,
+    pub known_total: Option<u64>,
+    pub byte_limit: u64,
+    pub expected_sha256: Option<&'a str>,
+    pub read_timeout: Duration,
+}
+
+pub fn http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(USER_AGENT)
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
+        .build()
+}
+
+pub fn sha256_reader(reader: impl Read) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffered = BufReader::with_capacity(1024 * 1024, reader);
+    loop {
+        let bytes = buffered.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes.len();
+        hash.update(bytes);
+        buffered.consume(count);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+    sha256_reader(file).with_context(|| format!("無法讀取 {}", path.display()))
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +291,66 @@ pub fn download_verified_bounded(
     )
 }
 
+/// Streams a single HTTP response (allowing HTTP gzip) into `output`,
+/// enforcing `byte_limit` and optionally verifying the decompressed SHA-256.
+pub fn download_stream(
+    spec: StreamDownload<'_>,
+    output: &mut File,
+    on_progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<u64> {
+    let response = http_agent(DOWNLOAD_CONNECT_TIMEOUT, spec.read_timeout)
+        .get(spec.url)
+        .call()
+        .context("無法連線下載檔案")?;
+    let total = spec.known_total.or_else(|| {
+        response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&size| size > 0)
+    });
+    if let Some(size) = total {
+        ensure!(size <= spec.byte_limit, "遠端檔案大小超出預期上限");
+    }
+    on_progress(0, total);
+
+    let mut reader = response.into_reader();
+    let mut hash = spec.expected_sha256.map(|_| Sha256::new());
+    let mut downloaded = 0u64;
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut last_update = Instant::now();
+
+    loop {
+        let count = reader.read(&mut buffer).context("下載讀取中斷")?;
+        if count == 0 {
+            break;
+        }
+        let next = downloaded
+            .checked_add(count as u64)
+            .ok_or_else(|| anyhow!("下載檔案大小超出預期上限"))?;
+        ensure!(next <= spec.byte_limit, "下載檔案大小超出預期上限");
+        output
+            .write_all(&buffer[..count])
+            .context("無法寫入暫存檔，請確認磁碟空間")?;
+        if let Some(hasher) = &mut hash {
+            hasher.update(&buffer[..count]);
+        }
+        downloaded = next;
+        if last_update.elapsed() >= PROGRESS_INTERVAL {
+            on_progress(downloaded, total);
+            last_update = Instant::now();
+        }
+    }
+    ensure!(downloaded > 0, "下載的檔案為空");
+    if let (Some(expected), Some(hasher)) = (spec.expected_sha256, hash) {
+        ensure!(
+            format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected),
+            "下載檔案 SHA-256 校驗失敗"
+        );
+    }
+    on_progress(downloaded, total.or(Some(downloaded)));
+    Ok(downloaded)
+}
+
 fn download_with_resume(
     request: ResumeRequest<'_>,
     output: &mut File,
@@ -324,11 +422,7 @@ fn prioritize_index(len: usize, winner: usize) -> Vec<usize> {
 
 fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
     let started = Instant::now();
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(PROBE_CONNECT_TIMEOUT)
-        .timeout_read(PROBE_READ_TIMEOUT)
-        .build();
+    let agent = http_agent(PROBE_CONNECT_TIMEOUT, PROBE_READ_TIMEOUT);
     let range = format!("bytes=0-{}", limit.saturating_sub(1));
     let response = agent
         .get(url)
@@ -355,11 +449,7 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
 }
 
 fn download_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout_read(DOWNLOAD_READ_TIMEOUT)
-        .build()
+    http_agent(DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT)
 }
 
 fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<ureq::Response> {

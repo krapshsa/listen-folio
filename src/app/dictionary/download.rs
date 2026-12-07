@@ -1,5 +1,9 @@
 use super::{DictionaryPack, PackProgress, normalize_term, store};
-use crate::{app_dirs, sync_file::SyncFile};
+use crate::{
+    app_dirs,
+    mirror::{self, StreamDownload, VerifiedDownload},
+    sync_file::SyncFile,
+};
 use anyhow::{Context, Result, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
@@ -8,17 +12,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::{BufRead, BufReader, Seek},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-const USER_AGENT: &str = "ListenFolio";
 
 const WORDNET_URL: &str = "https://github.com/globalwordnet/english-wordnet/releases/download/2025-edition/english-wordnet-2025-json.zip";
 const WORDNET_SHA256: &str = "7d749f6e2c39e6970e4997839dcf6e42fd281f3c2fae0171d2192bae8cfa4b51";
 const WORDNET_BYTES: u64 = 9_986_555;
-const WORDNET_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const WORDNET_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 const ECDICT_URL: &str = "https://raw.githubusercontent.com/skywind3000/ECDICT/39cfb9672c0906b63569e0453c2e6abfb9ab182a/ecdict.csv";
@@ -36,12 +37,7 @@ const EJDICT_MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
 const MAX_SENSES_PER_WORD: usize = 6;
 const MAX_WORDNET_SENSES_PER_POS: usize = 3;
-
-struct DownloadSpec<'a> {
-    url: &'a str,
-    known_total: Option<u64>,
-    byte_limit: u64,
-}
+const DICTIONARY_READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 type TermMap = BTreeMap<String, Vec<String>>;
 
@@ -79,17 +75,22 @@ pub(super) fn install(
 fn install_wordnet(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
     log::info!(target: "字典", "正在下載 Open English WordNet：{WORDNET_URL}");
     let mut archive = tempfile::tempfile_in(staging).context("無法建立 WordNet 暫存壓縮檔")?;
-    let spec = DownloadSpec {
-        url: WORDNET_URL,
-        known_total: Some(WORDNET_BYTES),
-        byte_limit: WORDNET_MAX_BYTES,
-    };
-    let digest = stream_download(spec, &mut archive, progress)
-        .context("下載 Open English WordNet 失敗")?;
-    ensure!(
-        digest.eq_ignore_ascii_case(WORDNET_SHA256),
-        "Open English WordNet SHA-256 校驗失敗"
-    );
+    mirror::download_verified_file(
+        VerifiedDownload {
+            url: WORDNET_URL,
+            expected_len: WORDNET_BYTES,
+            expected_sha256: WORDNET_SHA256,
+            log_target: "字典",
+        },
+        &mut archive,
+        &mut |downloaded| {
+            progress(PackProgress::Downloading {
+                downloaded,
+                total: Some(WORDNET_BYTES),
+            });
+        },
+    )
+    .context("下載 Open English WordNet 失敗")?;
     archive.rewind()?;
 
     progress(PackProgress::Indexing);
@@ -101,16 +102,19 @@ fn install_wordnet(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> R
 fn install_ecdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
     log::info!(target: "字典", "正在下載 ECDICT：{ECDICT_URL}");
     let mut csv_file = tempfile::tempfile_in(staging).context("無法建立 ECDICT 暫存檔")?;
-    let spec = DownloadSpec {
-        url: ECDICT_URL,
-        known_total: Some(ECDICT_BYTES),
-        byte_limit: ECDICT_MAX_BYTES,
-    };
-    let digest = stream_download(spec, &mut csv_file, progress).context("下載 ECDICT 失敗")?;
-    ensure!(
-        digest.eq_ignore_ascii_case(ECDICT_SHA256),
-        "ECDICT SHA-256 校驗失敗"
-    );
+    // ECDICT CSV is served gzipped; pass known decompressed length for accurate progress.
+    mirror::download_stream(
+        StreamDownload {
+            url: ECDICT_URL,
+            known_total: Some(ECDICT_BYTES),
+            byte_limit: ECDICT_MAX_BYTES,
+            expected_sha256: Some(ECDICT_SHA256),
+            read_timeout: DICTIONARY_READ_TIMEOUT,
+        },
+        &mut csv_file,
+        &mut |downloaded, total| progress(PackProgress::Downloading { downloaded, total }),
+    )
+    .context("下載 ECDICT 失敗")?;
     csv_file.rewind()?;
 
     progress(PackProgress::Indexing);
@@ -121,81 +125,24 @@ fn install_ecdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Re
 fn install_ejdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
     log::info!(target: "字典", "正在下載 EJDict-hand：{EJDICT_URL}");
     let mut archive = tempfile::tempfile_in(staging).context("無法建立 EJDict 暫存壓縮檔")?;
-    let spec = DownloadSpec {
-        url: EJDICT_URL,
-        known_total: Some(EJDICT_APPROX_BYTES),
-        byte_limit: EJDICT_MAX_BYTES,
-    };
-    stream_download(spec, &mut archive, progress).context("下載 EJDict-hand 失敗")?;
+    mirror::download_stream(
+        StreamDownload {
+            url: EJDICT_URL,
+            known_total: Some(EJDICT_APPROX_BYTES),
+            byte_limit: EJDICT_MAX_BYTES,
+            expected_sha256: None,
+            read_timeout: DICTIONARY_READ_TIMEOUT,
+        },
+        &mut archive,
+        &mut |downloaded, total| progress(PackProgress::Downloading { downloaded, total }),
+    )
+    .context("下載 EJDict-hand 失敗")?;
     archive.rewind()?;
 
     progress(PackProgress::Indexing);
     let entries = futures_lite::future::block_on(index_ejdict_zip(archive))
         .context("解析 EJDict-hand 失敗")?;
     store::write_pack(DictionaryPack::Ejdict, &entries, None)
-}
-
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(45))
-        .build()
-}
-
-fn stream_download(
-    spec: DownloadSpec<'_>,
-    output: &mut File,
-    progress: &mut impl FnMut(PackProgress),
-) -> Result<String> {
-    let response = http_agent()
-        .get(spec.url)
-        .call()
-        .context("無法連線下載詞庫")?;
-    // When HTTP gzip is active (e.g. ECDICT CSV), Content-Length reflects wire bytes while the
-    // reader yields decompressed bytes; prefer our known decompressed byte length when provided.
-    let total = spec.known_total.or_else(|| {
-        response
-            .header("Content-Length")
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|&size| size > 0)
-    });
-    if let Some(size) = total {
-        ensure!(size <= spec.byte_limit, "遠端詞庫大小超出預期上限");
-    }
-    progress(PackProgress::Downloading {
-        downloaded: 0,
-        total,
-    });
-
-    let mut reader = response.into_reader();
-    let mut hash = Sha256::new();
-    let mut downloaded = 0u64;
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut last_update = Instant::now();
-
-    loop {
-        let count = reader.read(&mut buffer).context("詞庫下載讀取中斷")?;
-        if count == 0 {
-            break;
-        }
-        downloaded += count as u64;
-        ensure!(downloaded <= spec.byte_limit, "下載的詞庫大小超出預期上限");
-        output
-            .write_all(&buffer[..count])
-            .context("無法寫入詞庫暫存檔，請確認磁碟空間")?;
-        hash.update(&buffer[..count]);
-        if last_update.elapsed() >= Duration::from_millis(120) {
-            progress(PackProgress::Downloading { downloaded, total });
-            last_update = Instant::now();
-        }
-    }
-    ensure!(downloaded > 0, "下載的詞庫檔案為空");
-    progress(PackProgress::Downloading {
-        downloaded,
-        total: total.or(Some(downloaded)),
-    });
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[derive(Deserialize)]

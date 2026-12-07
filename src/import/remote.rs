@@ -303,10 +303,7 @@ pub(super) fn download_mp3(
 ) -> Result<Audio> {
     let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
     let path = directory.path().join("audio.mp3");
-    let response = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(10))
-        .build()
+    let response = crate::mirror::http_agent(Duration::from_secs(10), Duration::from_secs(10))
         .get(url.as_str())
         .call()
         .map_err(|error| match error {
@@ -343,7 +340,7 @@ pub(super) fn download_mp3(
         }
     }
     on_stage(Preparation::Downloading { downloaded, total });
-    ensure!(file.metadata()?.len() > 0, "MP3 網址回傳空檔案");
+    ensure!(downloaded > 0, "MP3 網址回傳空檔案");
     Ok(Audio {
         path,
         video: None,

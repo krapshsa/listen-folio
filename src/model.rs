@@ -3,10 +3,9 @@ use crate::{
     mirror::{self, MirrorCandidate, VerifiedDownload},
 };
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufRead},
+    io,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -165,18 +164,7 @@ pub fn check(kind: ModelKind) -> Result<Check> {
         return Ok(Check::Invalid);
     }
 
-    let mut hash = Sha256::new();
-    let mut reader = io::BufReader::with_capacity(1024 * 1024, file);
-    loop {
-        let bytes = reader.fill_buf()?;
-        if bytes.is_empty() {
-            break;
-        }
-        let count = bytes.len();
-        hash.update(bytes);
-        reader.consume(count);
-    }
-    if format!("{:x}", hash.finalize()) != kind.sha256() {
+    if mirror::sha256_reader(file)? != kind.sha256() {
         return Ok(Check::Invalid);
     }
     Ok(Check::Verified(path))

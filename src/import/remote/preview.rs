@@ -223,13 +223,17 @@ fn run_yt_dlp_metadata(
         }
         bail!("無法載入影片資訊：{details}");
     }
-    let mut content = String::new();
+    let mut raw = Vec::new();
     File::open(&metadata_path)
         .context("無法讀取預覽資訊")?
-        .take(MAX_METADATA_BYTES)
-        .read_to_string(&mut content)
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut raw)
         .context("無法讀取預覽 JSON")?;
-    Ok(content)
+    ensure!(
+        raw.len() as u64 <= MAX_METADATA_BYTES,
+        "預覽資訊超出預期大小上限"
+    );
+    String::from_utf8(raw).context("預覽 JSON 不是有效的 UTF-8")
 }
 
 fn build_preview_items(
@@ -238,11 +242,16 @@ fn build_preview_items(
     platform: PreviewPlatform,
     control: &TranscriptionControl,
 ) -> Result<Vec<PreviewItem>> {
-    let parent_title = root.title.clone().or_else(|| root.description.clone());
+    let is_playlist = root.entries.as_ref().is_some_and(|list| !list.is_empty());
+    let parent_title = is_playlist
+        .then(|| root.title.clone().or_else(|| root.description.clone()))
+        .flatten();
     let entries = match root.entries {
         Some(entries) if !entries.is_empty() => entries,
         _ => vec![root],
     };
+    let thumbnail_agent =
+        crate::mirror::http_agent(Duration::from_secs(8), Duration::from_secs(10));
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         ensure!(!control.cancelled(), "已取消預覽");
@@ -255,11 +264,12 @@ fn build_preview_items(
         let duration = entry
             .duration
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(Duration::from_secs_f64);
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
         let detected_language = detect_original_language(&entry);
         let subtitles =
             extract_eligible_subtitles(&entry, detected_language.as_deref(), platform);
-        let thumbnail = choose_thumbnail_url(&entry).and_then(|url| fetch_thumbnail(&url));
+        let thumbnail = choose_thumbnail_url(&entry)
+            .and_then(|url| fetch_thumbnail(&thumbnail_agent, &url, control));
         items.push(PreviewItem {
             index: (idx + 1) as u32,
             title,
@@ -470,7 +480,7 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
         .iter()
         .filter_map(|thumb| {
             let url = thumb.url.as_deref()?.trim();
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            if super::parse_http_url(url).is_err() {
                 return None;
             }
             let width = thumb.width.unwrap_or(0);
@@ -491,26 +501,39 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
         info.thumbnail
             .as_deref()
             .map(str::trim)
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .filter(|url| super::parse_http_url(url).is_ok())
             .map(str::to_owned)
     })
 }
 
-fn fetch_thumbnail(url: &str) -> Option<PreviewThumbnail> {
-    let response = ureq::AgentBuilder::new()
-        .user_agent("ListenFolio")
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(10))
-        .build()
-        .get(url)
-        .call()
-        .ok()?;
+fn fetch_thumbnail(
+    agent: &ureq::Agent,
+    url: &str,
+    control: &TranscriptionControl,
+) -> Option<PreviewThumbnail> {
+    if control.cancelled() {
+        return None;
+    }
+    let response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            log::debug!(target: "匯入", "略過縮圖下載（{url}）：{error}");
+            return None;
+        }
+    };
     let mut bytes = Vec::new();
-    response
+    if let Err(error) = response
         .into_reader()
-        .take(MAX_THUMBNAIL_BYTES)
+        .take(MAX_THUMBNAIL_BYTES + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
+    {
+        log::debug!(target: "匯入", "讀取縮圖失敗（{url}）：{error}");
+        return None;
+    }
+    if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+        log::debug!(target: "匯入", "縮圖超出大小上限，已略過（{url}）");
+        return None;
+    }
     let format = detect_thumbnail_format(&bytes)?;
     Some(PreviewThumbnail { format, bytes })
 }

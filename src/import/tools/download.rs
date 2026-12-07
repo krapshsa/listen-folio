@@ -6,7 +6,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sevenz_rust2::{Archive, BlockDecoder, Password};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek},
@@ -14,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-const USER_AGENT: &str = "ListenFolio";
 const YT_DLP_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 const FFMPEG_RELEASE_API: &str =
     "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
@@ -53,14 +51,14 @@ pub(super) fn has_update(tool: Tool, installed: &Path) -> Result<bool> {
     match tool {
         Tool::YtDlp => {
             let remote_sha = fetch_yt_dlp_sha256(&agent)?;
-            let local_sha = sha256_file(installed)?;
+            let local_sha = mirror::sha256_file(installed)?;
             Ok(!local_sha.eq_ignore_ascii_case(&remote_sha))
         }
         Tool::QuickJs => {
             let body = fetch_github_json(&agent, QUICKJS_RELEASE_API)
                 .context("無法取得 QuickJS 最新版本資訊")?;
             let (_, remote_sha) = parse_quickjs_release(&body)?;
-            let local_sha = sha256_file(installed)?;
+            let local_sha = mirror::sha256_file(installed)?;
             Ok(!local_sha.eq_ignore_ascii_case(&remote_sha))
         }
         Tool::Ffmpeg => {
@@ -192,19 +190,11 @@ fn download_ffmpeg(
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build()
+    mirror::http_agent(Duration::from_secs(20), Duration::from_secs(30))
 }
 
 fn update_check_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(12))
-        .build()
+    mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12))
 }
 
 fn fetch_text_with(agent: &ureq::Agent, url: &str) -> Result<String> {
@@ -228,20 +218,6 @@ fn fetch_github_json(agent: &ureq::Agent, url: &str) -> Result<String> {
         .take(512 * 1024)
         .read_to_string(&mut body)?;
     Ok(body)
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        let count = file.read(&mut buffer).context("無法讀取工具檔案")?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn parse_remote_release_version(content: &str) -> Option<&str> {
@@ -500,7 +476,7 @@ mod tests {
         let file = dir.path().join("sample.bin");
         std::fs::write(&file, b"abc").unwrap();
         assert_eq!(
-            sha256_file(&file).unwrap(),
+            mirror::sha256_file(&file).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
