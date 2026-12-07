@@ -1034,6 +1034,7 @@ impl Workspace {
         });
         let request = TranscriptionRequest {
             audio: Arc::clone(audio),
+            model_kind: self.selected_model,
             model_path: model.clone(),
             cuda_worker,
             control,

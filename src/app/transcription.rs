@@ -1,6 +1,8 @@
 use super::{CompletedTranscription, Message};
-use crate::{cuda, import};
-use listenfolio_transcription::transcript::{self, Transcript, TranscriptionControl};
+use crate::{cuda, import, model::ModelKind};
+use listenfolio_transcription::transcript::{
+    self, DtwPreset, TranscribeJob, Transcript, TranscriptionControl,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc::Sender},
@@ -8,6 +10,7 @@ use std::{
 
 pub(super) struct TranscriptionRequest {
     pub audio: Arc<import::Audio>,
+    pub model_kind: ModelKind,
     pub model_path: PathBuf,
     pub cuda_worker: Option<cuda::Worker>,
     pub control: Arc<TranscriptionControl>,
@@ -50,8 +53,21 @@ impl TranscriptionRequest {
                 }
             }
         }
-        let transcript =
-            transcript::transcribe(&self.model_path, path, false, &self.control, ready)?;
+        let dtw_preset = match self.model_kind {
+            ModelKind::Small => DtwPreset::Small,
+            ModelKind::LargeV3Turbo => DtwPreset::LargeV3Turbo,
+            ModelKind::LargeV3 => DtwPreset::LargeV3,
+        };
+        let transcript = transcript::transcribe(
+            TranscribeJob {
+                model: &self.model_path,
+                input: path,
+                use_gpu: false,
+                dtw_preset,
+            },
+            &self.control,
+            ready,
+        )?;
         Ok((transcript, false))
     }
 }

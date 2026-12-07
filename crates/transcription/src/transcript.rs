@@ -104,26 +104,62 @@ unsafe extern "C" fn abort_callback(data: *mut c_void) -> bool {
     unsafe { &*data.cast::<TranscriptionControl>() }.cancelled()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtwPreset {
+    Small,
+    LargeV3Turbo,
+    LargeV3,
+}
+
+impl DtwPreset {
+    pub fn from_model_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase);
+        match name.as_deref() {
+            Some(name) if name.contains("small") => Self::Small,
+            Some(name) if name.contains("large-v3-turbo") || name.contains("turbo") => {
+                Self::LargeV3Turbo
+            }
+            _ => Self::LargeV3,
+        }
+    }
+
+    fn into_whisper(self) -> DtwModelPreset {
+        match self {
+            Self::Small => DtwModelPreset::Small,
+            Self::LargeV3Turbo => DtwModelPreset::LargeV3Turbo,
+            Self::LargeV3 => DtwModelPreset::LargeV3,
+        }
+    }
+}
+
+pub struct TranscribeJob<'a> {
+    pub model: &'a Path,
+    pub input: &'a Path,
+    pub use_gpu: bool,
+    pub dtw_preset: DtwPreset,
+}
+
 pub fn transcribe(
-    model: &Path,
-    input: &Path,
-    use_gpu: bool,
+    job: TranscribeJob<'_>,
     control: &TranscriptionControl,
     on_ready: impl FnOnce(),
 ) -> Result<Transcript> {
-    let samples = audio::read_for_whisper(input, || control.cancelled())?;
+    let samples = audio::read_for_whisper(job.input, || control.cancelled())?;
     let duration = Duration::from_secs_f64(samples.len() as f64 / audio::WHISPER_RATE as f64);
 
     let mut options = WhisperContextParameters::new();
-    options.use_gpu(use_gpu);
+    options.use_gpu(job.use_gpu);
     options.dtw_parameters(DtwParameters {
         mode: DtwMode::ModelPreset {
-            model_preset: DtwModelPreset::LargeV3,
+            model_preset: job.dtw_preset.into_whisper(),
         },
         ..Default::default()
     });
     let context =
-        WhisperContext::new_with_params(model, options).context("無法載入 Whisper 模型")?;
+        WhisperContext::new_with_params(job.model, options).context("無法載入 Whisper 模型")?;
     ensure!(!control.cancelled(), "轉錄已停止");
     let mut state = context.create_state().context("無法初始化 Whisper")?;
     let threads = std::thread::available_parallelism()
@@ -303,5 +339,25 @@ mod tests {
             control.cancel();
             assert!(abort_callback(data));
         }
+    }
+
+    #[test]
+    fn infers_dtw_preset_from_model_filename() {
+        assert_eq!(
+            DtwPreset::from_model_path(Path::new("models/ggml-small.bin")),
+            DtwPreset::Small
+        );
+        assert_eq!(
+            DtwPreset::from_model_path(Path::new("models/GGML-LARGE-V3-TURBO.BIN")),
+            DtwPreset::LargeV3Turbo
+        );
+        assert_eq!(
+            DtwPreset::from_model_path(Path::new("models/ggml-large-v3.bin")),
+            DtwPreset::LargeV3
+        );
+        assert_eq!(
+            DtwPreset::from_model_path(Path::new("custom.bin")),
+            DtwPreset::LargeV3
+        );
     }
 }

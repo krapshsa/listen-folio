@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::{
-    transcript::{TranscriptionControl, transcribe},
+    transcript::{DtwPreset, TranscribeJob, TranscriptionControl, transcribe},
     worker_protocol::{CUDA_VERSION, Event, PROBE_ARGUMENT},
 };
 use std::{
@@ -75,9 +75,19 @@ fn run() -> Result<()> {
                 thread::sleep(Duration::from_millis(100));
             }
         });
-        let result = transcribe(Path::new(model), Path::new(input), true, &control, || {
-            ready.store(true, Ordering::Relaxed);
-        });
+        let model_path = Path::new(model);
+        let result = transcribe(
+            TranscribeJob {
+                model: model_path,
+                input: Path::new(input),
+                use_gpu: true,
+                dtw_preset: DtwPreset::from_model_path(model_path),
+            },
+            &control,
+            || {
+                ready.store(true, Ordering::Relaxed);
+            },
+        );
         finished.store(true, Ordering::Relaxed);
         result
     })?;
