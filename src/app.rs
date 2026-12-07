@@ -93,6 +93,7 @@ struct Transcription {
     control: Arc<TranscriptionControl>,
     phase: TranscriptionPhase,
     progress: u8,
+    using_gpu: bool,
 }
 
 enum TranscriptionPhase {
@@ -324,6 +325,7 @@ pub struct Workspace {
     transcribing: Option<Transcription>,
     stopped: bool,
     cuda: Cuda,
+    gpu_notice_dismissed: bool,
     terminal: bool,
     terminal_list: ListState,
     error: Option<Text>,
@@ -598,6 +600,7 @@ impl Workspace {
             transcribing: None,
             stopped: false,
             cuda,
+            gpu_notice_dismissed: false,
             terminal: false,
             terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
             error: None,
@@ -1045,17 +1048,18 @@ impl Workspace {
         self.error = None;
         self.stopped = false;
         let control = Arc::new(TranscriptionControl::default());
-        self.transcribing = Some(Transcription {
-            control: Arc::clone(&control),
-            phase: TranscriptionPhase::LoadingModel,
-            progress: 0,
-        });
-
         let cuda_worker = match &self.cuda {
             Cuda::Ready(path) => Some(path.clone()),
             _ => None,
         };
-        self.log(if cuda_worker.is_some() {
+        let using_gpu = cuda_worker.is_some();
+        self.transcribing = Some(Transcription {
+            control: Arc::clone(&control),
+            phase: TranscriptionPhase::LoadingModel,
+            progress: 0,
+            using_gpu,
+        });
+        self.log(if using_gpu {
             "準備使用 CUDA 轉錄。"
         } else {
             "準備使用 CPU 轉錄。"
@@ -1097,6 +1101,7 @@ impl Workspace {
                 },
             }),
             progress: 0,
+            using_gpu: matches!(self.cuda, Cuda::Ready(_)),
         });
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1120,6 +1125,27 @@ impl Workspace {
             self.log("已要求停止轉錄。");
             cx.notify();
         }
+    }
+
+    fn cuda_eligible(&self) -> bool {
+        self.hardware.nvidia_gpu.is_some() && cuda::available()
+    }
+
+    fn cuda_needs_attention(&self) -> bool {
+        matches!(self.cuda, Cuda::Failed(_))
+            || (self.cuda_eligible() && matches!(self.cuda, Cuda::Off))
+    }
+
+    fn nvidia_gpu_name(&self) -> &str {
+        self.hardware
+            .nvidia_gpu
+            .as_ref()
+            .map_or("NVIDIA GPU", |gpu| gpu.name.as_str())
+    }
+
+    fn dismiss_gpu_notice(&mut self, cx: &mut Context<Self>) {
+        self.gpu_notice_dismissed = true;
+        cx.notify();
     }
 
     fn enable_cuda(&mut self, cx: &mut Context<Self>) {
@@ -1506,6 +1532,7 @@ impl Workspace {
             }
             Message::CudaChecked(Err(error)) => {
                 self.cuda = Cuda::Failed(CudaFailure::Setup);
+                self.gpu_notice_dismissed = false;
                 log::warn!(target: "CUDA", "加速無法使用，改用 CPU：{error:#}");
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
@@ -1513,12 +1540,14 @@ impl Workspace {
             }
             Message::CudaFallback(error) => {
                 self.cuda = Cuda::Failed(CudaFailure::Transcription);
+                self.gpu_notice_dismissed = false;
                 log::warn!(target: "CUDA", "轉錄失敗，改用 CPU：{error}");
-                if let Some(job) = &mut self.transcribing
-                    && matches!(job.phase, TranscriptionPhase::Recognizing)
-                {
-                    job.phase = TranscriptionPhase::LoadingModel;
-                    job.progress = 0;
+                if let Some(job) = &mut self.transcribing {
+                    job.using_gpu = false;
+                    if matches!(job.phase, TranscriptionPhase::Recognizing) {
+                        job.phase = TranscriptionPhase::LoadingModel;
+                        job.progress = 0;
+                    }
                 }
             }
             Message::HistoryLoaded(result) => {

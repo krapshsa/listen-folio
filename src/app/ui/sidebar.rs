@@ -251,7 +251,7 @@ impl Workspace {
     fn settings_trigger(
         &self,
         trigger: Trigger,
-        (summary, tone): (&'static str, Tone),
+        (summary, tone): (SharedString, Tone),
         metrics: FooterMetrics,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -407,7 +407,7 @@ fn footer_row(id: &'static str, palette: Palette, metrics: FooterMetrics) -> Sta
 }
 
 fn status_badge(
-    summary: &'static str,
+    summary: SharedString,
     tone: Tone,
     palette: Palette,
     metrics: FooterMetrics,

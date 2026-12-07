@@ -1,14 +1,13 @@
 use super::{SettingsTab, Trigger, sidebar_width};
 use crate::{
-    app::{Cuda, Model, Workspace, theme::Theme},
+    app::{Model, Workspace, theme::Theme},
     app::ui::text_tooltip,
-    cuda,
     i18n::Text,
     import::ToolStatus,
 };
 use gpui::{prelude::*, *};
 
-pub(super) const COUNT: usize = 4;
+pub(super) const COUNT: usize = 3;
 
 const ARROW_WIDTH: f32 = 11.;
 const ARROW_OVERLAP: f32 = 2.;
@@ -21,7 +20,6 @@ pub(super) enum SetupCallout {
     ModelAndTools,
     Model,
     Tools,
-    Acceleration,
 }
 
 impl SetupCallout {
@@ -32,14 +30,12 @@ impl SetupCallout {
     fn trigger(self) -> Trigger {
         match self {
             Self::ModelAndTools | Self::Model | Self::Tools => Trigger::Environment,
-            Self::Acceleration => Trigger::Acceleration,
         }
     }
 
     fn target_tab(self) -> SettingsTab {
         match self {
             Self::ModelAndTools | Self::Model | Self::Tools => SettingsTab::Environment,
-            Self::Acceleration => SettingsTab::Acceleration,
         }
     }
 }
@@ -162,13 +158,7 @@ impl Workspace {
         {
             return None;
         }
-        let cuda_eligible = self.hardware.nvidia_gpu.is_some() && cuda::available();
-        let callout = resolve_setup_callout(
-            &self.model,
-            &self.import_tools,
-            cuda_eligible,
-            matches!(self.cuda, Cuda::Off | Cuda::Failed(_)),
-        )?;
+        let callout = resolve_setup_callout(&self.model, &self.import_tools)?;
         (!self.sidebar_status.dismissed_callouts[callout.index()]).then_some(callout)
     }
 
@@ -177,16 +167,6 @@ impl Workspace {
             SetupCallout::ModelAndTools => self.locale.text(Text::SetupNoticeModelAndTools).into(),
             SetupCallout::Model => self.locale.text(Text::SetupNoticeModel).into(),
             SetupCallout::Tools => self.locale.text(Text::SetupNoticeTools).into(),
-            SetupCallout::Acceleration => {
-                let gpu_name = self
-                    .hardware
-                    .nvidia_gpu
-                    .as_ref()
-                    .map_or("NVIDIA GPU", |gpu| gpu.name.as_str());
-                self.locale
-                    .with_value(Text::GpuAccelerationHint, gpu_name)
-                    .into()
-            }
         }
     }
 
@@ -196,12 +176,7 @@ impl Workspace {
     }
 }
 
-fn resolve_setup_callout(
-    model: &Model,
-    tools: &[ToolStatus],
-    cuda_eligible: bool,
-    cuda_needs_setup: bool,
-) -> Option<SetupCallout> {
+fn resolve_setup_callout(model: &Model, tools: &[ToolStatus]) -> Option<SetupCallout> {
     if matches!(model, Model::Checking | Model::Downloading(_))
         || tools.contains(&ToolStatus::Checking)
     {
@@ -216,12 +191,11 @@ fn resolve_setup_callout(
                 ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
             )
         });
-    match (needs_model, needs_tools, cuda_eligible && cuda_needs_setup) {
-        (true, true, _) => Some(SetupCallout::ModelAndTools),
-        (true, false, _) => Some(SetupCallout::Model),
-        (false, true, _) => Some(SetupCallout::Tools),
-        (false, false, true) => Some(SetupCallout::Acceleration),
-        (false, false, false) => None,
+    match (needs_model, needs_tools) {
+        (true, true) => Some(SetupCallout::ModelAndTools),
+        (true, false) => Some(SetupCallout::Model),
+        (false, true) => Some(SetupCallout::Tools),
+        (false, false) => None,
     }
 }
 
@@ -267,35 +241,33 @@ mod tests {
     #[test]
     fn hides_callout_while_initial_checks_or_model_download_run() {
         assert_eq!(
-            resolve_setup_callout(&Model::Checking, &[ToolStatus::Missing], false, false),
+            resolve_setup_callout(&Model::Checking, &[ToolStatus::Missing]),
             None
         );
         assert_eq!(
-            resolve_setup_callout(&Model::Missing, &[ToolStatus::Checking], false, false),
+            resolve_setup_callout(&Model::Missing, &[ToolStatus::Checking]),
             None
         );
         assert_eq!(
-            resolve_setup_callout(&Model::Downloading(1024), &[ToolStatus::Missing], false, false),
+            resolve_setup_callout(&Model::Downloading(1024), &[ToolStatus::Missing]),
             None
         );
     }
 
     #[test]
-    fn prioritizes_model_and_tools_before_acceleration() {
+    fn prioritizes_model_and_tools_setup() {
         assert_eq!(
-            resolve_setup_callout(&Model::Missing, &[ToolStatus::Missing], true, true),
+            resolve_setup_callout(&Model::Missing, &[ToolStatus::Missing]),
             Some(SetupCallout::ModelAndTools)
         );
         assert_eq!(
-            resolve_setup_callout(&Model::Missing, &[ToolStatus::Ready], true, true),
+            resolve_setup_callout(&Model::Missing, &[ToolStatus::Ready]),
             Some(SetupCallout::Model)
         );
         assert_eq!(
             resolve_setup_callout(
                 &Model::Ready(Default::default()),
                 &[ToolStatus::Ready, ToolStatus::Missing, ToolStatus::Ready],
-                true,
-                true,
             ),
             Some(SetupCallout::Tools)
         );
@@ -303,10 +275,8 @@ mod tests {
             resolve_setup_callout(
                 &Model::Ready(Default::default()),
                 &[ToolStatus::Ready, ToolStatus::Ready, ToolStatus::Ready],
-                true,
-                true,
             ),
-            Some(SetupCallout::Acceleration)
+            None
         );
     }
 
@@ -320,8 +290,6 @@ mod tests {
                     ToolStatus::UpdateAvailable,
                     ToolStatus::Ready,
                 ],
-                false,
-                false,
             ),
             None
         );
@@ -337,8 +305,6 @@ mod tests {
                     ToolStatus::Missing,
                     ToolStatus::Ready,
                 ],
-                false,
-                false,
             ),
             None
         );

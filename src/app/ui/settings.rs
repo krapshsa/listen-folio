@@ -259,10 +259,13 @@ impl Workspace {
                     Tone::Neutral
                 }
             }
-            SettingsTab::Acceleration => match self.cuda {
-                Cuda::Failed(_) => Tone::Attention,
-                _ => Tone::Neutral,
-            },
+            SettingsTab::Acceleration => {
+                if self.cuda_needs_attention() {
+                    Tone::Attention
+                } else {
+                    Tone::Neutral
+                }
+            }
         }
     }
 
