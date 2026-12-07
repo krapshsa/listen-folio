@@ -575,7 +575,7 @@ impl Workspace {
     pub(super) fn word_copy_bubble(&self, window: &Window) -> Option<impl IntoElement> {
         let bubble = self.word_copy_bubble?;
         let layout = copy_bubble_layout(bubble.anchor, window.viewport_size());
-        let pill = copy_bubble_pill(self.theme.palette(), self.locale.text(Text::Copied))
+        let pill = copy_bubble_pill(self.palette(), self.locale.text(Text::Copied))
             .with_animation(
                 ("word-copy-bubble", bubble.id),
                 Animation::new(COPY_BUBBLE_DURATION),
@@ -650,7 +650,8 @@ impl Workspace {
         pointer: Point<Pixels>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
+        let darkness = self.theme_darkness();
         let hovered = radial.hit(pointer);
         let selected = radial.preview.unwrap_or(hovered);
         let selected = if self.word_action_available(radial.target.word, selected) {
@@ -666,9 +667,9 @@ impl Workspace {
             .bg(Hsla::from(rgb(palette.surface)).opacity(0.97))
             .border_1()
             .border_color(Hsla::from(rgb(palette.outline)).opacity(0.85))
-            .shadow(self.theme.radial_shadows())
+            .shadow(Theme::radial_shadows_for_darkness(darkness))
             .block_mouse_except_scroll()
-            .child(radial_chrome(palette, self.theme, radial.geometry, selected))
+            .child(radial_chrome(palette, darkness, radial.geometry, selected))
             .when(radial.preview.is_none(), |disk| {
                 self.interactive_word_radial(disk, radial, hovered, cx)
             })
@@ -745,7 +746,7 @@ impl Workspace {
         selected: WordDirection,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let style = radial.geometry.style;
         let state = CommandState::from_flags(
             self.word_action_available(radial.target.word, direction),
@@ -835,11 +836,10 @@ struct RadialHighlight {
     accent: Hsla,
 }
 
-fn radial_highlight(palette: Palette, theme: Theme) -> RadialHighlight {
-    let (fill_opacity, border_opacity) = match theme {
-        Theme::Light => (0.11, 0.30),
-        Theme::Dark => (0.17, 0.38),
-    };
+fn radial_highlight(palette: Palette, darkness: f32) -> RadialHighlight {
+    let t = darkness.clamp(0., 1.);
+    let fill_opacity = 0.11 + (0.17 - 0.11) * t;
+    let border_opacity = 0.30 + (0.38 - 0.30) * t;
     let blue: Hsla = rgb(palette.vocabulary_number).into();
     RadialHighlight {
         fill: blue.opacity(fill_opacity),
@@ -865,7 +865,7 @@ fn radial_hover_events(radial: WordRadial, hovered: WordDirection) -> impl IntoE
 
 fn radial_chrome(
     palette: Palette,
-    theme: Theme,
+    darkness: f32,
     geometry: RadialGeometry,
     selected: WordDirection,
 ) -> impl IntoElement {
@@ -873,7 +873,7 @@ fn radial_chrome(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let center = bounds.center();
-            let highlight = radial_highlight(palette, theme);
+            let highlight = radial_highlight(palette, darkness);
             let active_angle = selected.center_angle();
             geometry.paint_dividers(window, center, palette);
             if let Some(angle) = active_angle {

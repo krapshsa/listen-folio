@@ -93,8 +93,12 @@ fn format_suffix(tokens: &[&str]) -> String {
     parts.join(" ")
 }
 
-pub(super) fn gpu_showcase_card(gpu_name: &str, cuda_active: bool, theme: Theme) -> Div {
-    let palette = theme.palette();
+pub(super) fn gpu_showcase_card(
+    gpu_name: &str,
+    cuda_active: bool,
+    palette: Palette,
+    theme: Theme,
+) -> Div {
     let badge = GpuBadge::from_name(gpu_name);
     let accent = if cuda_active {
         rgb(palette.ready)

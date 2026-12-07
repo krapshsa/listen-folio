@@ -51,7 +51,7 @@ impl Workspace {
             _ => return None,
         };
         Some(
-            outline_button(self.theme.palette(), id, label)
+            outline_button(self.palette(), id, label)
                 .on_click(cx.listener(|view, _, _, cx| view.download_model(cx))),
         )
     }
@@ -75,7 +75,7 @@ impl Workspace {
         };
         let enabled = !status.is_ready() || self.transcribing.is_none();
         Some(
-            outline_button(self.theme.palette(), id, self.locale.text(label))
+            outline_button(self.palette(), id, self.locale.text(label))
                 .tab_stop(enabled)
                 .when(enabled, |button| {
                     button.on_click(cx.listener(move |view, _, _, cx| view.download_tool(tool, cx)))
@@ -85,7 +85,7 @@ impl Workspace {
     }
 
     pub(in crate::app::ui) fn model_details(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let (status, tone, progress) = self.model_status();
         let cuda_ready = matches!(self.cuda, Cuda::Ready(_));
         let slow = self.hardware.may_be_slow(self.selected_model, cuda_ready);
@@ -138,7 +138,7 @@ impl Workspace {
     }
 
     fn settings_model_picker(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let can_switch = self.transcribing.is_none() && !matches!(self.model, Model::Downloading(_));
         let recommended = self.hardware.recommended_model(cuda::available());
         div()
@@ -225,7 +225,7 @@ impl Workspace {
     }
 
     pub(in crate::app::ui) fn tool_details(&self, tool: Tool, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let status = self.import_tools[tool as usize];
         let (label, tone, progress) = tool_progress_status(self.locale, status);
         let description = match (tool, status) {
@@ -301,7 +301,7 @@ impl Workspace {
     }
 
     pub(in crate::app::ui) fn acceleration_details(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let processor = match self.cuda {
             Cuda::Ready(_) => Some("NVIDIA GPU"),
             Cuda::Off | Cuda::Failed(_) => Some("CPU"),
@@ -475,7 +475,7 @@ impl Workspace {
     }
 
     fn cuda_failure_notice(&self, cx: &Context<Self>) -> Option<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let explanation = match self.cuda {
             Cuda::Failed(CudaFailure::Setup) => Text::CpuAfterSetupFailed,
             Cuda::Failed(CudaFailure::Transcription) => Text::CpuAfterRunFailed,
@@ -513,7 +513,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let label = self.cuda_install_label()?;
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let control = button(palette, id, self.locale.text(label), true)
             .cursor_default()
             .tab_index(0)
@@ -527,7 +527,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let label = self.cuda_install_label()?;
-        let control = outline_button(self.theme.palette(), id, self.locale.text(label));
+        let control = outline_button(self.palette(), id, self.locale.text(label));
         Some(self.wire_cuda_install_button(control, cx))
     }
 

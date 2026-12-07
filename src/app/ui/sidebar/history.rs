@@ -25,7 +25,7 @@ impl Workspace {
     }
 
     fn history_section(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let status = self
             .history_open_error
             .or(self.history_load_error)
@@ -80,7 +80,7 @@ impl Workspace {
     }
 
     fn new_transcript_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let enabled = self.can_switch_history();
         let active = self.shows_import_page() && self.opening_history.is_none();
         button(
@@ -113,7 +113,7 @@ impl Workspace {
     }
 
     fn history_row(&self, entry: &Entry, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let selected = self.is_highlighted_history(&entry.folder);
         let interactive = self.can_switch_history();
         let can_manage = self.can_show_history_actions();
@@ -158,7 +158,7 @@ impl Workspace {
     }
 
     fn history_row_content(&self, entry: &Entry) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let opening = self.is_showing_opening_status(&entry.folder);
         let summary = if opening {
             self.locale.text(Text::Opening).to_owned()
@@ -192,7 +192,7 @@ impl Workspace {
     }
 
     fn history_more_button(&self, entry: &Entry, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let label = SharedString::from(self.locale.with_value(Text::MoreActionsFor, entry.title()));
         let open = self.history_menu_open_for(entry);
         let entry = entry.clone();
@@ -236,7 +236,7 @@ impl Workspace {
         menu: &HistoryMenu,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div().absolute().child(deferred(
             anchored()
                 .position(menu.position)
@@ -307,7 +307,7 @@ impl Workspace {
         let Some(HistoryDeletion::Confirming(target)) = &self.history_deletion else {
             return None;
         };
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let title = self
             .locale
             .with_value(Text::DeleteTitle, target.entry.title());
@@ -422,7 +422,7 @@ impl Workspace {
     }
 
     fn history_rename_form(&self, rename: &HistoryRename, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .id("history-rename-form")
             .mb_2()
@@ -465,7 +465,7 @@ impl Workspace {
     }
 
     fn history_rename_actions(&self, state: &RenameState, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let saving = matches!(state, RenameState::Saving);
         div()
             .mt_2()

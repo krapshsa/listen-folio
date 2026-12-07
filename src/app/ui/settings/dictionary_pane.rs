@@ -19,7 +19,7 @@ use gpui::{prelude::*, *};
 
 impl Workspace {
     pub(super) fn dictionary_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -57,7 +57,7 @@ impl Workspace {
     }
 
     fn dictionary_language_picker(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -80,7 +80,7 @@ impl Workspace {
         language: DictionaryLanguage,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let selected = self.dictionary_language == language;
         let id = SharedString::from(format!("settings-dict-lang-{}", language.id()));
         option_card_base(palette, id, selected)
@@ -111,7 +111,7 @@ impl Workspace {
     }
 
     fn dictionary_pack_row(&self, pack: DictionaryPack, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let status = self.dictionary_packs[pack as usize];
         let (label, tone, progress) = pack_progress_status(self.locale, status);
         let header_status = progress.is_none().then_some(label.as_str());
@@ -209,7 +209,7 @@ impl Workspace {
         status: PackStatus,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         match status {
             PackStatus::Missing | PackStatus::Failed => {
                 let id = SharedString::from(format!("settings-download-dict-{}", pack.id()));

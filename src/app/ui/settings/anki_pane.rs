@@ -19,7 +19,7 @@ use gpui::{prelude::*, *};
 
 impl Workspace {
     pub(super) fn anki_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let is_default = self.anki_settings == AnkiSettings::default();
         let preview_card = self.anki_preview_card();
 

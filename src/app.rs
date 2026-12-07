@@ -16,7 +16,11 @@ use listenfolio_transcription::{
     audio::Player,
     transcript::{Transcript, TranscriptionControl},
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use subtitles::{ExportFormat, SavedExport};
 use transcription::TranscriptionRequest;
 
@@ -312,6 +316,7 @@ pub struct Workspace {
     sidebar_status: ui::SidebarStatus,
     source: Option<import::Source>,
     theme: theme::Theme,
+    theme_animator: theme::ThemeAnimator,
     locale: Locale,
     language_save_failed: bool,
     radial_style: ui::RadialStyle,
@@ -585,6 +590,7 @@ impl Workspace {
             sidebar_status: ui::SidebarStatus::new(cx),
             source: None,
             theme,
+            theme_animator: theme::ThemeAnimator::new(theme),
             locale,
             language_save_failed: false,
             radial_style,
@@ -676,6 +682,64 @@ impl Workspace {
             activity_interval: None,
             activity_task: None,
             terminal_task: None,
+        }
+    }
+
+    fn palette(&self) -> theme::Palette {
+        self.theme_animator.palette()
+    }
+
+    fn theme_darkness(&self) -> f32 {
+        self.theme_animator.darkness()
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggle();
+        if let Err(error) = self.theme.save() {
+            self.log(format!("無法儲存主題偏好：{error}"));
+        }
+        if theme::animations_enabled() {
+            self.theme_animator.transition_to(self.theme, Instant::now());
+        } else {
+            self.theme_animator.snap(self.theme);
+        }
+        self.sync_input_palettes(self.theme_animator.palette(), cx);
+        cx.notify();
+        if self.theme_animator.is_animating() {
+            self.schedule_theme_frame(window, cx);
+        }
+    }
+
+    fn advance_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_animator.clear_frame_scheduled();
+        self.theme_animator.advance(Instant::now());
+        self.sync_input_palettes(self.theme_animator.palette(), cx);
+        cx.notify();
+        if self.theme_animator.is_animating() {
+            self.schedule_theme_frame(window, cx);
+        }
+    }
+
+    fn schedule_theme_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_animator.is_frame_scheduled() {
+            return;
+        }
+        self.theme_animator.mark_frame_scheduled();
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |view, cx| view.advance_theme_transition(window, cx));
+        });
+    }
+
+    fn sync_input_palettes(&self, palette: theme::Palette, cx: &mut Context<Self>) {
+        for input in [
+            &self.url_input,
+            &self.preview_title_input,
+            &self.word_input,
+            &self.rename_input,
+            &self.anki_deck_input,
+        ] {
+            input.update(cx, |input, cx| input.set_palette(palette, cx));
         }
     }
 

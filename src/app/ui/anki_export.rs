@@ -92,7 +92,7 @@ struct ExportSelection {
 impl Workspace {
     pub(super) fn anki_export_modal(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let modal = self.anki_export_modal.as_ref()?;
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let has_current = self.transcript.is_some() && !self.shows_import_page();
         let current_cards = if has_current { self.vocabulary.len() } else { 0 };
         let unsaved_current_cards = if has_current && self.active_entry.is_none() {

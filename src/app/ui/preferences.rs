@@ -69,7 +69,7 @@ impl RadialStyle {
 
 impl Workspace {
     pub(super) fn language_settings_picker(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -84,7 +84,7 @@ impl Workspace {
     }
 
     pub(super) fn radial_style_settings_picker(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -103,7 +103,7 @@ impl Workspace {
     }
 
     fn language_option(&self, locale: Locale, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let selected = self.locale == locale;
         let id = SharedString::from(format!("settings-language-{}", locale.tag()));
         option_card_base(palette, id, selected)
@@ -120,7 +120,7 @@ impl Workspace {
     }
 
     fn radial_style_option(&self, style: RadialStyle, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let selected = self.radial_style == style;
         let id = SharedString::from(format!("settings-radial-style-{}", style.id()));
         option_card_base(palette, id, selected)

@@ -16,7 +16,7 @@ use gpui::{prelude::*, *};
 
 impl Workspace {
     pub(super) fn settings_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         toolbar_icon_button(palette, "open-settings", self.locale.text(Text::OpenSettings))
             .track_focus(&self.settings_button_focus)
             .tab_index(0)
@@ -33,7 +33,7 @@ impl Workspace {
 
     pub(super) fn settings_modal(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let active_tab = self.sidebar_status.active_tab()?;
-        let palette = self.theme.palette();
+        let palette = self.palette();
         Some(
             div()
                 .id("settings-backdrop")
@@ -270,7 +270,7 @@ impl Workspace {
     }
 
     fn general_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -311,7 +311,7 @@ impl Workspace {
     }
 
     fn model_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex()
             .flex_col()
@@ -325,7 +325,7 @@ impl Workspace {
     }
 
     fn tools_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let has_missing = self.import_tools.iter().any(|status| {
             matches!(
                 status,
@@ -375,7 +375,7 @@ impl Workspace {
     }
 
     fn acceleration_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let cuda_active = matches!(self.cuda, Cuda::Ready(_));
         let subtitle = match &self.hardware.nvidia_gpu {
             Some(gpu) if cuda_active => self
@@ -397,6 +397,7 @@ impl Workspace {
                 pane.child(gpu_card::gpu_showcase_card(
                     &gpu.name,
                     cuda_active,
+                    palette,
                     self.theme,
                 ))
             })

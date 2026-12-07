@@ -193,7 +193,7 @@ impl Tone {
 
 impl Workspace {
     pub(super) fn sidebar(&self, compact: bool, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .id("workspace-sidebar")
             .tab_group()
@@ -213,7 +213,7 @@ impl Workspace {
     }
 
     fn sidebar_status_controls(&self, metrics: FooterMetrics, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .w_full()
             .flex_shrink_0()
@@ -255,7 +255,7 @@ impl Workspace {
         metrics: FooterMetrics,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let title = self.locale.text(trigger.title());
         let tooltip = SharedString::from(format!("{title} · {summary}"));
         let id = match trigger {
@@ -334,7 +334,7 @@ impl Workspace {
     }
 
     fn terminal_toggle(&self, metrics: FooterMetrics, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let active = self.terminal;
         let text_color = rgb(if active { palette.ink } else { palette.muted });
         footer_row("terminal-toggle", palette, metrics)
@@ -356,7 +356,7 @@ impl Workspace {
     }
 
     pub(in crate::app::ui) fn recheck_tools_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let checking = self.import_tools.contains(&ToolStatus::Checking);
         let disabled = checking || self.import_tools.iter().all(|status| status.is_busy());
         let label = if checking {

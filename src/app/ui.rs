@@ -41,7 +41,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let show_import = self.shows_import_page();
         let show_vocabulary = self.vocabulary_open && !show_import;
         let compact = show_vocabulary && window.viewport_size().width < px(1030.);
@@ -150,7 +150,7 @@ impl Render for Workspace {
 
 impl Workspace {
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .h(px(44.))
             .flex_shrink_0()
@@ -182,22 +182,14 @@ impl Workspace {
                     }),
             )
             .child(
-                theme_button(self.theme, self.locale).on_click(cx.listener(|view, _, _, cx| {
-                    view.theme = view.theme.toggle();
-                    if let Err(error) = view.theme.save() {
-                        view.log(format!("無法儲存主題偏好：{error}"));
-                    }
-                    view.url_input
-                        .update(cx, |input, cx| input.set_palette(view.theme.palette(), cx));
-                    view.preview_title_input
-                        .update(cx, |input, cx| input.set_palette(view.theme.palette(), cx));
-                    view.word_input
-                        .update(cx, |input, cx| input.set_palette(view.theme.palette(), cx));
-                    view.rename_input
-                        .update(cx, |input, cx| input.set_palette(view.theme.palette(), cx));
-                    view.anki_deck_input
-                        .update(cx, |input, cx| input.set_palette(view.theme.palette(), cx));
-                    cx.notify();
+                theme_button(
+                    palette,
+                    self.theme,
+                    self.theme_animator.icon_angle(),
+                    self.locale,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_theme(window, cx);
                 })),
             )
             .child(self.vocabulary_toggle(cx))
@@ -208,7 +200,7 @@ impl Workspace {
     }
 
     fn terminal_panel(&self) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let log_file = diagnostics::path();
         div()
             .h(px(194.))
@@ -435,8 +427,7 @@ fn toolbar_icon_button(palette: Palette, id: &'static str, label: &'static str) 
         .tooltip(move |_, cx| text_tooltip(label.into(), palette, cx))
 }
 
-fn theme_button(theme: Theme, locale: Locale) -> Stateful<Div> {
-    let palette = theme.palette();
+fn theme_button(palette: Palette, theme: Theme, angle: f32, locale: Locale) -> Stateful<Div> {
     let label = match theme {
         Theme::Light => locale.text(Text::DarkTheme),
         Theme::Dark => locale.text(Text::LightTheme),
@@ -444,7 +435,8 @@ fn theme_button(theme: Theme, locale: Locale) -> Stateful<Div> {
     toolbar_icon_button(palette, "toggle-theme", label)
         .tab_index(0)
         .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
-        .hover(|style| style.bg(rgb(palette.hover)))
+        .hover(move |style| style.bg(rgb(palette.hover)))
+        .active(move |style| style.bg(rgb(palette.highlight)))
         .child(
             div()
                 .size(px(16.))
@@ -455,19 +447,7 @@ fn theme_button(theme: Theme, locale: Locale) -> Stateful<Div> {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            let radius = bounds.size.height / 2.;
-                            let center = bounds.center();
-                            let mut path = PathBuilder::fill();
-                            path.move_to(point(center.x, bounds.top()));
-                            path.arc_to(
-                                point(radius, radius),
-                                px(0.),
-                                false,
-                                false,
-                                point(center.x, bounds.bottom()),
-                            );
-                            path.close();
-                            if let Ok(path) = path.build() {
+                            if let Some(path) = theme_semicircle_path(bounds, angle) {
                                 window.paint_path(path, rgb(palette.ink));
                             }
                         },
@@ -475,6 +455,27 @@ fn theme_button(theme: Theme, locale: Locale) -> Stateful<Div> {
                     .size_full(),
                 ),
         )
+}
+
+fn theme_semicircle_path(bounds: Bounds<Pixels>, angle: f32) -> Option<Path<Pixels>> {
+    let radius = bounds.size.width.min(bounds.size.height) / 2.;
+    if radius <= px(0.) {
+        return None;
+    }
+    let center = bounds.center();
+    let (sin, cos) = angle.sin_cos();
+    let offset = point(radius * sin, -radius * cos);
+    let mut path = PathBuilder::fill();
+    path.move_to(center + offset);
+    path.arc_to(
+        point(radius, radius),
+        px(0.),
+        false,
+        false,
+        center - offset,
+    );
+    path.close();
+    path.build().ok()
 }
 
 fn text_tooltip(label: SharedString, palette: Palette, cx: &mut App) -> AnyView {
@@ -601,5 +602,25 @@ fn timestamp(time: Duration) -> String {
         )
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::theme_semicircle_path;
+    use gpui::{Bounds, point, px, size};
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn theme_semicircle_path_builds_across_rotation_angles() {
+        let bounds = Bounds::new(point(px(1.), px(1.)), size(px(14.), px(14.)));
+        for angle in [0., FRAC_PI_2 * 0.5, FRAC_PI_2, PI * 0.75, PI] {
+            assert!(
+                theme_semicircle_path(bounds, angle).is_some(),
+                "expected valid semicircle path at angle {angle}"
+            );
+        }
+        let empty = Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.)));
+        assert!(theme_semicircle_path(empty, 0.).is_none());
     }
 }

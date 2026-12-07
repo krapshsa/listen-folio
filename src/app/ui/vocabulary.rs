@@ -15,7 +15,7 @@ pub(super) const fn panel_width(compact: bool) -> f32 {
 
 impl Workspace {
     pub(super) fn vocabulary_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let available = !self.shows_import_page();
         let open = available && self.vocabulary_open;
         let label = self.locale.text(if !available {
@@ -64,7 +64,7 @@ impl Workspace {
     }
 
     pub(super) fn vocabulary_panel(&self, compact: bool, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let primary_missing = self.primary_dictionary_missing();
         let primary_preparing = self.primary_dictionary_preparing();
         div()
@@ -158,7 +158,7 @@ impl Workspace {
     }
 
     fn vocabulary_missing_dictionary_banner(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let pack_title = self
             .locale
             .text(self.dictionary_language.primary_pack().title());
@@ -202,7 +202,7 @@ impl Workspace {
     }
 
     fn vocabulary_card(&self, index: usize, card: &Card, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let entry = &card.entry;
         let lookup_term = entry.lookup_term();
         let position = card.lookup.position();
@@ -329,7 +329,7 @@ impl Workspace {
         dict: OnlineDictionary,
         url: String,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let id = SharedString::from(format!(
             "open-dict-{}-{}-{}",
             dict.id, position.0, position.1
@@ -384,7 +384,7 @@ impl Workspace {
         position: (usize, usize),
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let can_delete = self.can_import();
         let label = self.locale.text(Text::DeleteVocabularyCard);
         button(palette, "delete-vocabulary-word", "×", false)
@@ -408,7 +408,7 @@ impl Workspace {
     }
 
     fn vocabulary_storage_error(&self, error: StorageError, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .mx_4()
             .text_color(rgb(palette.danger))

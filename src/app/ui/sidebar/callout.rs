@@ -1,6 +1,6 @@
 use super::{SettingsTab, Trigger, sidebar_width};
 use crate::{
-    app::{Model, Workspace, theme::Theme},
+    app::{Model, Workspace},
     app::ui::text_tooltip,
     i18n::Text,
     import::ToolStatus,
@@ -47,11 +47,8 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let callout = self.active_setup_callout()?;
-        let palette = self.theme.palette();
-        let fill = rgb(match self.theme {
-            Theme::Dark => palette.panel,
-            Theme::Light => palette.surface,
-        });
+        let palette = self.palette();
+        let fill = rgb(palette.callout);
         let border = rgb(palette.ink);
         let message = self.callout_message(callout);
         let dismiss_tip = self.locale.text(Text::Later);

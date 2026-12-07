@@ -30,7 +30,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let transcript = &document.transcript;
         let count = transcript.segments.len();
         let segments = self.locale.with_value(
@@ -212,7 +212,7 @@ impl Workspace {
     }
 
     fn document_summary(&self, media_type: &str, duration_and_segments: &str) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let row = div()
             .flex()
             .items_center()
@@ -228,7 +228,7 @@ impl Workspace {
     }
 
     fn source_link_chip(&self, link: SourceLink) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let tooltip = self.locale.text(match link.platform {
             SourcePlatform::YouTube => Text::OpenOnYouTube,
             SourcePlatform::X => Text::OpenOnX,
@@ -288,7 +288,7 @@ impl Workspace {
     }
 
     fn renamable_document_title(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let rename_tip = self.locale.text(Text::Rename);
         div()
             .id("document-title")
@@ -322,7 +322,7 @@ impl Workspace {
     }
 
     fn document_title_rename(&self, rename: &HistoryRename, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let saving = matches!(rename.state, RenameState::Saving);
         let error = match &rename.state {
             RenameState::Editing(error) => error.map(|error| self.locale.text(error)),
@@ -405,7 +405,7 @@ impl Workspace {
     }
 
     fn export_menu(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let can_export = self.can_import();
         div()
             .relative()
@@ -545,7 +545,7 @@ impl Workspace {
     }
 
     fn video_size_control(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .h(px(33.))
             .p(px(2.))
@@ -565,7 +565,7 @@ impl Workspace {
     }
 
     fn video_size_segment(&self, size: VideoSize, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let active = self.video_size == size;
         let label = self.locale.text(size.label());
         let tip = self.locale.text(size.tooltip());
@@ -615,7 +615,7 @@ impl Workspace {
     }
 
     fn video_surface(&self) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .relative()
             .size_full()
@@ -656,7 +656,7 @@ impl Workspace {
             .and_then(|edit| document.cue_for_word(edit.row, edit.column))
             .or_else(|| document.cue_at(self.position))?
             .clone();
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let editing = self
             .editing_word
             .filter(|edit| edit.row == cue.row && cue.range_for_column(edit.column).is_some())
@@ -696,7 +696,7 @@ impl Workspace {
     }
 
     fn player_bar(&self, stack: bool, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let controls = self.transport_controls(cx);
         let timeline = self.playback_timeline(cx);
         let content = document_width().py_3();
@@ -722,7 +722,7 @@ impl Workspace {
     }
 
     fn playback_timeline(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let duration = self.playback_duration();
         let playable_duration = duration.filter(|duration| !duration.is_zero());
         let ratio = playable_duration.map_or(0., |duration| {
@@ -752,7 +752,7 @@ impl Workspace {
     }
 
     fn transport_controls(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let transport_icon = div()
             .size(px(12.))
             .flex()
@@ -794,7 +794,7 @@ impl Workspace {
     }
 
     fn follow_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .id("follow")
             .h(px(33.))
@@ -848,7 +848,7 @@ impl Workspace {
         ratio: f32,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let bounds = Rc::new(Cell::<Bounds<Pixels>>::default());
         let measured = Rc::clone(&bounds);
         div()

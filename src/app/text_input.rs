@@ -69,7 +69,10 @@ impl TextInput {
     }
 
     pub(super) fn set_palette(&mut self, palette: super::theme::Palette, cx: &mut Context<Self>) {
-        if self.ink != palette.ink {
+        if self.ink != palette.ink
+            || self.muted != palette.muted
+            || self.selection != palette.highlight
+        {
             self.ink = palette.ink;
             self.muted = palette.muted;
             self.selection = palette.highlight;

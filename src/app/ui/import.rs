@@ -73,7 +73,7 @@ impl Workspace {
     }
 
     fn import_error_banner(&self, error: Text, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let download_action = match error {
             Text::FfmpegMissing => {
                 self.tool_download_button(Tool::Ffmpeg, "import-download-ffmpeg", cx)
@@ -99,7 +99,7 @@ impl Workspace {
     }
 
     fn url_preview_loading(&self, source: &crate::import::Source, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .mt_7()
             .min_h(rems(18.))
@@ -146,7 +146,7 @@ impl Workspace {
     }
 
     fn url_preview_card(&self, loaded: &LoadedPreview, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let Some(item) = loaded.current_item() else {
             return div();
         };
@@ -447,7 +447,7 @@ impl Workspace {
     }
 
     fn drop_zone(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let zone = div()
             .id("import-zone")
             .mt_7()
@@ -477,7 +477,7 @@ impl Workspace {
     }
 
     fn transcription_progress(&self, job: &Transcription, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let stopping = job.control.cancelled();
         let (message, progress_info) = if stopping {
             (self.locale.text(Text::StoppingTranscription), None)
@@ -590,7 +590,7 @@ impl Workspace {
                 dismissed: self.gpu_notice_dismissed,
             },
         )?;
-        let palette = self.theme.palette();
+        let palette = self.palette();
         match notice {
             GpuNotice::Progress(kind) => Some(self.gpu_progress_notice(kind, surface, palette)),
             GpuNotice::Attention(kind) => Some(self.gpu_attention_notice(kind, palette, cx)),
@@ -764,7 +764,7 @@ impl Workspace {
     }
 
     fn import_actions(&self, zone: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         let file = self.file_name();
         let (heading, note) = match file.as_deref() {
             Some(name) if self.stopped => (name, self.locale.text(Text::TranscriptionStopped)),
@@ -860,7 +860,7 @@ impl Workspace {
     }
 
     fn url_bar(&self, cx: &Context<Self>) -> Div {
-        let palette = self.theme.palette();
+        let palette = self.palette();
         div()
             .flex_shrink_0()
             .mt_5()
