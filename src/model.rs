@@ -141,9 +141,7 @@ pub fn load_preferred(recommended: ModelKind) -> ModelKind {
 }
 
 pub fn save_preferred(kind: ModelKind) -> io::Result<()> {
-    let directory = app_dirs::config_dir()?;
-    fs::create_dir_all(&directory)?;
-    fs::write(directory.join("model"), kind.id())
+    app_dirs::write_config("model", kind.id())
 }
 
 pub enum Check {

@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write as _,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -488,16 +487,12 @@ fn package_zip(collection_db: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], replace_existing: bool) -> Result<()> {
-    let parent = path.parent().context("找不到儲存目錄")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    if replace_existing {
-        temporary.persist(path)?;
+    let result = if replace_existing {
+        crate::app_dirs::write_atomic(path, bytes)
     } else {
-        temporary.persist_noclobber(path)?;
-    }
-    Ok(())
+        crate::app_dirs::write_atomic_noclobber(path, bytes)
+    };
+    result.with_context(|| format!("無法儲存 {}", path.display()))
 }
 
 fn unix_seconds() -> i64 {

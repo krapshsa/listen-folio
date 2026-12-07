@@ -1,9 +1,5 @@
 use crate::app_dirs;
-use std::{
-    fmt, fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::{fmt, fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Locale {
@@ -66,11 +62,7 @@ impl Locale {
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {
-        fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(self.tag().as_bytes())?;
-        file.persist(directory.join("locale"))?;
-        Ok(())
+        app_dirs::write_atomic(&directory.join("locale"), self.tag().as_bytes())
     }
 }
 

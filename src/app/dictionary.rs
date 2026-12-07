@@ -7,7 +7,7 @@ use anyhow::Result;
 use gpui::Context;
 use std::{
     fs,
-    io::{self, Write},
+    io,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -127,11 +127,7 @@ impl DictionaryLanguage {
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {
-        fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(self.id().as_bytes())?;
-        file.persist(directory.join("dictionary-language"))?;
-        Ok(())
+        app_dirs::write_atomic(&directory.join("dictionary-language"), self.id().as_bytes())
     }
 }
 

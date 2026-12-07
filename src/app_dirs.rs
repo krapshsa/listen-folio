@@ -1,4 +1,8 @@
-use std::{io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 pub(crate) const NAME: &str = "ListenFolio";
 pub(crate) const SLUG: &str = env!("CARGO_PKG_NAME");
@@ -25,6 +29,36 @@ pub(crate) fn tools_dir() -> io::Result<PathBuf> {
 
 pub(crate) fn dictionaries_dir() -> io::Result<PathBuf> {
     Ok(data_dir()?.join("dictionaries"))
+}
+
+pub(crate) fn write_config(name: &str, contents: &str) -> io::Result<()> {
+    write_atomic(&config_dir()?.join(name), contents.as_bytes())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_staged(path, bytes)?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(crate) fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_staged(path, bytes)?
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn write_staged(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 struct CoTaskMemPath(*mut u16);

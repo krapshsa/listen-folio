@@ -2174,15 +2174,8 @@ fn load_video_height() -> f32 {
 }
 
 fn persist_video_height(height: f32) {
-    let save = || -> std::io::Result<()> {
-        let directory = crate::app_dirs::config_dir()?;
-        std::fs::create_dir_all(&directory)?;
-        std::fs::write(
-            directory.join("video_height"),
-            format!("{:.0}", height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT)),
-        )
-    };
-    if let Err(error) = save() {
+    let text = format!("{:.0}", height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT));
+    if let Err(error) = crate::app_dirs::write_config("video_height", &text) {
         log::warn!(target: "外觀", "無法儲存影片高度設定：{error}");
     }
 }

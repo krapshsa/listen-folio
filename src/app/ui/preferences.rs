@@ -4,11 +4,7 @@ use crate::{
     i18n::{Locale, Text},
 };
 use gpui::{prelude::*, *};
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) enum RadialStyle {
@@ -67,11 +63,7 @@ impl RadialStyle {
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {
-        fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(self.id().as_bytes())?;
-        file.persist(directory.join("radial-menu"))?;
-        Ok(())
+        app_dirs::write_atomic(&directory.join("radial-menu"), self.id().as_bytes())
     }
 }
 

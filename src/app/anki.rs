@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
-    fs,
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -294,14 +293,9 @@ impl AnkiSettings {
     }
 
     pub(super) fn save_to(&self, directory: &Path) -> io::Result<()> {
-        fs::create_dir_all(directory)?;
         let payload = serde_json::to_vec_pretty(self)
             .map_err(|error| io::Error::other(format!("serialize anki settings: {error}")))?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(&payload)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join(SETTINGS_FILE))?;
-        Ok(())
+        app_dirs::write_atomic(&directory.join(SETTINGS_FILE), &payload)
     }
 }
 

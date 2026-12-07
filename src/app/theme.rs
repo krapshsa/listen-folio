@@ -42,7 +42,7 @@ impl Theme {
                 None
             }
         };
-        match (saved.as_deref(), appearance) {
+        match (saved.as_deref().map(str::trim), appearance) {
             (Some("dark"), _) => Self::Dark,
             (Some("light"), _) => Self::Light,
             (_, WindowAppearance::Dark | WindowAppearance::VibrantDark) => Self::Dark,
@@ -58,10 +58,8 @@ impl Theme {
     }
 
     pub fn save(self) -> std::io::Result<()> {
-        let directory = app_dirs::config_dir()?;
-        std::fs::create_dir_all(&directory)?;
-        std::fs::write(
-            directory.join("theme"),
+        app_dirs::write_config(
+            "theme",
             if matches!(self, Self::Dark) {
                 "dark"
             } else {
