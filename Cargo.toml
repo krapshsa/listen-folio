@@ -35,7 +35,7 @@ tempfile = "3"
 unicode-segmentation = "1"
 ureq = { version = "2.12", features = ["gzip"] }
 url = "2"
-ferrous-opencc = "0.4"
+ferrous-opencc = { version = "0.4", default-features = false, features = ["s2t-conversion"] }
 log = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
