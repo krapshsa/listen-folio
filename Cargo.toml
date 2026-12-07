@@ -16,7 +16,6 @@ whisper-rs = { version = "=0.16.0", features = ["log_backend"] }
 
 [dependencies]
 anyhow = "1"
-async-fs = "2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
 futures-lite = "2"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
@@ -31,7 +30,7 @@ sevenz-rust2 = { version = "0.27", default-features = false }
 sha2 = "0.10"
 tempfile = "3"
 unicode-segmentation = "1"
-ureq = { version = "2.12", features = ["gzip"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", "proxy-from-env"] }
 url = "2"
 ferrous-opencc = { version = "0.4", default-features = false, features = ["s2t-conversion"] }
 log = "0.4"

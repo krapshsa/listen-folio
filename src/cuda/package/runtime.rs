@@ -1,5 +1,8 @@
 use super::{download_verified_archive, extract_entry};
-use crate::mirror::{self, MirrorCandidate, VerifiedDownload};
+use crate::{
+    mirror::{self, MirrorCandidate, VerifiedDownload},
+    sync_file::SyncFile,
+};
 use anyhow::{Context, Result, bail, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::BufReader;
@@ -193,7 +196,7 @@ impl ArchiveMirror {
     }
 
     async fn extract(&self, file: File, directory: &Path) -> Result<()> {
-        let reader = BufReader::new(async_fs::File::from(file));
+        let reader = BufReader::new(SyncFile(file));
         let mut zip = ZipFileReader::new(reader).await?;
         for &(source, filename) in self.files {
             let (index, entry) = zip

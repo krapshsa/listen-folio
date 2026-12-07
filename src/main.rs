@@ -14,6 +14,7 @@ mod i18n;
 mod import;
 mod mirror;
 mod model;
+mod sync_file;
 
 fn main() {
     diagnostics::init();

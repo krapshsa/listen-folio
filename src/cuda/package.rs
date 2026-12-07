@@ -1,10 +1,13 @@
 use super::worker::probe;
-use crate::mirror::{self, VerifiedDownload};
+use crate::{
+    mirror::{self, VerifiedDownload},
+    sync_file::SyncFile,
+};
 use anyhow::{Context, Result, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Seek,
     path::{Path, PathBuf},
 };
@@ -106,16 +109,17 @@ fn download_verified_archive(
 }
 
 async fn extract_entry(
-    archive: &mut ZipFileReader<AsyncBufReader<async_fs::File>>,
+    archive: &mut ZipFileReader<AsyncBufReader<SyncFile>>,
     index: usize,
     size: u64,
     destination: &Path,
 ) -> Result<()> {
-    let mut output = async_fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .await?;
+    let mut output = SyncFile(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?,
+    );
     let stream = archive.reader_without_entry(index).await?;
     let written = futures_lite::io::copy(stream.take(size + 1), &mut output).await?;
     ensure!(written == size, "ZIP 內的檔案大小不符");

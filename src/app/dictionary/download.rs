@@ -1,5 +1,5 @@
 use super::{DictionaryPack, PackProgress, normalize_term, store};
-use crate::app_dirs;
+use crate::{app_dirs, sync_file::SyncFile};
 use anyhow::{Context, Result, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
@@ -277,7 +277,7 @@ impl WordNetBuilder {
 }
 
 async fn index_wordnet_zip(archive: File) -> Result<IndexedPack> {
-    let reader = AsyncBufReader::new(async_fs::File::from(archive));
+    let reader = AsyncBufReader::new(SyncFile(archive));
     let mut zip = ZipFileReader::new(reader).await?;
     let zip_entries = collect_wordnet_zip_entries(&zip);
     ensure!(
@@ -303,7 +303,7 @@ async fn index_wordnet_zip(archive: File) -> Result<IndexedPack> {
 }
 
 fn collect_wordnet_zip_entries(
-    zip: &ZipFileReader<AsyncBufReader<async_fs::File>>,
+    zip: &ZipFileReader<AsyncBufReader<SyncFile>>,
 ) -> WordNetZipEntries {
     let mut synsets = Vec::new();
     let mut entries = Vec::new();
@@ -454,7 +454,7 @@ fn read_plain_csv_field(line: &str, cursor: &mut usize) -> String {
 }
 
 async fn index_ejdict_zip(archive: File) -> Result<BTreeMap<String, Vec<String>>> {
-    let reader = AsyncBufReader::new(async_fs::File::from(archive));
+    let reader = AsyncBufReader::new(SyncFile(archive));
     let mut zip = ZipFileReader::new(reader).await?;
     let mut txt_entries: Vec<(String, usize, u64)> = zip
         .file()
@@ -521,7 +521,7 @@ fn parse_ejdict_text(text: &str, entries: &mut BTreeMap<String, Vec<String>>) {
 }
 
 async fn read_zip_entry(
-    zip: &mut ZipFileReader<AsyncBufReader<async_fs::File>>,
+    zip: &mut ZipFileReader<AsyncBufReader<SyncFile>>,
     index: usize,
     uncompressed_size: u64,
     max_bytes: u64,
