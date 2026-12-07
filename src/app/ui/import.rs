@@ -447,7 +447,7 @@ impl Workspace {
             .border_dashed()
             .border_color(rgb(palette.outline))
             .bg(rgb(palette.panel))
-            .when(self.can_switch_history(), |zone| {
+            .when(self.can_import(), |zone| {
                 zone.drag_over::<ExternalPaths>(move |style, _, _, _| {
                     style
                         .bg(rgb(palette.hover))
@@ -595,7 +595,7 @@ impl Workspace {
                         file.is_none(),
                     )
                     .tab_index(0)
-                    .tab_stop(self.can_switch_history())
+                    .tab_stop(self.can_import())
                     .focus(move |style| style.border_2().border_color(rgb(palette.muted)))
                     .on_click(cx.listener(|view, _, window, cx| view.choose_file(window, cx))),
                 )
@@ -653,10 +653,10 @@ impl Workspace {
                             self.locale.text(Text::ImportUrl),
                             true,
                         )
-                        .when(self.can_switch_history(), |button| {
+                        .when(self.can_import(), |button| {
                             button.on_click(cx.listener(|view, _, _, cx| view.accept_url(cx)))
                         })
-                        .when(!self.can_switch_history(), |button| {
+                        .when(!self.can_import(), |button| {
                             button.opacity(0.5).cursor_default()
                         }),
                     ),
@@ -768,25 +768,7 @@ fn preview_option_row(palette: Palette, option: PreviewOption) -> Stateful<Div> 
         .flex()
         .items_start()
         .gap_2p5()
-        .child(
-            div()
-                .mt(px(3.))
-                .size(px(14.))
-                .flex_shrink_0()
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(if selected {
-                    palette.ink
-                } else {
-                    palette.outline
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(selected, |dot| {
-                    dot.child(div().size(px(6.)).rounded_full().bg(rgb(palette.ink)))
-                }),
-        )
+        .child(div().mt(px(3.)).child(super::radio_dot(palette, selected)))
         .child(
             div()
                 .min_w_0()

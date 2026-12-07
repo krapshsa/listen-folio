@@ -10,6 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Seek,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 mod runtime;
@@ -24,7 +25,8 @@ pub struct Worker {
 }
 
 pub fn available() -> bool {
-    cfg!(target_arch = "x86_64") && bundled_worker().is_some()
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| cfg!(target_arch = "x86_64") && bundled_worker().is_some())
 }
 
 pub fn runtime_version() -> &'static str {

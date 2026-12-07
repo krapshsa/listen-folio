@@ -319,6 +319,10 @@ impl Workspace {
     ) {
         if self.sidebar_status.open_tab.take().is_some() {
             self.language_save_failed = false;
+            self.radial_style_save_failed = false;
+            self.dictionary_language_save_failed = false;
+            self.dictionary_pack_remove_error = None;
+            self.anki_settings_save_failed = false;
             let target = self
                 .sidebar_status
                 .return_focus

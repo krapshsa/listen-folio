@@ -445,6 +445,8 @@ fn theme_button(theme: Theme, locale: Locale) -> Stateful<Div> {
         Theme::Dark => locale.text(Text::LightTheme),
     };
     toolbar_icon_button(palette, "toggle-theme", label)
+        .tab_index(0)
+        .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
         .hover(|style| style.bg(rgb(palette.hover)))
         .child(
             div()
@@ -585,6 +587,10 @@ fn format_mb_pair(downloaded: u64, total: u64) -> String {
     } else {
         format!("{done:.0} / {all:.0} MB")
     }
+}
+
+pub(super) fn polar(center: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
+    center + point(px(radius * angle.cos()), px(radius * angle.sin()))
 }
 
 fn timestamp(time: Duration) -> String {

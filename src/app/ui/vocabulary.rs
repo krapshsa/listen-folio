@@ -381,7 +381,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.theme.palette();
-        let can_delete = self.can_switch_history();
+        let can_delete = self.can_import();
         let label = self.locale.text(Text::DeleteVocabularyCard);
         button(palette, "delete-vocabulary-word", "×", false)
             .size(px(24.))

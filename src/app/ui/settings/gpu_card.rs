@@ -1,4 +1,7 @@
-use crate::app::ui::Palette;
+use crate::app::{
+    theme::Theme,
+    ui::{Palette, polar},
+};
 use gpui::{prelude::*, *};
 use std::f32::consts::TAU;
 
@@ -90,14 +93,15 @@ fn format_suffix(tokens: &[&str]) -> String {
     parts.join(" ")
 }
 
-pub(super) fn gpu_showcase_card(gpu_name: &str, cuda_active: bool, palette: Palette) -> Div {
+pub(super) fn gpu_showcase_card(gpu_name: &str, cuda_active: bool, theme: Theme) -> Div {
+    let palette = theme.palette();
     let badge = GpuBadge::from_name(gpu_name);
     let accent = if cuda_active {
         rgb(palette.ready)
     } else {
         rgb(palette.muted)
     };
-    let dark_theme = palette.surface < 0x808080;
+    let dark_theme = matches!(theme, Theme::Dark);
 
     div()
         .w_full()
@@ -445,10 +449,6 @@ impl GpuPainter<'_> {
             self.window.paint_path(path, color);
         }
     }
-}
-
-fn polar(center: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
-    center + point(px(radius * angle.cos()), px(radius * angle.sin()))
 }
 
 #[cfg(test)]

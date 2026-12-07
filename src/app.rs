@@ -252,7 +252,9 @@ pub struct Workspace {
     hardware: Hardware,
     selected_model: ModelKind,
     model: Model,
+    model_present: [bool; ModelKind::ALL.len()],
     model_check_generation: u64,
+    cuda_runtime_installed: bool,
     import_tools: [ToolStatus; Tool::ALL.len()],
     tool_check_generation: [u64; Tool::ALL.len()],
     sidebar_status: ui::SidebarStatus,
@@ -385,7 +387,9 @@ impl Workspace {
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
         Self::spawn_tool_checks(&sender, tool_check_generation, cx);
-        let cuda = if let Some(worker) = cuda::installed_worker() {
+        let cuda_worker = cuda::installed_worker();
+        let cuda_runtime_installed = cuda_worker.is_some();
+        let cuda = if let Some(worker) = cuda_worker {
             let sender = sender.clone();
             executor
                 .spawn(async move {
@@ -508,12 +512,15 @@ impl Workspace {
             view.commit_anki_deck_name(cx);
         })
         .detach();
+        let model_present = ModelKind::ALL.map(ModelKind::is_present);
         Self {
             focus,
             hardware,
             selected_model,
             model: Model::Checking,
+            model_present,
             model_check_generation: 0,
+            cuda_runtime_installed,
             import_tools: [ToolStatus::Checking; Tool::ALL.len()],
             tool_check_generation,
             sidebar_status: ui::SidebarStatus::new(cx),
@@ -976,7 +983,10 @@ impl Workspace {
             return;
         }
         match kind.remove() {
-            Ok(()) => self.log(format!("已移除未使用的模型 {}。", kind.label())),
+            Ok(()) => {
+                self.model_present[kind as usize] = false;
+                self.log(format!("已移除未使用的模型 {}。", kind.label()));
+            }
             Err(error) => log::warn!(target: "Whisper", "{error:#}"),
         }
         cx.notify();
@@ -1280,12 +1290,14 @@ impl Workspace {
             Message::Checked(kind, generation, Ok(model::Check::Missing))
                 if kind == self.selected_model && generation == self.model_check_generation =>
             {
+                self.model_present[kind as usize] = false;
                 self.model = Model::Missing;
                 self.log(format!("尚未下載 {}。", kind.label()));
             }
             Message::Checked(kind, generation, Ok(model::Check::Invalid))
                 if kind == self.selected_model && generation == self.model_check_generation =>
             {
+                self.model_present[kind as usize] = false;
                 self.model = Model::Invalid;
                 log::warn!(target: "Whisper", "{} 未通過校驗。", kind.label());
             }
@@ -1301,6 +1313,7 @@ impl Workspace {
             | Message::Downloaded(kind, generation, Ok(path))
                 if kind == self.selected_model && generation == self.model_check_generation =>
             {
+                self.model_present[kind as usize] = true;
                 self.model = Model::Ready(path);
                 self.log(format!("{} 已通過校驗。", kind.label()));
                 if !self.stopped && self.error.is_none() {
@@ -1395,6 +1408,7 @@ impl Workspace {
             }
             Message::CudaDownload(bytes, total) => self.cuda = Cuda::Downloading(bytes, total),
             Message::CudaChecked(Ok(worker)) => {
+                self.cuda_runtime_installed = true;
                 self.cuda = Cuda::Ready(worker);
                 self.log("NVIDIA 加速已啟用。");
                 if !self.stopped && self.error.is_none() {

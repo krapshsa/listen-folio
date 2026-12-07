@@ -215,11 +215,18 @@ impl Workspace {
 
     fn settings_tab_tone(&self, tab: SettingsTab) -> Tone {
         match tab {
-            SettingsTab::General => Tone::Neutral,
+            SettingsTab::General => {
+                if self.language_save_failed || self.radial_style_save_failed {
+                    Tone::Attention
+                } else {
+                    Tone::Neutral
+                }
+            }
             SettingsTab::Dictionary => {
                 if self
                     .dictionary_packs
                     .contains(&crate::app::dictionary::PackStatus::Failed)
+                    || self.dictionary_language_save_failed
                     || self.dictionary_pack_remove_error.is_some()
                 {
                     Tone::Attention
@@ -387,7 +394,7 @@ impl Workspace {
                 pane.child(gpu_card::gpu_showcase_card(
                     &gpu.name,
                     cuda_active,
-                    palette,
+                    self.theme,
                 ))
             })
             .child(self.acceleration_details(cx))

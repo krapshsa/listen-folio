@@ -1,7 +1,7 @@
 use crate::app::{
     WordEdit, WordMenu, Workspace,
     theme::{Palette, Theme},
-    ui::RadialStyle,
+    ui::{RadialStyle, polar},
 };
 use crate::i18n::Text;
 use gpui::{prelude::*, *};
@@ -895,10 +895,6 @@ fn radial_chrome(
     .top_0()
     .left_0()
     .size_full()
-}
-
-fn polar(center: Point<Pixels>, radius: f32, angle: f32) -> Point<Pixels> {
-    center + point(px(radius * angle.cos()), px(radius * angle.sin()))
 }
 
 struct RoundedCorner {

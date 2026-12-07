@@ -145,7 +145,7 @@ impl Workspace {
             .gap(px(6.))
             .children(ModelKind::ALL.into_iter().map(|kind| {
                 let selected = kind == self.selected_model;
-                let present = kind.is_present();
+                let present = self.model_present[kind as usize];
                 let show_remove = !selected && present && self.transcribing.is_none();
                 let id = SharedString::from(format!("settings-model-{}", kind.id()));
                 let mut row = div()
@@ -317,7 +317,6 @@ impl Workspace {
                     detail_row(
                         palette,
                         self.locale.text(Text::CurrentProcessor),
-                        None,
                         (processor, Tone::Neutral),
                     )
                     .border_b_1()
@@ -327,7 +326,6 @@ impl Workspace {
             .child(detail_row(
                 palette,
                 self.locale.text(Text::GpuAcceleration),
-                None,
                 (header_status, tone),
             ))
             .when_some(progress, |pane, state| {
@@ -374,7 +372,7 @@ impl Workspace {
         let driver = gpu.driver_version.as_deref().unwrap_or(not_detected);
         let driver_cuda = gpu.cuda_driver_version.as_deref().unwrap_or(not_detected);
         let runtime_installed =
-            matches!(self.cuda, Cuda::Ready(_)) || cuda::installed_worker().is_some();
+            matches!(self.cuda, Cuda::Ready(_)) || self.cuda_runtime_installed;
         let cuda_runtime = if runtime_installed {
             cuda::runtime_version().to_owned()
         } else {
@@ -607,10 +605,7 @@ pub(in crate::app::ui) fn format_transfer(
             (label, DownloadProgress::Determinate(fraction))
         }
         None => (
-            locale.with_value(
-                Text::Downloading,
-                format_args!("{:.1} MB", bytes as f64 / 1e6),
-            ),
+            locale.with_value(Text::Downloading, super::super::format_mb(bytes)),
             DownloadProgress::Indeterminate,
         ),
     }
@@ -645,33 +640,14 @@ fn environment_status(model: &Model, tools: &[ToolStatus]) -> (Text, Tone) {
     }
 }
 
-fn detail_row(
-    palette: Palette,
-    title: &'static str,
-    description: Option<&'static str>,
-    (status, tone): (&str, Tone),
-) -> Div {
+fn detail_row(palette: Palette, title: &'static str, (status, tone): (&str, Tone)) -> Div {
     div()
         .py_2()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .child(
-            div()
-                .min_w_0()
-                .child(title)
-                .when_some(description, |title, description| {
-                    title.child(
-                        div()
-                            .mt_1()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.muted))
-                            .whitespace_normal()
-                            .child(description),
-                    )
-                }),
-        )
+        .child(div().min_w_0().child(title))
         .child(
             div()
                 .max_w(relative(0.48))
@@ -685,7 +661,7 @@ fn detail_row(
 }
 
 fn divided_detail_row(palette: Palette, title: &'static str, value: &str) -> Div {
-    detail_row(palette, title, None, (value, Tone::Neutral))
+    detail_row(palette, title, (value, Tone::Neutral))
         .border_t_1()
         .border_color(rgb(palette.line))
 }

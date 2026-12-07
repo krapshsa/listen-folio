@@ -383,7 +383,7 @@ impl Workspace {
 
     fn export_menu(&self, cx: &Context<Self>) -> Div {
         let palette = self.theme.palette();
-        let can_export = self.can_switch_history();
+        let can_export = self.can_import();
         div()
             .relative()
             .flex_shrink_0()
