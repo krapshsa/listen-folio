@@ -15,6 +15,7 @@ use whisper_rs::{
 
 mod paragraphs;
 mod timing;
+pub use paragraphs::needs_joining_space;
 use timing::{DtwToken, TimedToken, boundary_time, dtw_intervals};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -265,36 +266,27 @@ fn milliseconds(centiseconds: i64) -> u64 {
     (centiseconds.max(0) as u64).saturating_mul(10)
 }
 
-fn split_words(
-    text: &str,
-    tokens: &[TimedToken],
-    start: u64,
-    end: u64,
-    probabilities: &[(std::ops::Range<usize>, f32)],
-) -> Vec<Word> {
-    let mut words: Vec<Word> = Vec::new();
+pub struct WordPiece {
+    pub offset: usize,
+    pub piece_len: usize,
+    pub text: String,
+    pub space_before: bool,
+}
+
+pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
+    let mut words: Vec<WordPiece> = Vec::new();
     let mut prefix = String::new();
     let mut space_before = false;
     for (offset, piece) in text.split_word_bound_indices() {
         if piece.chars().all(char::is_whitespace) {
             space_before = !words.is_empty();
         } else if piece.chars().any(char::is_alphanumeric) {
-            let from = boundary_time(offset, false, text.len(), tokens, start, end);
-            let to = boundary_time(offset + piece.len(), true, text.len(), tokens, start, end);
-            let first = probabilities.partition_point(|(bytes, _)| bytes.end <= offset);
-            let (sum, count) = probabilities[first..]
-                .iter()
-                .take_while(|(bytes, _)| bytes.start < offset + piece.len())
-                .map(|(_, score)| *score)
-                .filter(|score| (0.0..=1.0).contains(score))
-                .fold((0.0, 0), |(sum, count), score| (sum + score, count + 1));
             prefix.push_str(piece);
-            words.push(Word {
+            words.push(WordPiece {
+                offset,
+                piece_len: piece.len(),
                 text: std::mem::take(&mut prefix),
                 space_before,
-                start: Duration::from_millis(from),
-                end: Duration::from_millis(to.max(from)),
-                confidence: (count > 0).then(|| sum / count as f32),
             });
             space_before = false;
         } else if !space_before && let Some(word) = words.last_mut() {
@@ -307,6 +299,43 @@ fn split_words(
         word.text.push_str(&prefix);
     }
     words
+}
+
+fn split_words(
+    text: &str,
+    tokens: &[TimedToken],
+    start: u64,
+    end: u64,
+    probabilities: &[(std::ops::Range<usize>, f32)],
+) -> Vec<Word> {
+    split_word_pieces(text)
+        .into_iter()
+        .map(|piece| {
+            let from = boundary_time(piece.offset, false, text.len(), tokens, start, end);
+            let to = boundary_time(
+                piece.offset + piece.piece_len,
+                true,
+                text.len(),
+                tokens,
+                start,
+                end,
+            );
+            let first = probabilities.partition_point(|(bytes, _)| bytes.end <= piece.offset);
+            let (sum, count) = probabilities[first..]
+                .iter()
+                .take_while(|(bytes, _)| bytes.start < piece.offset + piece.piece_len)
+                .map(|(_, score)| *score)
+                .filter(|score| (0.0..=1.0).contains(score))
+                .fold((0.0, 0), |(sum, count), score| (sum + score, count + 1));
+            Word {
+                text: piece.text,
+                space_before: piece.space_before,
+                start: Duration::from_millis(from),
+                end: Duration::from_millis(to.max(from)),
+                confidence: (count > 0).then(|| sum / count as f32),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -115,10 +115,9 @@ fn srt(transcript: &listenfolio_transcription::transcript::Transcript) -> String
                 .map_or(words.len(), |index| index + 1);
             let (cue, remaining) = words.split_at(count);
             words = remaining;
-            let end = cue[count - 1].end;
-            if end <= first.start {
-                continue;
-            }
+            let end = cue[count - 1]
+                .end
+                .max(first.start + Duration::from_millis(1));
             let _ = write!(
                 output,
                 "{index}\r\n{} --> {}\r\n",

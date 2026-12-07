@@ -94,7 +94,7 @@ fn ends_sentence(text: &str) -> bool {
             .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_alphabetic())
 }
 
-fn needs_joining_space(left: &str, right: &str) -> bool {
+pub fn needs_joining_space(left: &str, right: &str) -> bool {
     let Some(first) = right.chars().find(|ch| ch.is_alphanumeric()) else {
         return false;
     };

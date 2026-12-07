@@ -1,6 +1,7 @@
-use listenfolio_transcription::transcript::{Segment, Transcript, Word};
+use listenfolio_transcription::transcript::{
+    Segment, Transcript, Word, needs_joining_space, split_word_pieces,
+};
 use std::time::Duration;
-use unicode_segmentation::UnicodeSegmentation;
 
 const WINDOW_MARGIN_MS: u64 = 2_500;
 const MAX_WINDOW_WORDS: usize = 240;
@@ -13,39 +14,48 @@ pub struct SubtitleCue {
 }
 
 pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
-    let cleaned = content.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let cleaned = content
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
 
-    for block in cleaned.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        if lines.is_empty() || is_vtt_metadata_block(lines[0]) {
-            continue;
+    for line in cleaned.split('\n').chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            push_cue_block(&block, &mut cues);
+            block.clear();
+        } else {
+            block.push(trimmed);
         }
-        let Some(time_line_index) = lines.iter().position(|line| line.contains("-->")) else {
-            continue;
-        };
-        let Some((start, end)) = parse_time_range(lines[time_line_index]) else {
-            continue;
-        };
-        let body = join_cue_lines(&lines[time_line_index + 1..]);
-        if body.is_empty() {
-            continue;
-        }
-        let deduped = trim_rolling_duplicate(cues.last(), &body, start);
-        if deduped.is_empty() {
-            continue;
-        }
-        cues.push(SubtitleCue {
-            start,
-            end: end.max(start),
-            text: deduped,
-        });
     }
     cues
+}
+
+fn push_cue_block(lines: &[&str], cues: &mut Vec<SubtitleCue>) {
+    if lines.is_empty() || is_vtt_metadata_block(lines[0]) {
+        return;
+    }
+    let Some(time_line_index) = lines.iter().position(|line| line.contains("-->")) else {
+        return;
+    };
+    let Some((start, end)) = parse_time_range(lines[time_line_index]) else {
+        return;
+    };
+    let body = join_cue_lines(&lines[time_line_index + 1..]);
+    if body.is_empty() {
+        return;
+    }
+    let deduped = trim_rolling_duplicate(cues.last(), &body, start);
+    if deduped.is_empty() {
+        return;
+    }
+    cues.push(SubtitleCue {
+        start,
+        end: end.max(start),
+        text: deduped,
+    });
 }
 
 pub fn align_with_transcript(cues: &[SubtitleCue], whisper: &Transcript) -> Transcript {
@@ -371,68 +381,48 @@ fn joined_equals(target: &str, first: &str, second: &str) -> bool {
 }
 
 fn is_close_word(left: &str, right: &str) -> bool {
-    let left_chars: Vec<char> = left.chars().collect();
-    let right_chars: Vec<char> = right.chars().collect();
-    if left_chars.len().min(right_chars.len()) < 4
-        || left_chars.len().abs_diff(right_chars.len()) > 1
-    {
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    if left_len.min(right_len) < 4 || left_len.abs_diff(right_len) > 1 {
         return false;
     }
-    edit_distance_at_most_one(&left_chars, &right_chars)
-}
-
-fn edit_distance_at_most_one(a: &[char], b: &[char]) -> bool {
-    if a.len() == b.len() {
-        return a.iter().zip(b).filter(|(x, y)| x != y).count() <= 1;
+    if left_len == right_len {
+        return left
+            .chars()
+            .zip(right.chars())
+            .filter(|(a, b)| a != b)
+            .count()
+            <= 1;
     }
-    let (shorter, longer) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    let mut i = 0;
-    let mut j = 0;
-    let mut diffs = 0;
-    while i < shorter.len() && j < longer.len() {
-        if shorter[i] == longer[j] {
-            i += 1;
-            j += 1;
-        } else {
-            diffs += 1;
-            if diffs > 1 {
-                return false;
-            }
-            j += 1;
+    let (shorter, longer) = if left_len < right_len {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut short_iter = shorter.chars();
+    let mut long_iter = longer.chars();
+    while let (Some(a), Some(b)) = (short_iter.next(), long_iter.next()) {
+        if a != b {
+            return std::iter::once(a).chain(short_iter).eq(long_iter);
         }
     }
     true
 }
 
 fn split_cue_words(text: &str) -> Vec<CueWord> {
-    let mut words: Vec<CueWord> = Vec::new();
-    let mut prefix = String::new();
-    let mut space_before = false;
-    for (_, piece) in text.split_word_bound_indices() {
-        if piece.chars().all(char::is_whitespace) {
-            space_before = !words.is_empty();
-        } else if piece.chars().any(char::is_alphanumeric) {
-            prefix.push_str(piece);
-            let combined = std::mem::take(&mut prefix);
-            let norm = normalize_word(&combined);
-            let weight = combined.chars().count().max(1) as u64;
-            words.push(CueWord {
-                text: combined,
+    split_word_pieces(text)
+        .into_iter()
+        .map(|piece| {
+            let norm = normalize_word(&piece.text);
+            let weight = piece.text.chars().count().max(1) as u64;
+            CueWord {
+                text: piece.text,
                 norm,
-                space_before,
+                space_before: piece.space_before,
                 weight,
-            });
-            space_before = false;
-        } else if !space_before && let Some(word) = words.last_mut() {
-            word.text.push_str(piece);
-        } else {
-            prefix.push_str(piece);
-        }
-    }
-    if let Some(word) = words.last_mut() {
-        word.text.push_str(&prefix);
-    }
-    words
+            }
+        })
+        .collect()
 }
 
 fn normalize_word(text: &str) -> String {
@@ -443,10 +433,13 @@ fn normalize_word(text: &str) -> String {
 }
 
 fn is_vtt_metadata_block(first_line: &str) -> bool {
-    first_line.starts_with("WEBVTT")
-        || first_line.starts_with("NOTE")
-        || first_line.starts_with("STYLE")
-        || first_line.starts_with("REGION")
+    ["WEBVTT", "NOTE", "STYLE", "REGION"]
+        .into_iter()
+        .any(|keyword| {
+            first_line
+                .strip_prefix(keyword)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
 }
 
 fn parse_time_range(line: &str) -> Option<(Duration, Duration)> {
@@ -458,26 +451,33 @@ fn parse_time_range(line: &str) -> Option<(Duration, Duration)> {
 }
 
 fn parse_timestamp(token: &str) -> Option<Duration> {
-    let normalized = token.trim().replace(',', ".");
-    let (time_part, millis_part) = match normalized.split_once('.') {
+    let trimmed = token.trim();
+    let (time_part, millis_part) = match trimmed.split_once(['.', ',']) {
         Some((t, m)) => (t, m),
-        None => (normalized.as_str(), "0"),
+        None => (trimmed, ""),
     };
-    let parts: Vec<u64> = time_part
-        .split(':')
-        .map(|part| part.parse::<u64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [m, s] => (0, *m, *s),
-        [h, m, s] => (*h, *m, *s),
+    let mut parts = time_part.split(':');
+    let first: u64 = parts.next()?.parse().ok()?;
+    let second: u64 = parts.next()?.parse().ok()?;
+    let (hours, minutes, seconds) = match (parts.next(), parts.next()) {
+        (None, _) => (0, first, second),
+        (Some(third), None) => (first, second, third.parse().ok()?),
         _ => return None,
     };
     if !millis_part.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let millis_padded = format!("{millis_part:0<3}");
-    let millis: u64 = millis_padded[..3].parse().ok()?;
-    let total_ms = ((hours * 3600 + minutes * 60 + seconds) * 1000).saturating_add(millis);
+    let mut millis = 0u64;
+    let mut scale = 100u64;
+    for byte in millis_part.bytes().take(3) {
+        millis += u64::from(byte - b'0') * scale;
+        scale /= 10;
+    }
+    let total_secs = hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    let total_ms = total_secs.checked_mul(1000)?.checked_add(millis)?;
     Some(Duration::from_millis(total_ms))
 }
 
@@ -485,11 +485,11 @@ fn join_cue_lines(lines: &[&str]) -> String {
     let mut joined = String::new();
     for line in lines {
         let cleaned = decode_entities(&strip_tags(line));
-        let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = collapse_whitespace(&cleaned);
         if normalized.is_empty() {
             continue;
         }
-        if !joined.is_empty() && needs_line_join_space(&joined, &normalized) {
+        if !joined.is_empty() && needs_joining_space(&joined, &normalized) {
             joined.push(' ');
         }
         joined.push_str(&normalized);
@@ -497,48 +497,49 @@ fn join_cue_lines(lines: &[&str]) -> String {
     joined
 }
 
-fn needs_line_join_space(left: &str, right: &str) -> bool {
-    let Some(last) = left.chars().rev().find(|ch| !ch.is_whitespace()) else {
-        return false;
-    };
-    let Some(first) = right.chars().find(|ch| !ch.is_whitespace()) else {
-        return false;
-    };
-    !(is_cjk(last) && is_cjk(first))
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{3040}'..='\u{30ff}'
-            | '\u{3400}'..='\u{9fff}'
-            | '\u{f900}'..='\u{faff}'
-            | '\u{20000}'..='\u{323af}'
-    )
-}
-
-fn strip_tags(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
-    let mut inside = false;
-    for ch in line.chars() {
-        match ch {
-            '<' => inside = true,
-            '>' => inside = false,
-            _ if !inside => output.push(ch),
-            _ => {}
+fn collapse_whitespace(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !output.is_empty() {
+            output.push(' ');
         }
+        output.push_str(word);
     }
     output
 }
 
+fn strip_tags(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('<') {
+        output.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let is_tag_start = after_open
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'/');
+        if is_tag_start
+            && let Some(close) = after_open.find('>')
+            && !after_open[..close].contains('<')
+        {
+            rest = &after_open[close + 1..];
+            continue;
+        }
+        output.push('<');
+        rest = after_open;
+    }
+    output.push_str(rest);
+    output
+}
+
 fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 fn trim_rolling_duplicate(previous: Option<&SubtitleCue>, current: &str, start: Duration) -> String {
@@ -650,5 +651,14 @@ mod tests {
         assert!(words[1].start >= words[0].end);
         assert!(words[2].start >= words[1].end);
         assert!(words[2].end <= words[3].start);
+    }
+
+    #[test]
+    fn handles_blank_line_spaces_cjk_punctuation_entities_and_unclosed_angle_brackets() {
+        let vtt = "WEBVTT\n \nNOTE1\n00:00:01.000 --> 00:00:02.000\n「你好」\n世界\n\t\n00:00:02.500 --> 00:00:04.000\nx < 5 &amp;lt; <i>ok</i>\n";
+        let cues = parse_subtitles(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "「你好」世界");
+        assert_eq!(cues[1].text, "x < 5 &lt; ok");
     }
 }
