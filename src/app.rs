@@ -42,13 +42,14 @@ pub(crate) use ui::bind_keys;
 const DOCUMENT_CHROME_HEIGHT: f32 = 232.;
 const TERMINAL_PANEL_HEIGHT: f32 = 194.;
 const MIN_TRANSCRIPT_HEIGHT: f32 = 170.;
+const MEDIUM_MIN_TRANSCRIPT_HEIGHT: f32 = 135.;
 const MIN_VIDEO_HEIGHT: f32 = 120.;
-const SMALL_VIDEO_RATIO: f32 = 0.35;
-const SMALL_VIDEO_MIN: f32 = 180.;
-const SMALL_VIDEO_MAX: f32 = 260.;
-const MEDIUM_VIDEO_RATIO: f32 = 0.50;
-const MEDIUM_VIDEO_MIN: f32 = 240.;
-const MEDIUM_VIDEO_MAX: f32 = 380.;
+const SMALL_VIDEO_RATIO: f32 = 0.50;
+const SMALL_VIDEO_MIN: f32 = 240.;
+const SMALL_VIDEO_MAX: f32 = 380.;
+const MEDIUM_VIDEO_RATIO: f32 = 0.75;
+const MEDIUM_VIDEO_MIN: f32 = 300.;
+const MEDIUM_VIDEO_MAX: f32 = 500.;
 const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -2478,7 +2479,12 @@ impl Workspace {
         };
         let available_height =
             (f32::from(window.viewport_size().height) - DOCUMENT_CHROME_HEIGHT - terminal).max(200.);
-        let max_with_transcript = (available_height - MIN_TRANSCRIPT_HEIGHT).max(150.);
+        let min_transcript_height = if self.video_size == VideoSize::Medium {
+            MEDIUM_MIN_TRANSCRIPT_HEIGHT
+        } else {
+            MIN_TRANSCRIPT_HEIGHT
+        };
+        let max_with_transcript = (available_height - min_transcript_height).max(150.);
         let desired_height = match self.video_size {
             VideoSize::Small => {
                 (available_height * SMALL_VIDEO_RATIO).clamp(SMALL_VIDEO_MIN, SMALL_VIDEO_MAX)
