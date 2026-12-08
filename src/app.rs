@@ -52,9 +52,17 @@ const MEDIUM_VIDEO_MIN: f32 = 300.;
 const MEDIUM_VIDEO_MAX: f32 = 500.;
 const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
+const VIDEO_FEEDBACK_DURATION: Duration = Duration::from_millis(420);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
 const TERMINAL_COALESCE_INTERVAL: Duration = Duration::from_millis(80);
 const VOCABULARY_TRANSITION_DURATION: Duration = Duration::from_millis(220);
+
+#[derive(Clone, Copy)]
+struct VideoPlaybackFeedback {
+    id: u64,
+    playing: bool,
+    animated: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VideoSize {
@@ -395,6 +403,8 @@ pub struct Workspace {
     video_decoder: Option<video::Decoder>,
     video_frame: Option<Arc<RenderImage>>,
     video_error: Option<Text>,
+    video_feedback: Option<VideoPlaybackFeedback>,
+    video_feedback_id: u64,
     video_size: VideoSize,
     position: Duration,
     playing: bool,
@@ -668,6 +678,8 @@ impl Workspace {
             video_decoder: None,
             video_frame: None,
             video_error: None,
+            video_feedback: None,
+            video_feedback_id: 0,
             video_size: load_video_size(),
             position: Duration::ZERO,
             playing: false,
@@ -1106,6 +1118,7 @@ impl Workspace {
         self.video_decoder = None;
         self.clear_video_frame(cx);
         self.video_error = None;
+        self.video_feedback = None;
         self.audio = None;
         self.playing = false;
         self.position = Duration::ZERO;
@@ -1867,7 +1880,10 @@ impl Workspace {
         let Some(audio) = &self.audio else {
             return;
         };
+        self.video_feedback = None;
         let path = &audio.path;
+        let show_video_feedback = target.is_none() && audio.video.is_some();
+        let was_playing = self.player.as_ref().is_some_and(Player::playing);
         let duration = self.playback_duration();
         let target = target.or_else(|| {
             (self.player.is_none()
@@ -1899,8 +1915,39 @@ impl Workspace {
             self.start_video(start, cx);
         }
         self.refresh_playhead();
+        if show_video_feedback
+            && was_playing != self.playing
+            && self.playback_error.is_none()
+            && self.video_error.is_none()
+        {
+            self.show_video_playback_feedback(cx);
+        }
         self.sync_activity_timer(cx);
         cx.notify();
+    }
+
+    fn show_video_playback_feedback(&mut self, cx: &Context<Self>) {
+        self.video_feedback_id = self.video_feedback_id.wrapping_add(1);
+        let id = self.video_feedback_id;
+        self.video_feedback = Some(VideoPlaybackFeedback {
+            id,
+            playing: self.playing,
+            animated: motion::animations_enabled(),
+        });
+        let timeout = cx.background_executor().timer(VIDEO_FEEDBACK_DURATION);
+        cx.spawn(async move |this, cx| {
+            timeout.await;
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .video_feedback
+                    .is_some_and(|feedback| feedback.id == id)
+                {
+                    view.video_feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_playhead(&mut self) -> bool {
@@ -1996,6 +2043,7 @@ impl Workspace {
 
     fn video_failed(&mut self, error: &anyhow::Error) {
         self.video_decoder = None;
+        self.video_feedback = None;
         log::error!(target: "播放", "{error:#}");
         self.video_error = Some(Text::VideoFailed);
     }

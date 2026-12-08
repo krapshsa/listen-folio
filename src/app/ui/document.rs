@@ -1,6 +1,7 @@
 use super::{Palette, button, error_banner, outline_button, progress, text_tooltip, timestamp};
 use crate::app::{
-    Document, ExportFormat, HistoryRename, RenameLocation, RenameState, VideoSize, Workspace,
+    Document, ExportFormat, HistoryRename, RenameLocation, RenameState, VIDEO_FEEDBACK_DURATION,
+    VideoPlaybackFeedback, VideoSize, Workspace,
     history::{DOCUMENT_TITLE_LINE_HEIGHT, Entry},
 };
 use crate::i18n::Text;
@@ -159,7 +160,7 @@ impl Workspace {
                                     .w(bounds.width)
                                     .h(bounds.height)
                                     .min_h_0()
-                                    .child(self.video_surface()),
+                                    .child(self.video_surface(cx)),
                             ),
                     )
                 })
@@ -614,9 +615,10 @@ impl Workspace {
         self.has_video() && self.video_size == VideoSize::Large
     }
 
-    fn video_surface(&self) -> Div {
+    fn video_surface(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
         div()
+            .id("video-surface")
             .relative()
             .size_full()
             .min_h_0()
@@ -626,6 +628,11 @@ impl Workspace {
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(palette.video_stage))
+            .when(self.video_error.is_none(), |surface| {
+                surface
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| view.play(None, cx)))
+            })
             .child(match (&self.video_frame, &self.video_error) {
                 (Some(frame), None) => img(Arc::clone(frame))
                     .size_full()
@@ -639,10 +646,13 @@ impl Workspace {
                     .child(self.locale.text(error.unwrap_or(Text::LoadingVideo)))
                     .into_any_element(),
             })
+            .when_some(self.video_feedback, |surface, feedback| {
+                surface.child(video_playback_feedback(feedback, palette))
+            })
     }
 
-    fn large_video_surface(&self, document: &Arc<Document>, cx: &Context<Self>) -> Div {
-        self.video_surface()
+    fn large_video_surface(&self, document: &Arc<Document>, cx: &Context<Self>) -> Stateful<Div> {
+        self.video_surface(cx)
             .children(self.video_subtitle_overlay(document, cx))
     }
 
@@ -677,6 +687,7 @@ impl Workspace {
                 .child(
                     div()
                         .id("video-subtitle-overlay")
+                        .block_mouse_except_scroll()
                         .max_w(px(760.))
                         .px_4()
                         .py_2()
@@ -891,6 +902,41 @@ impl Workspace {
                     }))
             })
     }
+}
+
+fn video_playback_feedback(feedback: VideoPlaybackFeedback, palette: Palette) -> Div {
+    let ink = rgb(palette.caption_ink);
+    let badge = div()
+        .size(px(48.))
+        .rounded_full()
+        .bg(Hsla::from(rgb(palette.caption_backdrop)).opacity(0.82))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .when(feedback.playing, |badge| {
+            badge.text_color(ink).text_size(px(20.)).child("▶")
+        })
+        .when(!feedback.playing, |badge| {
+            badge.children((0..2).map(|_| div().w(px(4.)).h(px(16.)).bg(ink)))
+        });
+    let overlay = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if !feedback.animated {
+        return overlay.child(badge);
+    }
+    overlay.child(badge.with_animation(
+        ("video-playback-feedback", feedback.id),
+        Animation::new(VIDEO_FEEDBACK_DURATION),
+        |badge, progress| {
+            let opacity = ((1. - progress) / 0.75).min(1.);
+            badge.size(px(48. + 6. * progress)).opacity(opacity)
+        },
+    ))
 }
 
 fn source_platform_icon(platform: SourcePlatform, palette: Palette) -> AnyElement {

@@ -121,7 +121,7 @@ impl ScalarAnimator {
     }
 }
 
-fn animations_enabled() -> bool {
+pub(super) fn animations_enabled() -> bool {
     #[cfg(windows)]
     {
         let mut enabled: i32 = 1;
