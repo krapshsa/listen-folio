@@ -96,11 +96,13 @@ impl Tool {
         Self::command_at(&path)
     }
 
-    pub(crate) fn js_runtime_arg() -> Result<OsString> {
-        let path = Self::QuickJs.resolve()?.context(Text::QuickJsMissing)?;
+    pub(crate) fn js_runtime_arg() -> Result<Option<OsString>> {
+        let Some(path) = Self::QuickJs.resolve()? else {
+            return Ok(None);
+        };
         let mut arg = OsString::from("quickjs:");
         arg.push(std::path::absolute(&path)?);
-        Ok(arg)
+        Ok(Some(arg))
     }
 
     fn command_at(path: &Path) -> Result<Command> {

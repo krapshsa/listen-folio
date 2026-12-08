@@ -13,6 +13,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -23,12 +24,27 @@ pub use preview::{
 };
 
 const YT_DLP_PROGRESS_PREFIX: &str = "LISTENFOLIO_PROGRESS\t";
+const DOWNLOAD_ID_FILE: &str = "download-id.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcePlatform {
     YouTube,
     X,
     Web,
+}
+
+impl SourcePlatform {
+    fn configure_yt_dlp(self, command: &mut Command) -> Result<()> {
+        let runtime = match self {
+            Self::YouTube => Some(Tool::js_runtime_arg()?.context(Text::QuickJsMissing)?),
+            Self::X => None,
+            Self::Web => Tool::js_runtime_arg()?,
+        };
+        if let Some(runtime) = runtime {
+            command.arg("--js-runtimes").arg(runtime);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +56,10 @@ pub struct SourceLink {
 impl SourceLink {
     pub fn from_url(input: &str) -> Option<Self> {
         let url = parse_http_url(input).ok()?;
-        if let Some(Ok(source)) = parse_youtube_url(&url) {
+        if let Some(source) = parse_youtube_url(&url) {
             return source.source_link();
         }
-        if let Some(Ok(source)) = parse_x_url(&url) {
+        if let Some(source) = parse_x_url(&url) {
             return source.source_link();
         }
         Some(Self {
@@ -69,35 +85,53 @@ pub enum Source {
         video_index: Option<u32>,
         options: RemoteOptions,
     },
+    Web(WebSource),
+}
+
+#[derive(Clone)]
+pub struct WebSource {
+    url: Url,
+    selection: Option<WebSelection>,
+    options: RemoteOptions,
+}
+
+#[derive(Clone)]
+struct WebSelection {
+    index: u32,
+    media_id: Option<String>,
 }
 
 impl Source {
     pub fn from_url(input: &str) -> std::result::Result<Self, Text> {
         let url = parse_http_url(input)?;
-        if let Some(parsed) = parse_youtube_url(&url) {
-            return parsed;
+        if let Some(source) = parse_youtube_url(&url) {
+            return Ok(source);
         }
-        if let Some(parsed) = parse_x_url(&url) {
-            return parsed;
+        if let Some(source) = parse_x_url(&url) {
+            return Ok(source);
         }
         let name = url
             .path_segments()
             .and_then(|mut segments| segments.next_back())
             .unwrap_or_default();
-        if !matches!(Format::from_path(Path::new(name)), Some(Format::Mp3)) {
-            return Err(Text::UnsupportedUrl);
+        if matches!(Format::from_path(Path::new(name)), Some(Format::Mp3)) {
+            return Ok(Self::Mp3 {
+                name: name.to_owned(),
+                url,
+            });
         }
-        Ok(Self::Mp3 {
-            name: name.to_owned(),
+        Ok(Self::Web(WebSource {
             url,
-        })
+            selection: None,
+            options: RemoteOptions::default(),
+        }))
     }
 
     pub fn supports_preview(&self) -> bool {
-        matches!(self, Self::YouTube { .. } | Self::X { .. })
+        matches!(self, Self::YouTube { .. } | Self::X { .. } | Self::Web(_))
     }
 
-    pub fn with_preview_options(&self, video_index: u32, options: RemoteOptions) -> Self {
+    pub fn with_preview_options(&self, selected: &PreviewItem, options: RemoteOptions) -> Self {
         match self {
             Self::YouTube { id, .. } => Self::YouTube {
                 id: id.clone(),
@@ -105,9 +139,17 @@ impl Source {
             },
             Self::X { id, .. } => Self::X {
                 id: id.clone(),
-                video_index: Some(video_index),
+                video_index: Some(selected.index),
                 options,
             },
+            Self::Web(web) => Self::Web(WebSource {
+                url: web.url.clone(),
+                selection: Some(WebSelection {
+                    index: selected.index,
+                    media_id: selected.media_id.clone(),
+                }),
+                options,
+            }),
             other => other.clone(),
         }
     }
@@ -134,6 +176,7 @@ impl Source {
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("X · {id}")),
+            Self::Web(_) => self.stem(locale).to_owned(),
         }
     }
 
@@ -153,6 +196,13 @@ impl Source {
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .unwrap_or(id),
+            Self::Web(WebSource { url, options, .. }) => options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .or_else(|| url.host_str())
+                .unwrap_or(locale.text(Text::MediaFile)),
         }
     }
 
@@ -164,6 +214,15 @@ impl Source {
             Self::Mp3 { .. } => "MP3",
             Self::YouTube { .. } => "YouTube",
             Self::X { .. } => "X",
+            Self::Web(web)
+                if matches!(
+                    web.url.host_str(),
+                    Some("instagram.com" | "www.instagram.com")
+                ) =>
+            {
+                "Instagram"
+            }
+            Self::Web(_) => locale.text(Text::WebMedia),
         }
     }
 
@@ -177,7 +236,7 @@ impl Source {
                 platform: SourcePlatform::X,
                 url: x_status_url(id),
             }),
-            Self::Mp3 { url, .. } => Some(SourceLink {
+            Self::Mp3 { url, .. } | Self::Web(WebSource { url, .. }) => Some(SourceLink {
                 platform: SourcePlatform::Web,
                 url: url.as_str().to_owned(),
             }),
@@ -206,7 +265,7 @@ pub(super) fn x_status_url(id: &str) -> String {
     format!("https://x.com/i/status/{id}")
 }
 
-fn parse_youtube_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
+fn parse_youtube_url(url: &Url) -> Option<Source> {
     let mut parts = url.path_segments().into_iter().flatten();
     let first = parts.next();
     let youtube_id = match (url.host_str(), first) {
@@ -229,15 +288,15 @@ fn parse_youtube_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     {
-        return Some(Err(Text::InvalidYouTubeId));
+        return None;
     }
-    Some(Ok(Source::YouTube {
+    Some(Source::YouTube {
         id: youtube_id,
         options: RemoteOptions::default(),
-    }))
+    })
 }
 
-fn parse_x_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
+fn parse_x_url(url: &Url) -> Option<Source> {
     if !matches!(
         url.host_str(),
         Some(
@@ -255,9 +314,6 @@ fn parse_x_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
     while segments.last() == Some(&"") {
         segments.pop();
     }
-    if matches!(segments.as_slice(), ["i", "spaces", ..] | ["spaces", ..]) {
-        return Some(Err(Text::XSpacesUnsupported));
-    }
     let (id, rest) = match segments.as_slice() {
         ["i", "web", "status" | "statuses", id, rest @ ..]
         | ["i", "status" | "statuses", id, rest @ ..] => (*id, rest),
@@ -266,34 +322,21 @@ fn parse_x_url(url: &Url) -> Option<std::result::Result<Source, Text>> {
         {
             (*id, rest)
         }
-        ["i", "web", "status" | "statuses"]
-        | ["i", "status" | "statuses"]
-        | [_, "status" | "statuses"] => return Some(Err(Text::InvalidXStatusId)),
-        _ => return Some(Err(Text::UnsupportedUrl)),
+        _ => return None,
     };
     if id.is_empty() || id.len() > 20 || !id.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(Err(Text::InvalidXStatusId));
+        return None;
     }
-    let video_index = match parse_x_video_index(rest) {
-        Ok(index) => index,
-        Err(error) => return Some(Err(error)),
+    let video_index = match rest {
+        [] => None,
+        ["video", index] => Some(index.parse::<u32>().ok().filter(|&number| number > 0)?),
+        _ => return None,
     };
-    Some(Ok(Source::X {
+    Some(Source::X {
         id: id.to_owned(),
         video_index,
         options: RemoteOptions::default(),
-    }))
-}
-
-fn parse_x_video_index(rest: &[&str]) -> std::result::Result<Option<u32>, Text> {
-    match rest {
-        [] => Ok(None),
-        ["video", index] => match index.parse::<u32>() {
-            Ok(index) if index >= 1 => Ok(Some(index)),
-            _ => Err(Text::InvalidXStatusId),
-        },
-        _ => Err(Text::UnsupportedUrl),
-    }
+    })
 }
 
 pub(super) fn download_mp3(
@@ -360,7 +403,7 @@ struct YtDlpRequest<'a> {
     format: &'a str,
     playlist_item: Option<u32>,
     subtitle_lang: Option<&'a str>,
-    use_js_runtime: bool,
+    platform: SourcePlatform,
 }
 
 enum YtDlpOutcome {
@@ -381,7 +424,7 @@ pub(super) fn download_youtube(
         format: "bv[height<=720]+ba/b[ext=mp4]/bv+ba/ba[ext=m4a]/ba[ext=webm]",
         playlist_item: None,
         subtitle_lang: options.subtitle_lang.as_deref(),
-        use_js_runtime: true,
+        platform: SourcePlatform::YouTube,
     };
     if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
         bail!("無法下載 YouTube 媒體：{details}");
@@ -420,7 +463,7 @@ pub(super) fn download_x(
         // Default to the first video on multi-video posts unless a specific /video/N was requested.
         playlist_item: Some(video_index.unwrap_or(1)),
         subtitle_lang: options.subtitle_lang.as_deref(),
-        use_js_runtime: false,
+        platform: SourcePlatform::X,
     };
     if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
         if let Some(reason) = classify_x_download_error(&details) {
@@ -446,6 +489,48 @@ pub(super) fn download_x(
     })
 }
 
+impl WebSource {
+    pub(super) fn download(
+        &self,
+        directory: &Path,
+        control: &TranscriptionControl,
+        on_stage: &impl Fn(Preparation),
+    ) -> Result<DownloadedMedia> {
+        let selection = self.selection.as_ref().context("尚未選擇要匯入的媒體")?;
+        let request = YtDlpRequest {
+            url: self.url.as_str(),
+            format: "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b/ba/best*",
+            playlist_item: Some(selection.index),
+            subtitle_lang: self.options.subtitle_lang.as_deref(),
+            platform: SourcePlatform::Web,
+        };
+        if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
+            return Err(anyhow::anyhow!("無法下載網路媒體：{details}")
+                .context(classify_web_error(&details).unwrap_or(Text::MediaPreparationFailed)));
+        }
+        let path = directory.join("source.mkv");
+        ensure!(path.is_file(), Text::WebNoMedia);
+        selection.verify_download(directory)?;
+        Ok(DownloadedMedia {
+            has_video: super::downloaded_media_has_video(&path, directory, control)?,
+            path,
+            subtitles: load_downloaded_subtitles(directory, request.subtitle_lang),
+        })
+    }
+}
+
+impl WebSelection {
+    fn verify_download(&self, directory: &Path) -> Result<()> {
+        let id = fs::read_to_string(directory.join(DOWNLOAD_ID_FILE))
+            .context("無法確認下載的媒體項目")?;
+        let id: String = serde_json::from_str(&id).context("無法解析下載的媒體項目")?;
+        if let Some(expected) = &self.media_id {
+            ensure!(id == *expected, Text::WebSelectionChanged);
+        }
+        Ok(())
+    }
+}
+
 fn run_yt_dlp(
     request: &YtDlpRequest<'_>,
     directory: &Path,
@@ -456,10 +541,7 @@ fn run_yt_dlp(
     let mut command = Tool::YtDlp.command()?;
     let ffmpeg = Tool::Ffmpeg.command()?;
     command.arg("--ffmpeg-location").arg(ffmpeg.get_program());
-    if request.use_js_runtime {
-        let js_runtime = Tool::js_runtime_arg()?;
-        command.arg("--js-runtimes").arg(js_runtime);
-    }
+    request.platform.configure_yt_dlp(&mut command)?;
     let mut output_log = ChildLog::new("yt-dlp", directory)?;
     command.args(["--ignore-config", "--no-plugin-dirs"]);
     match request.playlist_item {
@@ -469,6 +551,20 @@ fn run_yt_dlp(
         None => {
             command.arg("--no-playlist");
         }
+    }
+    if request.platform == SourcePlatform::Web {
+        command.args([
+            "--no-playlist",
+            "--match-filters",
+            "!is_live & live_status !=? is_upcoming",
+            "--remux-video",
+            "mkv",
+            "--no-simulate",
+            "--progress",
+            "--print-to-file",
+            "after_move:%(id)j",
+            DOWNLOAD_ID_FILE,
+        ]);
     }
     if let Some(lang) = request.subtitle_lang {
         command.args([
@@ -587,6 +683,37 @@ fn classify_x_download_error(details: &str) -> Option<Text> {
     }
 }
 
+fn classify_web_error(details: &str) -> Option<Text> {
+    let lower = details.to_ascii_lowercase();
+    if lower.contains("rate-limit")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("http error 429")
+    {
+        Some(Text::WebRateLimited)
+    } else if lower.contains("empty media response") {
+        None
+    } else if lower.contains("requires authentication")
+        || lower.contains("requires login")
+        || lower.contains("login is required")
+        || lower.contains("log in to access")
+        || lower.contains("sign in to confirm")
+        || lower.contains("restricted video")
+        || lower.contains("redirected to the login page")
+        || lower.contains("registered users who follow")
+    {
+        Some(Text::WebLoginRequired)
+    } else if lower.contains("unsupported url")
+        || lower.contains("no video formats found")
+        || lower.contains("no video could be found")
+        || lower.contains("there is no video in this post")
+    {
+        Some(Text::WebNoMedia)
+    } else {
+        None
+    }
+}
+
 fn parse_yt_dlp_progress(line: &str) -> Option<Preparation> {
     if let Some(rest) = line.strip_prefix(YT_DLP_PROGRESS_PREFIX) {
         let mut fields = rest.split('\t');
@@ -662,11 +789,25 @@ mod tests {
         for link in [
             "file:///tmp/test.mp3",
             "https://user:password@host.test/test.mp3",
+        ] {
+            assert!(Source::from_url(link).is_err(), "{link}");
+        }
+    }
+
+    #[test]
+    fn passes_other_http_urls_to_web_preview_with_their_parameters() {
+        for link in [
+            "https://www.instagram.com/p/aye83DjauH/?img_index=2&igsh=example",
+            "https://www.instagram.com/reel/Chunk8-jurw/",
+            "https://www.instagram.com/share/reel/example/",
+            "https://example.com/watch?id=42&token=signature",
             "https://youtube.com.host.test/watch?v=jNQXAC9IVRw",
             "https://www.youtube.com/playlist?list=example",
             "https://youtu.be/invalid/id",
         ] {
-            assert!(Source::from_url(link).is_err(), "{link}");
+            let source = Source::from_url(link).unwrap();
+            assert!(source.supports_preview());
+            assert!(matches!(source, Source::Web(web) if web.url.as_str() == link));
         }
     }
 
@@ -714,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_x_video_urls_and_rejects_spaces_and_invalid_paths() {
+    fn keeps_x_video_selection_and_passes_other_x_urls_to_web_preview() {
         for link in [
             "https://x.com/rustlang/status/1845123456789012345",
             "https://www.x.com/rustlang/statuses/1845123456789012345/",
@@ -738,23 +879,28 @@ mod tests {
             "https://x.com/i/spaces/1vOxwExample",
             "https://twitter.com/i/spaces/1vOxwExample/peek",
             "https://x.com/spaces/1vOxwExample",
-        ] {
-            assert_eq!(Source::from_url(link).err(), Some(Text::XSpacesUnsupported), "{link}");
-        }
-        for link in [
             "https://x.com/rustlang/status/not-a-number",
             "https://x.com/rustlang/status/",
             "https://x.com/rustlang/status/1845123456789012345/video/0",
-        ] {
-            assert_eq!(Source::from_url(link).err(), Some(Text::InvalidXStatusId), "{link}");
-        }
-        for link in [
             "https://x.com/rustlang",
             "https://x.com/rustlang/status/1845123456789012345/photo/1",
             "https://x.com.host.test/rustlang/status/1845123456789012345",
         ] {
-            assert_eq!(Source::from_url(link).err(), Some(Text::UnsupportedUrl), "{link}");
+            assert!(
+                matches!(Source::from_url(link).unwrap(), Source::Web(_)),
+                "{link}"
+            );
         }
+    }
+
+    #[test]
+    fn does_not_assume_an_empty_instagram_response_requires_login() {
+        assert_eq!(
+            classify_web_error(
+                "Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in."
+            ),
+            None
+        );
     }
 
     #[test]

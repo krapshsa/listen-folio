@@ -1048,7 +1048,7 @@ impl Workspace {
             title: Some(title),
             subtitle_lang,
         };
-        let source = loaded.preview.source.with_preview_options(item.index, options);
+        let source = loaded.preview.source.with_preview_options(item, options);
         self.accept_source(source, cx);
     }
 
@@ -1249,9 +1249,9 @@ impl Workspace {
         self.transcribing = Some(Transcription {
             control: Arc::clone(&control),
             phase: TranscriptionPhase::PreparingAudio(match source {
-                import::Source::YouTube { .. } | import::Source::X { .. } => {
-                    import::Preparation::ResolvingVideo
-                }
+                import::Source::YouTube { .. }
+                | import::Source::X { .. }
+                | import::Source::Web(_) => import::Preparation::ResolvingVideo,
                 import::Source::Mp3 { .. } => import::Preparation::Downloading {
                     downloaded: 0,
                     total: None,
@@ -1625,14 +1625,24 @@ impl Workspace {
                         self.url_preview = Some(UrlPreview::Ready(Box::new(loaded)));
                     }
                     Err(error) => {
-                        self.url_preview = None;
-                        log::error!(target: "匯入", "{error:#}");
-                        self.error = Some(
-                            error
-                                .downcast_ref::<Text>()
-                                .copied()
-                                .unwrap_or(Text::MediaPreparationFailed),
+                        let web = matches!(
+                            self.url_preview.take(),
+                            Some(UrlPreview::Loading {
+                                source: import::Source::Web(_),
+                                ..
+                            })
                         );
+                        log::error!(target: "匯入", "{error:#}");
+                        let text = error.downcast_ref::<Text>().copied().unwrap_or(if web {
+                            Text::WebPreviewFailed
+                        } else {
+                            Text::MediaPreparationFailed
+                        });
+                        if web && !matches!(text, Text::YtDlpMissing | Text::QuickJsMissing) {
+                            self.url_error = Some(text);
+                        } else {
+                            self.error = Some(text);
+                        }
                     }
                 }
             }

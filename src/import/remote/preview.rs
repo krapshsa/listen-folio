@@ -1,4 +1,4 @@
-use super::{Source, classify_x_download_error};
+use super::{Source, SourcePlatform, classify_web_error, classify_x_download_error};
 use crate::{diagnostics::ChildLog, i18n::Text, import::Tool};
 use anyhow::{Context, Result, bail, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
@@ -13,6 +13,7 @@ use std::{
 use url::Url;
 
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const WEB_PREVIEW_RANGE: &str = "1:12";
 const MAX_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PREVIEW_TITLE_CHARS: usize = 120;
 
@@ -49,6 +50,7 @@ pub struct PreviewThumbnail {
 #[derive(Clone)]
 pub struct PreviewItem {
     pub index: u32,
+    pub(super) media_id: Option<String>,
     pub title: String,
     pub duration: Option<Duration>,
     pub thumbnail: Option<PreviewThumbnail>,
@@ -65,6 +67,9 @@ pub struct RemotePreview {
 
 #[derive(Default, Deserialize)]
 struct YtDlpInfo {
+    id: Option<String>,
+    playlist_index: Option<u32>,
+    live_status: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -84,7 +89,26 @@ struct YtDlpInfo {
     #[serde(default)]
     automatic_captions: BTreeMap<String, Vec<YtDlpCaption>>,
     #[serde(default)]
-    entries: Option<Vec<YtDlpInfo>>,
+    entries: Option<Vec<Option<YtDlpInfo>>>,
+}
+
+impl YtDlpInfo {
+    fn is_importable_web_item(&self) -> bool {
+        !self.is_live_or_upcoming()
+            && self.entries.is_none()
+            && self.formats.iter().any(|format| {
+                format.url.as_ref().is_some_and(|url| !url.is_empty())
+                    && format.vcodec.as_deref() != Some("images")
+                    && !matches!(
+                        format.ext.as_deref(),
+                        Some("mhtml" | "jpg" | "jpeg" | "png" | "webp" | "gif" | "svg")
+                    )
+            })
+    }
+
+    fn is_live_or_upcoming(&self) -> bool {
+        matches!(self.live_status.as_deref(), Some("is_live" | "is_upcoming"))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -99,6 +123,9 @@ struct YtDlpThumbnail {
 
 #[derive(Default, Deserialize)]
 struct YtDlpFormat {
+    url: Option<String>,
+    ext: Option<String>,
+    vcodec: Option<String>,
     #[serde(default)]
     acodec: Option<String>,
     #[serde(default)]
@@ -119,15 +146,9 @@ struct YtDlpCaption {
     name: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PreviewPlatform {
-    YouTube,
-    X,
-}
-
 struct MetadataTarget {
     url: String,
-    platform: PreviewPlatform,
+    platform: SourcePlatform,
     requested_index: Option<u32>,
 }
 
@@ -135,34 +156,44 @@ pub fn probe(source: &Source, control: &TranscriptionControl) -> Result<RemotePr
     let target = match source {
         Source::YouTube { id, .. } => MetadataTarget {
             url: super::youtube_watch_url(id),
-            platform: PreviewPlatform::YouTube,
+            platform: SourcePlatform::YouTube,
             requested_index: None,
         },
         Source::X {
             id, video_index, ..
         } => MetadataTarget {
             url: super::x_status_url(id),
-            platform: PreviewPlatform::X,
+            platform: SourcePlatform::X,
             requested_index: *video_index,
         },
-        _ => bail!("僅支援 YouTube 與 X 網址預覽"),
+        Source::Web(web) => MetadataTarget {
+            url: web.url.as_str().to_owned(),
+            platform: SourcePlatform::Web,
+            requested_index: None,
+        },
+        _ => bail!("此來源無法預覽"),
     };
 
     let directory = tempfile::tempdir().context("無法建立預覽暫存目錄")?;
-    let json = run_yt_dlp_metadata(&target, directory.path(), control)?;
-    let root: YtDlpInfo = serde_json::from_str(&json).context("無法解析影片中繼資料")?;
+    let root = run_yt_dlp_metadata(&target, directory.path(), control)?;
+    if target.platform == SourcePlatform::Web && root.is_live_or_upcoming() {
+        bail!(Text::WebLiveUnavailable);
+    }
     let fallback_title = source.name(crate::i18n::Locale::default());
     let mut items = build_preview_items(root, &fallback_title, target.platform, control)?;
     ensure!(!control.cancelled(), "已取消預覽");
     if items.is_empty() {
-        if target.platform == PreviewPlatform::X {
-            return Err(anyhow::anyhow!("X 貼文未包含可下載的影片").context(Text::XNoVideo));
+        match target.platform {
+            SourcePlatform::YouTube => bail!("未取得影片資訊"),
+            SourcePlatform::X => {
+                return Err(anyhow::anyhow!("X 貼文未包含可下載的影片").context(Text::XNoVideo));
+            }
+            SourcePlatform::Web => bail!(Text::WebNoMedia),
         }
-        bail!("未取得影片資訊");
     }
 
     // Keep only the first item on YouTube even if metadata unexpectedly includes entries.
-    if target.platform == PreviewPlatform::YouTube && items.len() > 1 {
+    if target.platform == SourcePlatform::YouTube && items.len() > 1 {
         items.truncate(1);
     }
     let selected_index = target
@@ -182,18 +213,27 @@ fn run_yt_dlp_metadata(
     target: &MetadataTarget,
     directory: &Path,
     control: &TranscriptionControl,
-) -> Result<String> {
+) -> Result<YtDlpInfo> {
     ensure!(!control.cancelled(), "已取消預覽");
     let mut command = Tool::YtDlp.command()?;
-    if target.platform == PreviewPlatform::YouTube {
-        command.arg("--js-runtimes").arg(Tool::js_runtime_arg()?);
-    }
+    target.platform.configure_yt_dlp(&mut command)?;
     let metadata_path = directory.join("metadata.json");
     let stdout_file = File::create(&metadata_path).context("無法建立預覽輸出檔")?;
     let mut error_log = ChildLog::new("yt-dlp", directory)?;
     command.args(["--ignore-config", "--no-plugin-dirs"]);
-    if target.platform == PreviewPlatform::YouTube {
-        command.arg("--no-playlist");
+    match target.platform {
+        SourcePlatform::YouTube => {
+            command.arg("--no-playlist");
+        }
+        SourcePlatform::Web => {
+            command.args([
+                "--no-playlist",
+                "--playlist-items",
+                WEB_PREVIEW_RANGE,
+                "--ignore-no-formats-error",
+            ]);
+        }
+        SourcePlatform::X => {}
     }
     command
         .args([
@@ -219,17 +259,37 @@ fn run_yt_dlp_metadata(
         |_| true,
     )?
     .context("已取消預覽")?;
-    if !status.success() {
-        let details = error_log.tail()?;
-        if target.platform == PreviewPlatform::X
-            && let Some(reason) = classify_x_download_error(&details)
-        {
-            return Err(anyhow::anyhow!("無法載入 X 預覽：{details}").context(reason));
-        }
-        bail!("無法載入影片資訊：{details}");
+    if status.success() {
+        return read_metadata(&metadata_path);
     }
+    // A failed web playlist entry can leave usable metadata for other entries.
+    if target.platform == SourcePlatform::Web
+        && let Ok(root) = read_metadata(&metadata_path)
+        && root.entries.as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .flatten()
+                .any(YtDlpInfo::is_importable_web_item)
+        })
+    {
+        return Ok(root);
+    }
+    let details = error_log.tail()?;
+    if target.platform == SourcePlatform::X
+        && let Some(reason) = classify_x_download_error(&details)
+    {
+        return Err(anyhow::anyhow!("無法載入 X 預覽：{details}").context(reason));
+    }
+    if target.platform == SourcePlatform::Web {
+        return Err(anyhow::anyhow!("無法載入媒體資訊：{details}")
+            .context(classify_web_error(&details).unwrap_or(Text::WebPreviewFailed)));
+    }
+    bail!("無法載入影片資訊：{details}");
+}
+
+fn read_metadata(path: &Path) -> Result<YtDlpInfo> {
     let mut raw = Vec::new();
-    File::open(&metadata_path)
+    File::open(path)
         .context("無法讀取預覽資訊")?
         .take(MAX_METADATA_BYTES + 1)
         .read_to_end(&mut raw)
@@ -238,28 +298,33 @@ fn run_yt_dlp_metadata(
         raw.len() as u64 <= MAX_METADATA_BYTES,
         "預覽資訊超出預期大小上限"
     );
-    String::from_utf8(raw).context("預覽 JSON 不是有效的 UTF-8")
+    serde_json::from_slice(&raw).context("無法解析媒體中繼資料")
 }
 
 fn build_preview_items(
-    root: YtDlpInfo,
+    mut root: YtDlpInfo,
     fallback_title: &str,
-    platform: PreviewPlatform,
+    platform: SourcePlatform,
     control: &TranscriptionControl,
 ) -> Result<Vec<PreviewItem>> {
-    let is_playlist = root.entries.as_ref().is_some_and(|list| !list.is_empty());
-    let parent_title = is_playlist
-        .then(|| root.title.clone().or_else(|| root.description.clone()))
-        .flatten();
-    let entries = match root.entries {
-        Some(entries) if !entries.is_empty() => entries,
-        _ => vec![root],
-    };
+    let web = platform == SourcePlatform::Web;
+    let entries = root
+        .entries
+        .take()
+        .filter(|entries| web || !entries.is_empty());
+    let parent_title = entries
+        .as_ref()
+        .and_then(|_| root.title.clone().or_else(|| root.description.clone()));
+    let entries = entries.unwrap_or_else(|| vec![Some(root)]);
     let thumbnail_agent =
         crate::mirror::http_agent(Duration::from_secs(8), Duration::from_secs(10));
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         ensure!(!control.cancelled(), "已取消預覽");
+        let Some(entry) = entry else { continue };
+        if web && !entry.is_importable_web_item() {
+            continue;
+        }
         let title = choose_title(
             entry.title.as_deref(),
             entry.description.as_deref(),
@@ -275,8 +340,15 @@ fn build_preview_items(
             extract_eligible_subtitles(&entry, detected_language.as_deref(), platform);
         let thumbnail = choose_thumbnail_url(&entry)
             .and_then(|url| fetch_thumbnail(&thumbnail_agent, &url, control));
+        let position = (idx + 1) as u32;
+        let index = if web {
+            entry.playlist_index.unwrap_or(position)
+        } else {
+            position
+        };
         items.push(PreviewItem {
-            index: (idx + 1) as u32,
+            index,
+            media_id: entry.id,
             title,
             duration,
             thumbnail,
@@ -391,7 +463,7 @@ fn detect_language_from_audio_formats(formats: &[YtDlpFormat]) -> Option<String>
 fn extract_eligible_subtitles(
     info: &YtDlpInfo,
     detected_language: Option<&str>,
-    platform: PreviewPlatform,
+    platform: SourcePlatform,
 ) -> Vec<SubtitleTrack> {
     let mut candidates: Vec<SubtitleTrack> = info
         .subtitles
@@ -410,7 +482,7 @@ fn extract_eligible_subtitles(
 
     if let Some(video_lang) = detected_language {
         candidates.retain(|track| base_language(&track.lang).as_deref() == Some(video_lang));
-    } else if platform == PreviewPlatform::YouTube {
+    } else if platform == SourcePlatform::YouTube {
         // Without a detected spoken language on YouTube, only trust manual subtitles when
         // every manual track belongs to a single base language (no multi-language translations).
         let bases: HashSet<String> = candidates
@@ -563,6 +635,48 @@ fn detect_thumbnail_format(bytes: &[u8]) -> Option<ThumbnailFormat> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn web_preview_skips_non_media_entries_and_preserves_download_positions() {
+        let root = serde_json::from_str(
+            r#"{
+            "title": "Carousel",
+            "entries": [
+                null,
+                {"id": "photo", "formats": []},
+                {"id": "video", "formats": [{"url": "https://example.com/video.mp4"}]},
+                {"id": "audio", "playlist_index": 7,
+                 "formats": [{"url": "https://example.com/audio.m4a", "vcodec": "none"}]},
+                {"id": "storyboard", "formats": [{"url": "https://example.com/storyboard",
+                                                     "ext": "mhtml", "vcodec": "images"}]}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let items = build_preview_items(
+            root,
+            "Web",
+            SourcePlatform::Web,
+            &TranscriptionControl::default(),
+        )
+        .unwrap();
+        let selections: Vec<_> = items
+            .iter()
+            .map(|entry| (entry.index, entry.media_id.as_deref()))
+            .collect();
+        assert_eq!(selections, [(3, Some("video")), (7, Some("audio"))]);
+    }
+
+    #[test]
+    fn x_preview_keeps_video_numbers_in_response_order() {
+        let root = serde_json::from_str(
+            r#"{"entries": [{"playlist_index": 7}, {"playlist_index": 9}]}"#,
+        )
+        .unwrap();
+        let items = build_preview_items(root, "X", SourcePlatform::X, &TranscriptionControl::default())
+            .unwrap();
+        assert_eq!(items.iter().map(|entry| entry.index).collect::<Vec<_>>(), [1, 2]);
+    }
+
     fn caption(ext: &str, url: &str, name: Option<&str>) -> YtDlpCaption {
         YtDlpCaption {
             ext: Some(ext.into()),
@@ -623,7 +737,7 @@ mod tests {
         let detected = detect_original_language(&info);
         assert_eq!(detected.as_deref(), Some("en"));
         let eligible =
-            extract_eligible_subtitles(&info, detected.as_deref(), PreviewPlatform::YouTube);
+            extract_eligible_subtitles(&info, detected.as_deref(), SourcePlatform::YouTube);
         assert_eq!(
             eligible,
             vec![SubtitleTrack {
@@ -649,7 +763,7 @@ mod tests {
         );
         let detected = detect_original_language(&info);
         assert!(
-            extract_eligible_subtitles(&info, detected.as_deref(), PreviewPlatform::YouTube)
+            extract_eligible_subtitles(&info, detected.as_deref(), SourcePlatform::YouTube)
                 .is_empty()
         );
     }

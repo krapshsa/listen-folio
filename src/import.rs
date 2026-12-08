@@ -148,6 +148,11 @@ pub fn prepare(
                 remote::download_x(id, *video_index, options, dir, control, &on_stage)
             });
         }
+        Source::Web(web) => {
+            return prepare_remote_video(control, &on_stage, |dir| {
+                web.download(dir, control, &on_stage)
+            });
+        }
     };
     ensure!(!control.cancelled(), "轉錄已停止");
     match Format::from_path(path).context("僅支援 MP3、MP4 和 M4A")? {
@@ -291,6 +296,35 @@ fn ffmpeg_input(path: &Path) -> Result<std::process::Command> {
         ])
         .arg(std::path::absolute(path)?);
     Ok(command)
+}
+
+fn downloaded_media_has_video(
+    path: &Path,
+    directory: &Path,
+    control: &TranscriptionControl,
+) -> Result<bool> {
+    let mut output_log = ChildLog::new("FFmpeg", directory)?;
+    let mut command = ffmpeg_input(path)?;
+    // The uppercase selector excludes attached cover art in audio downloads.
+    command.args([
+        "-map",
+        "0:V:0",
+        "-c",
+        "copy",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]);
+    if run_ffmpeg(&mut command, control, &mut output_log, |_| true)?.success() {
+        return Ok(true);
+    }
+    let details = output_log.tail()?;
+    if details.contains("matches no streams") {
+        return Ok(false);
+    }
+    bail!("無法檢查媒體的影片軌：{details}")
 }
 
 fn write_silent_track(path: &Path, directory: &Path, control: &TranscriptionControl) -> Result<()> {
