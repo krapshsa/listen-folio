@@ -2,7 +2,7 @@ use super::{Source, SourcePlatform, classify_web_error, classify_x_download_erro
 use crate::{diagnostics::ChildLog, i18n::Text, import::Tool};
 use anyhow::{Context, Result, bail, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -65,10 +65,23 @@ pub struct RemotePreview {
     pub selected_index: usize,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Default, Deserialize)]
 struct YtDlpInfo {
+    #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
     playlist_index: Option<u32>,
+    #[serde(default)]
+    is_live: Option<bool>,
+    #[serde(default)]
     live_status: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -78,15 +91,15 @@ struct YtDlpInfo {
     duration: Option<f64>,
     #[serde(default)]
     thumbnail: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     thumbnails: Vec<YtDlpThumbnail>,
     #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     formats: Vec<YtDlpFormat>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     subtitles: BTreeMap<String, Vec<YtDlpCaption>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     automatic_captions: BTreeMap<String, Vec<YtDlpCaption>>,
     #[serde(default)]
     entries: Option<Vec<Option<YtDlpInfo>>>,
@@ -107,7 +120,8 @@ impl YtDlpInfo {
     }
 
     fn is_live_or_upcoming(&self) -> bool {
-        matches!(self.live_status.as_deref(), Some("is_live" | "is_upcoming"))
+        self.is_live == Some(true)
+            || matches!(self.live_status.as_deref(), Some("is_live" | "is_upcoming"))
     }
 }
 
@@ -123,8 +137,11 @@ struct YtDlpThumbnail {
 
 #[derive(Default, Deserialize)]
 struct YtDlpFormat {
+    #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
     ext: Option<String>,
+    #[serde(default)]
     vcodec: Option<String>,
     #[serde(default)]
     acodec: Option<String>,
@@ -176,26 +193,8 @@ pub fn probe(source: &Source, control: &TranscriptionControl) -> Result<RemotePr
 
     let directory = tempfile::tempdir().context("無法建立預覽暫存目錄")?;
     let root = run_yt_dlp_metadata(&target, directory.path(), control)?;
-    if target.platform == SourcePlatform::Web && root.is_live_or_upcoming() {
-        bail!(Text::WebLiveUnavailable);
-    }
     let fallback_title = source.name(crate::i18n::Locale::default());
-    let mut items = build_preview_items(root, &fallback_title, target.platform, control)?;
-    ensure!(!control.cancelled(), "已取消預覽");
-    if items.is_empty() {
-        match target.platform {
-            SourcePlatform::YouTube => bail!("未取得影片資訊"),
-            SourcePlatform::X => {
-                return Err(anyhow::anyhow!("X 貼文未包含可下載的影片").context(Text::XNoVideo));
-            }
-            SourcePlatform::Web => bail!(Text::WebNoMedia),
-        }
-    }
-
-    // Keep only the first item on YouTube even if metadata unexpectedly includes entries.
-    if target.platform == SourcePlatform::YouTube && items.len() > 1 {
-        items.truncate(1);
-    }
+    let items = resolve_preview_items(root, &fallback_title, target.platform, control)?;
     let selected_index = target
         .requested_index
         .and_then(|requested| items.iter().position(|item| item.index == requested))
@@ -207,6 +206,42 @@ pub fn probe(source: &Source, control: &TranscriptionControl) -> Result<RemotePr
         items,
         selected_index,
     })
+}
+
+fn resolve_preview_items(
+    root: YtDlpInfo,
+    fallback_title: &str,
+    platform: SourcePlatform,
+    control: &TranscriptionControl,
+) -> Result<Vec<PreviewItem>> {
+    let has_live_web_entry = platform == SourcePlatform::Web
+        && (root.is_live_or_upcoming()
+            || root.entries.as_ref().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .flatten()
+                    .any(YtDlpInfo::is_live_or_upcoming)
+            }));
+    if platform == SourcePlatform::Web && root.is_live_or_upcoming() {
+        bail!(Text::WebLiveUnavailable);
+    }
+    let mut items = build_preview_items(root, fallback_title, platform, control)?;
+    ensure!(!control.cancelled(), "已取消預覽");
+    if items.is_empty() {
+        match platform {
+            SourcePlatform::YouTube => bail!("未取得影片資訊"),
+            SourcePlatform::X => {
+                return Err(anyhow::anyhow!("X 貼文未包含可下載的影片").context(Text::XNoVideo));
+            }
+            SourcePlatform::Web if has_live_web_entry => bail!(Text::WebLiveUnavailable),
+            SourcePlatform::Web => bail!(Text::WebNoMedia),
+        }
+    }
+    // Keep only the first item on YouTube even if metadata unexpectedly includes entries.
+    if platform == SourcePlatform::YouTube && items.len() > 1 {
+        items.truncate(1);
+    }
+    Ok(items)
 }
 
 fn run_yt_dlp_metadata(
@@ -640,9 +675,13 @@ mod tests {
         let root = serde_json::from_str(
             r#"{
             "title": "Carousel",
+            "thumbnails": null,
+            "formats": null,
+            "subtitles": null,
+            "automatic_captions": null,
             "entries": [
                 null,
-                {"id": "photo", "formats": []},
+                {"id": "photo", "formats": null, "thumbnails": null, "subtitles": null},
                 {"id": "video", "formats": [{"url": "https://example.com/video.mp4"}]},
                 {"id": "audio", "playlist_index": 7,
                  "formats": [{"url": "https://example.com/audio.m4a", "vcodec": "none"}]},
@@ -664,6 +703,43 @@ mod tests {
             .map(|entry| (entry.index, entry.media_id.as_deref()))
             .collect();
         assert_eq!(selections, [(3, Some("video")), (7, Some("audio"))]);
+    }
+
+    #[test]
+    fn web_preview_reports_live_unavailable_for_is_live_and_all_live_playlists() {
+        let live_flag: YtDlpInfo = serde_json::from_str(
+            r#"{"id": "live1", "is_live": true, "formats": [{"url": "https://example.com/live.m3u8"}]}"#,
+        )
+        .unwrap();
+        let error = resolve_preview_items(
+            live_flag,
+            "Web",
+            SourcePlatform::Web,
+            &TranscriptionControl::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.downcast_ref::<Text>(), Some(&Text::WebLiveUnavailable));
+
+        let live_playlist: YtDlpInfo = serde_json::from_str(
+            r#"{
+                "title": "Live Channel",
+                "entries": [
+                    {"id": "stream", "live_status": "is_live",
+                     "formats": [{"url": "https://example.com/live.m3u8"}]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let error = resolve_preview_items(
+            live_playlist,
+            "Web",
+            SourcePlatform::Web,
+            &TranscriptionControl::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.downcast_ref::<Text>(), Some(&Text::WebLiveUnavailable));
     }
 
     #[test]
