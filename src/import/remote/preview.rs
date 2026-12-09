@@ -517,9 +517,9 @@ fn extract_eligible_subtitles(
 
     if let Some(video_lang) = detected_language {
         candidates.retain(|track| base_language(&track.lang).as_deref() == Some(video_lang));
-    } else if platform == SourcePlatform::YouTube {
-        // Without a detected spoken language on YouTube, only trust manual subtitles when
-        // every manual track belongs to a single base language (no multi-language translations).
+    } else if matches!(platform, SourcePlatform::YouTube | SourcePlatform::Web) {
+        // Without a detected spoken language, only trust manual subtitles when every
+        // manual track belongs to a single base language (no multi-language translations).
         let bases: HashSet<String> = candidates
             .iter()
             .filter_map(|track| base_language(&track.lang))
@@ -841,6 +841,33 @@ mod tests {
         assert!(
             extract_eligible_subtitles(&info, detected.as_deref(), SourcePlatform::YouTube)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_multi_language_subtitles_on_web_without_detected_language() {
+        let mut multi = YtDlpInfo::default();
+        multi.subtitles.insert(
+            "en".into(),
+            vec![caption("vtt", "https://example.com/en.vtt", Some("English"))],
+        );
+        multi.subtitles.insert(
+            "fr".into(),
+            vec![caption("vtt", "https://example.com/fr.vtt", Some("French"))],
+        );
+        assert!(extract_eligible_subtitles(&multi, None, SourcePlatform::Web).is_empty());
+
+        let mut single = YtDlpInfo::default();
+        single.subtitles.insert(
+            "en".into(),
+            vec![caption("vtt", "https://example.com/en.vtt", Some("English"))],
+        );
+        assert_eq!(
+            extract_eligible_subtitles(&single, None, SourcePlatform::Web),
+            vec![SubtitleTrack {
+                lang: "en".into(),
+                name: Some("English".into()),
+            }]
         );
     }
 
