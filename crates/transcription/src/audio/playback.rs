@@ -1,12 +1,18 @@
 use super::open;
 use anyhow::{Context, Result, anyhow};
 use rodio::{OutputStream, OutputStreamBuilder, Sink, Source};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
+
+mod stretch;
+pub use stretch::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP};
+use stretch::{StretchControl, TimeStretch, clamp_speed};
 
 pub struct Player {
     sink: Sink,
     stream: OutputStream,
     offset: Duration,
+    speed: f32,
+    stretch: Option<Arc<StretchControl>>,
 }
 
 impl Player {
@@ -18,6 +24,8 @@ impl Player {
             sink: Sink::connect_new(stream.mixer()),
             stream,
             offset: Duration::ZERO,
+            speed: 1.0,
+            stretch: None,
         };
         player.load(path, Duration::ZERO, false)?;
         Ok(player)
@@ -30,15 +38,25 @@ impl Player {
                 .try_seek(start)
                 .map_err(|error| anyhow!("無法跳轉到指定時間：{error}"))?;
         }
+        let control = Arc::new(StretchControl::new(self.speed, source.sample_rate()));
+        let stretched = TimeStretch::new(source, Arc::clone(&control));
         let sink = Sink::connect_new(self.stream.mixer());
         sink.pause();
-        sink.append(source);
+        sink.append(stretched);
         self.sink = sink;
         self.offset = start;
+        self.stretch = Some(control);
         if play {
             self.sink.play();
         }
         Ok(())
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = clamp_speed(speed);
+        if let Some(control) = &self.stretch {
+            control.set_speed(self.speed);
+        }
     }
 
     pub fn seek_and_play(&mut self, path: &Path, start: Duration) -> Result<()> {
@@ -57,7 +75,11 @@ impl Player {
     }
 
     pub fn position(&self) -> Duration {
-        self.offset + self.sink.get_pos()
+        let elapsed = self
+            .stretch
+            .as_ref()
+            .map_or_else(|| self.sink.get_pos(), |control| control.position());
+        self.offset + elapsed
     }
 
     pub fn playing(&self) -> bool {

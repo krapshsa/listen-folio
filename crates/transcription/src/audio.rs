@@ -6,7 +6,7 @@ use std::{fs::File, io::BufReader, path::Path, time::Duration};
 #[cfg(feature = "playback")]
 mod playback;
 #[cfg(feature = "playback")]
-pub use playback::Player;
+pub use playback::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, Player};
 
 pub(crate) const WHISPER_RATE: usize = 16_000;
 
