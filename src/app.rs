@@ -13,7 +13,7 @@ use gpui::{
 };
 use history::Entry;
 use listenfolio_transcription::{
-    audio::Player,
+    audio::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, Player},
     transcript::{Transcript, TranscriptionControl},
 };
 use std::{
@@ -42,14 +42,8 @@ pub(crate) use ui::bind_keys;
 const DOCUMENT_CHROME_HEIGHT: f32 = 232.;
 const TERMINAL_PANEL_HEIGHT: f32 = 194.;
 const MIN_TRANSCRIPT_HEIGHT: f32 = 170.;
-const MEDIUM_MIN_TRANSCRIPT_HEIGHT: f32 = 135.;
 const MIN_VIDEO_HEIGHT: f32 = 120.;
-const SMALL_VIDEO_RATIO: f32 = 0.50;
-const SMALL_VIDEO_MIN: f32 = 240.;
-const SMALL_VIDEO_MAX: f32 = 380.;
-const MEDIUM_VIDEO_RATIO: f32 = 0.75;
-const MEDIUM_VIDEO_MIN: f32 = 300.;
-const MEDIUM_VIDEO_MAX: f32 = 500.;
+const SMALL_VIDEO_RATIO: f32 = 0.40;
 const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const VIDEO_FEEDBACK_DURATION: Duration = Duration::from_millis(420);
@@ -66,8 +60,8 @@ struct VideoPlaybackFeedback {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VideoSize {
-    Small,
     #[default]
+    Small,
     Medium,
     Large,
 }
@@ -75,27 +69,32 @@ pub(super) enum VideoSize {
 impl VideoSize {
     pub(super) const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
 
-    const fn as_config(self) -> &'static str {
+    const fn as_config(self) -> Option<&'static str> {
         match self {
-            Self::Small => "small",
-            Self::Medium => "medium",
-            Self::Large => "large",
+            Self::Small => Some("small"),
+            Self::Medium => Some("medium"),
+            Self::Large => None,
         }
     }
 
     fn from_config(raw: &str) -> Option<Self> {
         match raw.trim() {
             "small" => Some(Self::Small),
-            "medium" => Some(Self::Medium),
-            "large" => Some(Self::Large),
+            // Legacy "large" meant full-pane video with subtitle overlay, now Medium.
+            "medium" | "large" => Some(Self::Medium),
             _ => None,
         }
     }
 
+    pub(super) const fn is_overlay(self) -> bool {
+        matches!(self, Self::Medium | Self::Large)
+    }
+
     const fn quality(self) -> video::Quality {
         match self {
-            Self::Small | Self::Medium => video::Quality::Compact,
-            Self::Large => video::Quality::Large,
+            Self::Small => video::Quality::Compact,
+            Self::Medium => video::Quality::Large,
+            Self::Large => video::Quality::Fullscreen,
         }
     }
 
@@ -398,6 +397,11 @@ pub struct Workspace {
     error: Option<Text>,
     model_error: Option<Text>,
     player: Option<Player>,
+    playback_speed: f32,
+    speed_menu_open: bool,
+    speed_slider_dragging: bool,
+    speed_button_focus: FocusHandle,
+    speed_menu_focus: FocusHandle,
     playback_error: Option<Text>,
     media_duration: Option<Duration>,
     video_decoder: Option<video::Decoder>,
@@ -406,6 +410,8 @@ pub struct Workspace {
     video_feedback: Option<VideoPlaybackFeedback>,
     video_feedback_id: u64,
     video_size: VideoSize,
+    video_size_before_fullscreen: VideoSize,
+    video_fullscreen_window: bool,
     position: Duration,
     playing: bool,
     active_word: Option<(usize, usize)>,
@@ -586,6 +592,7 @@ impl Workspace {
         })
         .detach();
         let model_present = ModelKind::ALL.map(ModelKind::is_present);
+        let video_size = load_video_size();
         Self {
             focus,
             hardware,
@@ -673,6 +680,11 @@ impl Workspace {
             error: None,
             model_error: None,
             player: None,
+            playback_speed: 1.0,
+            speed_menu_open: false,
+            speed_slider_dragging: false,
+            speed_button_focus: cx.focus_handle(),
+            speed_menu_focus: cx.focus_handle(),
             playback_error: None,
             media_duration: None,
             video_decoder: None,
@@ -680,7 +692,9 @@ impl Workspace {
             video_error: None,
             video_feedback: None,
             video_feedback_id: 0,
-            video_size: load_video_size(),
+            video_size,
+            video_size_before_fullscreen: video_size,
+            video_fullscreen_window: false,
             position: Duration::ZERO,
             playing: false,
             active_word: None,
@@ -1109,6 +1123,8 @@ impl Workspace {
         self.preview_title_input
             .update(cx, |input, cx| input.clear(cx));
         self.export_menu_open = false;
+        self.speed_menu_open = false;
+        self.speed_slider_dragging = false;
         self.export_notice = None;
         self.error = None;
         self.stopped = false;
@@ -1119,6 +1135,9 @@ impl Workspace {
         self.clear_video_frame(cx);
         self.video_error = None;
         self.video_feedback = None;
+        if self.video_size == VideoSize::Large {
+            self.video_size = self.video_size_before_fullscreen;
+        }
         self.audio = None;
         self.playing = false;
         self.position = Duration::ZERO;
@@ -1901,7 +1920,11 @@ impl Workspace {
         let result = (|| {
             let player = match &mut self.player {
                 Some(player) => player,
-                slot @ None => slot.insert(Player::new(path)?),
+                slot @ None => {
+                    let mut created = Player::new(path)?;
+                    created.set_speed(self.playback_speed);
+                    slot.insert(created)
+                }
             };
             match target {
                 Some(time) => player.seek_and_play(path, time),
@@ -2458,6 +2481,20 @@ impl Workspace {
         )
     }
 
+    fn has_video(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.video.is_some())
+    }
+
+    fn is_overlay_video(&self) -> bool {
+        self.has_video() && self.video_size.is_overlay()
+    }
+
+    fn is_fullscreen_video(&self) -> bool {
+        !self.shows_import_page() && self.has_video() && self.video_size == VideoSize::Large
+    }
+
     fn set_video_size(
         &mut self,
         size: VideoSize,
@@ -2468,40 +2505,76 @@ impl Workspace {
             return;
         }
         let previous = self.video_size;
+        if size == VideoSize::Large {
+            self.video_size_before_fullscreen = previous;
+            self.export_menu_open = false;
+            self.history_menu = None;
+        } else {
+            self.video_size_before_fullscreen = size;
+            persist_video_size(size);
+        }
+        self.speed_menu_open = false;
+        self.speed_slider_dragging = false;
         self.video_size = size;
-        persist_video_size(size);
-        if (previous == VideoSize::Large) != (size == VideoSize::Large) {
-            self.dismiss_video_layout_overlays(previous == VideoSize::Large, window, cx);
-        }
-        self.sync_video_quality(cx);
-        cx.notify();
-    }
-
-    fn dismiss_video_layout_overlays(
-        &mut self,
-        leaving_large: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.word_menu = None;
-        self.word_gesture = None;
-        if self.editing_word.is_some() && !self.saving_document {
-            self.cancel_word_edit(window, cx);
-        }
-        if leaving_large
+        let returning_to_transcript = previous.is_overlay() && !size.is_overlay();
+        self.dismiss_video_layout_overlays(window, cx);
+        if returning_to_transcript
             && self.follow
             && let Some((row, _)) = self.active_word
         {
             self.list.scroll_to_reveal_item(row);
         }
+        if size == VideoSize::Large {
+            self.enter_window_fullscreen(window);
+        } else {
+            self.exit_window_fullscreen(window);
+        }
+        if previous == VideoSize::Large || size == VideoSize::Large {
+            window.focus(&self.focus);
+        }
+        self.sync_video_quality(cx);
+        cx.notify();
+    }
+
+    fn exit_fullscreen_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_size == VideoSize::Large {
+            let target = match self.video_size_before_fullscreen {
+                VideoSize::Large => VideoSize::Small,
+                other => other,
+            };
+            self.set_video_size(target, window, cx);
+        } else if self.video_fullscreen_window {
+            self.exit_window_fullscreen(window);
+            cx.notify();
+        }
+    }
+
+    fn enter_window_fullscreen(&mut self, window: &Window) {
+        if !self.video_fullscreen_window && !window.is_fullscreen() {
+            self.video_fullscreen_window = true;
+            window.toggle_fullscreen();
+        }
+    }
+
+    fn exit_window_fullscreen(&mut self, window: &Window) {
+        if self.video_fullscreen_window {
+            // GPUI's Windows toggle_fullscreen runs asynchronously on the main executor;
+            // tracking ownership avoids missing a rapid Enter+Esc transition.
+            self.video_fullscreen_window = false;
+            window.toggle_fullscreen();
+        }
+    }
+
+    fn dismiss_video_layout_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.word_menu = None;
+        self.word_gesture = None;
+        if self.editing_word.is_some() && !self.saving_document {
+            self.cancel_word_edit(window, cx);
+        }
     }
 
     fn sync_video_quality(&mut self, cx: &mut Context<Self>) {
-        let has_video = self
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.video.is_some());
-        if !has_video
+        if !self.has_video()
             || self
                 .video_decoder
                 .as_ref()
@@ -2519,37 +2592,72 @@ impl Workspace {
         self.switch_video_quality(at, cx);
     }
 
-    fn inline_video_size(&self, content_width: f32, window: &Window) -> Size<Pixels> {
-        let terminal = if self.terminal {
-            TERMINAL_PANEL_HEIGHT
-        } else {
-            0.
-        };
-        let available_height =
-            (f32::from(window.viewport_size().height) - DOCUMENT_CHROME_HEIGHT - terminal).max(200.);
-        let min_transcript_height = if self.video_size == VideoSize::Medium {
-            MEDIUM_MIN_TRANSCRIPT_HEIGHT
-        } else {
-            MIN_TRANSCRIPT_HEIGHT
-        };
-        let max_with_transcript = (available_height - min_transcript_height).max(150.);
-        let desired_height = match self.video_size {
-            VideoSize::Small => {
-                (available_height * SMALL_VIDEO_RATIO).clamp(SMALL_VIDEO_MIN, SMALL_VIDEO_MAX)
-            }
-            VideoSize::Medium => {
-                (available_height * MEDIUM_VIDEO_RATIO).clamp(MEDIUM_VIDEO_MIN, MEDIUM_VIDEO_MAX)
-            }
-            VideoSize::Large => available_height,
-        };
-        let aspect_max_height = (content_width / VIDEO_ASPECT_RATIO).max(MIN_VIDEO_HEIGHT);
-        let height = desired_height
-            .min(max_with_transcript)
-            .min(aspect_max_height)
-            .max(MIN_VIDEO_HEIGHT);
-        let width = (height * VIDEO_ASPECT_RATIO).min(content_width);
-        size(px(width.round()), px(height.round()))
+    fn set_playback_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let snapped = snap_playback_speed(speed);
+        if (snapped - self.playback_speed).abs() < 1e-4 {
+            return;
+        }
+        self.playback_speed = snapped;
+        if let Some(player) = &mut self.player {
+            player.set_speed(snapped);
+        }
+        cx.notify();
     }
+
+    fn step_playback_speed(&mut self, delta_steps: i32, cx: &mut Context<Self>) {
+        let current_steps = (self.playback_speed / PLAYBACK_SPEED_STEP).round() as i32;
+        let next = (current_steps + delta_steps) as f32 * PLAYBACK_SPEED_STEP;
+        self.set_playback_speed(next, cx);
+    }
+
+    fn close_speed_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.speed_menu_open {
+            return;
+        }
+        self.speed_menu_open = false;
+        self.speed_slider_dragging = false;
+        window.focus(&self.speed_button_focus);
+        cx.notify();
+    }
+
+    fn inline_video_size(&self, content_width: f32, window: &Window) -> Size<Pixels> {
+        compute_small_video_size(
+            f32::from(window.viewport_size().height),
+            content_width,
+            self.terminal,
+        )
+    }
+}
+
+pub(super) fn snap_playback_speed(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 1.0;
+    }
+    let clamped = raw.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+    let steps = (clamped / PLAYBACK_SPEED_STEP).round();
+    (steps * PLAYBACK_SPEED_STEP).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+}
+
+fn compute_small_video_size(
+    viewport_height: f32,
+    content_width: f32,
+    terminal_open: bool,
+) -> Size<Pixels> {
+    let terminal = if terminal_open {
+        TERMINAL_PANEL_HEIGHT
+    } else {
+        0.
+    };
+    let available_height = (viewport_height - DOCUMENT_CHROME_HEIGHT - terminal).max(200.);
+    let max_with_transcript = (available_height - MIN_TRANSCRIPT_HEIGHT).max(MIN_VIDEO_HEIGHT);
+    let desired_height = available_height * SMALL_VIDEO_RATIO;
+    let aspect_max_height = (content_width / VIDEO_ASPECT_RATIO).max(MIN_VIDEO_HEIGHT);
+    let height = desired_height
+        .min(max_with_transcript)
+        .min(aspect_max_height)
+        .max(MIN_VIDEO_HEIGHT);
+    let width = (height * VIDEO_ASPECT_RATIO).min(content_width);
+    size(px(width.round()), px(height.round()))
 }
 
 #[derive(Clone, Copy)]
@@ -2601,7 +2709,10 @@ fn load_video_size() -> VideoSize {
 }
 
 fn persist_video_size(size: VideoSize) {
-    if let Err(error) = crate::app_dirs::write_config("video_size", size.as_config()) {
+    let Some(value) = size.as_config() else {
+        return;
+    };
+    if let Err(error) = crate::app_dirs::write_config("video_size", value) {
         log::warn!(target: "外觀", "無法儲存影片大小設定：{error}");
     }
 }
@@ -2624,8 +2735,35 @@ mod tests {
     fn parses_saved_video_size_presets() {
         assert_eq!(VideoSize::from_config("small\n"), Some(VideoSize::Small));
         assert_eq!(VideoSize::from_config("medium"), Some(VideoSize::Medium));
-        assert_eq!(VideoSize::from_config("large "), Some(VideoSize::Large));
+        assert_eq!(VideoSize::from_config("large "), Some(VideoSize::Medium));
         assert_eq!(VideoSize::from_config("invalid"), None);
+        assert_eq!(VideoSize::Small.as_config(), Some("small"));
+        assert_eq!(VideoSize::Medium.as_config(), Some("medium"));
+        assert_eq!(VideoSize::Large.as_config(), None);
+    }
+
+    #[test]
+    fn snaps_and_clamps_playback_speed_to_five_hundredth_steps() {
+        assert!((snap_playback_speed(0.1) - MIN_PLAYBACK_SPEED).abs() < 1e-6);
+        assert!((snap_playback_speed(5.0) - MAX_PLAYBACK_SPEED).abs() < 1e-6);
+        assert!((snap_playback_speed(f32::NAN) - 1.0).abs() < 1e-6);
+        assert!((snap_playback_speed(1.23) - 1.25).abs() < 1e-6);
+        assert!((snap_playback_speed(1.02) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn small_video_occupies_forty_percent_of_transcript_height() {
+        let default_window = compute_small_video_size(780., 800., false);
+        assert_eq!(default_window.height, px(219.));
+        assert_eq!(default_window.width, px(390.));
+
+        let full_hd = compute_small_video_size(1040., 1200., false);
+        assert_eq!(full_hd.height, px(323.));
+        assert_eq!(full_hd.width, px(575.));
+
+        let narrow = compute_small_video_size(1040., 300., false);
+        assert_eq!(narrow.width, px(300.));
+        assert_eq!(narrow.height, px(169.));
     }
 
     #[test]

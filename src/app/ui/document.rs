@@ -1,7 +1,7 @@
 use super::{Palette, button, error_banner, outline_button, progress, text_tooltip, timestamp};
 use crate::app::{
     Document, ExportFormat, HistoryRename, RenameLocation, RenameState, VIDEO_FEEDBACK_DURATION,
-    VideoPlaybackFeedback, VideoSize, Workspace,
+    VideoPlaybackFeedback, Workspace,
     history::{DOCUMENT_TITLE_LINE_HEIGHT, Entry},
 };
 use crate::i18n::Text;
@@ -9,6 +9,7 @@ use crate::import::{Source, SourceLink, SourcePlatform};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
+mod playback;
 mod radial;
 mod row;
 
@@ -83,7 +84,6 @@ impl Workspace {
                             .items_center()
                             .gap_3()
                             .child(self.document_title_heading(cx))
-                            .when(self.has_video(), |row| row.child(self.video_size_control(cx)))
                             .child(self.export_menu(cx))
                             .into_any_element(),
                     })
@@ -137,16 +137,16 @@ impl Workspace {
                         )
                     }),
             )
-            .when(self.is_large_video(), |page| {
+            .when(self.is_overlay_video(), |page| {
                 page.child(
                     document_width()
                         .flex_1()
                         .min_h_0()
                         .pb_4()
-                        .child(self.large_video_surface(document, cx)),
+                        .child(self.overlay_video_surface(document, cx)),
                 )
             })
-            .when(!self.is_large_video(), |page| {
+            .when(!self.is_overlay_video(), |page| {
                 page.when(self.has_video(), |page| {
                     let bounds = self.inline_video_size(layout.content_width, window);
                     page.child(
@@ -439,6 +439,8 @@ impl Workspace {
                         }
                         view.export_menu_open = !view.export_menu_open;
                         if view.export_menu_open {
+                            view.speed_menu_open = false;
+                            view.speed_slider_dragging = false;
                             window.focus(&view.export_menu_focus);
                         } else {
                             window.focus(&view.export_button_focus);
@@ -545,74 +547,28 @@ impl Workspace {
             })
     }
 
-    fn video_size_control(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn fullscreen_video(
+        &self,
+        document: &Arc<Document>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let palette = self.palette();
         div()
-            .h(px(33.))
-            .p(px(2.))
-            .flex_shrink_0()
+            .flex_1()
+            .min_h_0()
             .flex()
-            .items_center()
-            .gap(px(2.))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(palette.line))
-            .bg(rgb(palette.panel))
-            .children(
-                VideoSize::ALL
-                    .into_iter()
-                    .map(|size| self.video_size_segment(size, cx)),
+            .flex_col()
+            .bg(rgb(palette.video_stage))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.overlay_video_surface(document, cx).rounded_none()),
             )
-    }
-
-    fn video_size_segment(&self, size: VideoSize, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.palette();
-        let active = self.video_size == size;
-        let label = self.locale.text(size.label());
-        let tip = self.locale.text(size.tooltip());
-        div()
-            .id(("video-size", size as usize))
-            .h_full()
-            .px(px(10.))
-            .rounded(px(4.))
-            .cursor_default()
-            .tab_index(0)
-            .border_1()
-            .border_color(if active {
-                rgb(palette.line).into()
-            } else {
-                transparent_black()
-            })
-            .focus(move |style| style.border_color(rgb(palette.muted)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.5))
-            .tooltip(move |_, cx| text_tooltip(tip.into(), palette, cx))
-            .when(active, |tab| {
-                tab.bg(rgb(palette.surface))
-                    .text_color(rgb(palette.ink))
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!active, |tab| {
-                tab.text_color(rgb(palette.muted)).hover(move |style| {
-                    style.bg(rgb(palette.hover)).text_color(rgb(palette.ink))
-                })
-            })
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.set_video_size(size, window, cx);
-            }))
-            .child(label)
-    }
-
-    fn has_video(&self) -> bool {
-        self.audio
-            .as_ref()
-            .is_some_and(|audio| audio.video.is_some())
-    }
-
-    fn is_large_video(&self) -> bool {
-        self.has_video() && self.video_size == VideoSize::Large
+            .child(self.player_bar(false, cx))
+            .children(self.word_radial(window, cx))
+            .children(self.word_copy_bubble(window))
     }
 
     fn video_surface(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -651,7 +607,11 @@ impl Workspace {
             })
     }
 
-    fn large_video_surface(&self, document: &Arc<Document>, cx: &Context<Self>) -> Stateful<Div> {
+    fn overlay_video_surface(
+        &self,
+        document: &Arc<Document>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         self.video_surface(cx)
             .children(self.video_subtitle_overlay(document, cx))
     }
@@ -717,9 +677,21 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .child(timeline)
-                .child(controls)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(controls)
+                        .child(self.player_trailing_controls(cx)),
+                )
         } else {
-            content.child(controls.child(timeline.mx_2()))
+            content.child(
+                controls
+                    .child(timeline.mx_1())
+                    .child(self.player_trailing_controls(cx)),
+            )
         };
         div()
             .flex_shrink_0()
@@ -744,8 +716,8 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap_3()
-            .when(self.transcript.is_some() && !self.is_large_video(), |timeline| {
+            .gap_2()
+            .when(self.transcript.is_some() && !self.is_overlay_video(), |timeline| {
                 timeline.child(self.follow_toggle(cx))
             })
             .child(self.seek_bar(playable_duration, ratio, cx))

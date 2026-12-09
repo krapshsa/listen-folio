@@ -43,37 +43,15 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let show_import = self.shows_import_page();
-        let vocabulary_progress = if show_import {
-            0.
-        } else {
-            self.vocabulary_progress()
-        };
-        let show_vocabulary = !show_import && (self.vocabulary_open || vocabulary_progress > 0.);
-        let compact = show_vocabulary && window.viewport_size().width < px(1030.);
-        let vocabulary_width = if show_vocabulary {
-            vocabulary::drawer_width(compact, vocabulary_progress)
-        } else {
-            0.
-        };
-        let content_width = (f32::from(window.viewport_size().width)
-            - sidebar::sidebar_width(compact)
-            - vocabulary_width
-            - document::DOCUMENT_PADDING_X * 2.)
-            .max(200.);
-        let content = match self.transcript.as_ref().filter(|_| !show_import) {
-            Some(document) => self.document(
-                document,
-                document::DocumentLayout {
-                    content_width,
-                    stack_player: compact && window.viewport_size().width < px(865.),
-                },
-                window,
-                cx,
-            ),
-            None => self.import_page(cx),
-        };
+        let fullscreen_document = self
+            .is_fullscreen_video()
+            .then(|| self.transcript.clone())
+            .flatten();
+        if self.video_fullscreen_window && fullscreen_document.is_none() {
+            self.exit_window_fullscreen(window);
+        }
 
-        div()
+        let root = div()
             .id("workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &FocusNext, window, _| {
@@ -110,9 +88,58 @@ impl Render for Workspace {
                     } else if view.word_menu.is_some() || view.word_gesture.is_some() {
                         view.dismiss_word_radial(window, cx);
                         cx.stop_propagation();
+                    } else if view.speed_menu_open {
+                        view.close_speed_menu(window, cx);
+                        cx.stop_propagation();
+                    } else if view.editing_word.is_none() && view.is_fullscreen_video() {
+                        view.exit_fullscreen_video(window, cx);
+                        cx.stop_propagation();
                     }
                 }
-            }))
+            }));
+
+        if let Some(document) = fullscreen_document {
+            return root.child(self.fullscreen_video(&document, window, cx));
+        }
+
+        let vocabulary_progress = if show_import {
+            0.
+        } else {
+            self.vocabulary_progress()
+        };
+        let show_vocabulary = !show_import && (self.vocabulary_open || vocabulary_progress > 0.);
+        let compact = show_vocabulary && window.viewport_size().width < px(1030.);
+        let vocabulary_width = if show_vocabulary {
+            vocabulary::drawer_width(compact, vocabulary_progress)
+        } else {
+            0.
+        };
+        let content_width = (f32::from(window.viewport_size().width)
+            - sidebar::sidebar_width(compact)
+            - vocabulary_width
+            - document::DOCUMENT_PADDING_X * 2.)
+            .max(200.);
+        let min_single_row_player = if self.has_video() && !self.is_overlay_video() {
+            660.
+        } else if self.has_video() {
+            560.
+        } else {
+            500.
+        };
+        let content = match self.transcript.as_ref().filter(|_| !show_import) {
+            Some(document) => self.document(
+                document,
+                document::DocumentLayout {
+                    content_width,
+                    stack_player: content_width < min_single_row_player,
+                },
+                window,
+                cx,
+            ),
+            None => self.import_page(cx),
+        };
+
+        root
             .child(self.toolbar(window, cx))
             .child(
                 div()

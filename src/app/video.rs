@@ -20,6 +20,7 @@ const FRAME_RATE: u32 = 24;
 pub(super) enum Quality {
     Compact,
     Large,
+    Fullscreen,
 }
 
 impl Quality {
@@ -27,13 +28,14 @@ impl Quality {
         match self {
             Self::Compact => (640, 360),
             Self::Large => (960, 540),
+            Self::Fullscreen => (1280, 720),
         }
     }
 
     const fn threads(self) -> &'static str {
         match self {
             Self::Compact => "1",
-            Self::Large => "2",
+            Self::Large | Self::Fullscreen => "2",
         }
     }
 }
@@ -76,7 +78,7 @@ impl Decoder {
             .context("無法啟動影片解碼器")?;
         let job = crate::child_process::bind_child_to_parent(&mut child)?;
         let stdout = child.stdout.take();
-        let (sender, frames) = sync_channel(3);
+        let (sender, frames) = sync_channel(6);
         let decoder = Self {
             child,
             _job: job,
