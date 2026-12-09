@@ -45,6 +45,28 @@ impl SourcePlatform {
         }
         Ok(())
     }
+
+    fn configure_yt_dlp_download(self, playlist_item: Option<u32>, command: &mut Command) {
+        if let Some(item) = playlist_item {
+            command.args(["--playlist-items", &item.to_string()]);
+        }
+        if playlist_item.is_none() || self == Self::Web {
+            command.arg("--no-playlist");
+        }
+        if self == Self::Web {
+            command.args([
+                "--match-filters",
+                "!is_live & live_status !=? is_upcoming",
+                "--remux-video",
+                "mkv",
+                "--no-simulate",
+                "--progress",
+                "--print-to-file",
+                "after_move:%(id)j",
+                DOWNLOAD_ID_FILE,
+            ]);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,7 +239,7 @@ impl Source {
             Self::Web(web)
                 if matches!(
                     web.url.host_str(),
-                    Some("instagram.com" | "www.instagram.com")
+                    Some("instagram.com" | "www.instagram.com" | "m.instagram.com")
                 ) =>
             {
                 "Instagram"
@@ -540,34 +562,36 @@ fn run_yt_dlp(
     on_stage: &impl Fn(Preparation),
 ) -> Result<YtDlpOutcome> {
     ensure!(!control.cancelled(), "轉錄已停止");
+    let mut output_log = ChildLog::new("yt-dlp", directory)?;
+    let mut command = build_yt_dlp_command(request, directory, &output_log)?;
+    let mut child = command.spawn().context("無法啟動 yt-dlp")?;
+    let _job = crate::child_process::bind_child_to_parent(&mut child)?;
+    let status = wait_for_audio_tool(&mut child, control, &mut output_log, |line| {
+        if let Some(stage) = parse_yt_dlp_progress(line) {
+            on_stage(stage);
+            return !line.starts_with(YT_DLP_PROGRESS_PREFIX);
+        }
+        true
+    })?;
+    if !status.success() {
+        return Ok(YtDlpOutcome::Failed(output_log.tail()?));
+    }
+    Ok(YtDlpOutcome::Succeeded)
+}
+
+fn build_yt_dlp_command(
+    request: &YtDlpRequest<'_>,
+    directory: &Path,
+    output_log: &ChildLog,
+) -> Result<Command> {
     let mut command = Tool::YtDlp.command()?;
     let ffmpeg = Tool::Ffmpeg.command()?;
     command.arg("--ffmpeg-location").arg(ffmpeg.get_program());
     request.platform.configure_yt_dlp(&mut command)?;
-    let mut output_log = ChildLog::new("yt-dlp", directory)?;
     command.args(["--ignore-config", "--no-plugin-dirs"]);
-    match request.playlist_item {
-        Some(item) => {
-            command.args(["--playlist-items", &item.to_string()]);
-        }
-        None => {
-            command.arg("--no-playlist");
-        }
-    }
-    if request.platform == SourcePlatform::Web {
-        command.args([
-            "--no-playlist",
-            "--match-filters",
-            "!is_live & live_status !=? is_upcoming",
-            "--remux-video",
-            "mkv",
-            "--no-simulate",
-            "--progress",
-            "--print-to-file",
-            "after_move:%(id)j",
-            DOWNLOAD_ID_FILE,
-        ]);
-    }
+    request
+        .platform
+        .configure_yt_dlp_download(request.playlist_item, &mut command);
     if let Some(lang) = request.subtitle_lang {
         command.args([
             "--write-subs",
@@ -603,19 +627,7 @@ fn run_yt_dlp(
         .current_dir(directory)
         .stdout(output_log.writer()?)
         .stderr(output_log.writer()?);
-    let mut child = command.spawn().context("無法啟動 yt-dlp")?;
-    let _job = crate::child_process::bind_child_to_parent(&mut child)?;
-    let status = wait_for_audio_tool(&mut child, control, &mut output_log, |line| {
-        if let Some(stage) = parse_yt_dlp_progress(line) {
-            on_stage(stage);
-            return !line.starts_with(YT_DLP_PROGRESS_PREFIX);
-        }
-        true
-    })?;
-    if !status.success() {
-        return Ok(YtDlpOutcome::Failed(output_log.tail()?));
-    }
-    Ok(YtDlpOutcome::Succeeded)
+    Ok(command)
 }
 
 fn load_downloaded_subtitles(
@@ -685,31 +697,44 @@ fn classify_x_download_error(details: &str) -> Option<Text> {
     }
 }
 
+const WEB_RATE_LIMIT_PATTERNS: &[&str] = &[
+    "rate-limit",
+    "rate limit",
+    "too many requests",
+    "http error 429",
+];
+
+const WEB_LOGIN_REQUIRED_PATTERNS: &[&str] = &[
+    "requires authentication",
+    "requires login",
+    "login is required",
+    "log in to access",
+    "sign in to confirm",
+    "restricted video",
+    "redirected to the login page",
+    "registered users who follow",
+];
+
+const WEB_NO_MEDIA_PATTERNS: &[&str] = &[
+    "unsupported url",
+    "no video formats found",
+    "no video could be found",
+    "there is no video in this post",
+];
+
+fn contains_any(haystack: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|pattern| haystack.contains(pattern))
+}
+
 fn classify_web_error(details: &str) -> Option<Text> {
     let lower = details.to_ascii_lowercase();
-    if lower.contains("rate-limit")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests")
-        || lower.contains("http error 429")
-    {
+    if contains_any(&lower, WEB_RATE_LIMIT_PATTERNS) {
         Some(Text::WebRateLimited)
     } else if lower.contains("empty media response") {
         None
-    } else if lower.contains("requires authentication")
-        || lower.contains("requires login")
-        || lower.contains("login is required")
-        || lower.contains("log in to access")
-        || lower.contains("sign in to confirm")
-        || lower.contains("restricted video")
-        || lower.contains("redirected to the login page")
-        || lower.contains("registered users who follow")
-    {
+    } else if contains_any(&lower, WEB_LOGIN_REQUIRED_PATTERNS) {
         Some(Text::WebLoginRequired)
-    } else if lower.contains("unsupported url")
-        || lower.contains("no video formats found")
-        || lower.contains("no video could be found")
-        || lower.contains("there is no video in this post")
-    {
+    } else if contains_any(&lower, WEB_NO_MEDIA_PATTERNS) {
         Some(Text::WebNoMedia)
     } else {
         None
@@ -903,6 +928,40 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn classifies_common_web_download_errors() {
+        assert_eq!(
+            classify_web_error("ERROR: HTTP Error 429: Too Many Requests"),
+            Some(Text::WebRateLimited)
+        );
+        assert_eq!(
+            classify_web_error("ERROR: This video requires login to access"),
+            Some(Text::WebLoginRequired)
+        );
+        assert_eq!(
+            classify_web_error("ERROR: Unsupported URL: https://example.com/article"),
+            Some(Text::WebNoMedia)
+        );
+        assert_eq!(
+            classify_web_error("ERROR: Unable to download webpage: timed out"),
+            None
+        );
+    }
+
+    #[test]
+    fn labels_instagram_web_hosts_including_mobile() {
+        for link in [
+            "https://instagram.com/reel/abc/",
+            "https://www.instagram.com/reel/abc/",
+            "https://m.instagram.com/reel/abc/",
+        ] {
+            let source = Source::from_url(link).unwrap();
+            assert_eq!(source.label(Locale::English), "Instagram", "{link}");
+        }
+        let generic = Source::from_url("https://example.com/watch?v=1").unwrap();
+        assert_eq!(generic.label(Locale::English), "Web");
     }
 
     #[test]
