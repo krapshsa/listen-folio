@@ -521,12 +521,14 @@ impl WebSource {
 
 impl WebSelection {
     fn verify_download(&self, directory: &Path) -> Result<()> {
-        let id = fs::read_to_string(directory.join(DOWNLOAD_ID_FILE))
+        let Some(expected) = &self.media_id else {
+            return Ok(());
+        };
+        let raw = fs::read_to_string(directory.join(DOWNLOAD_ID_FILE))
             .context("無法確認下載的媒體項目")?;
-        let id: String = serde_json::from_str(&id).context("無法解析下載的媒體項目")?;
-        if let Some(expected) = &self.media_id {
-            ensure!(id == *expected, Text::WebSelectionChanged);
-        }
+        let id: Option<String> =
+            serde_json::from_str(raw.trim()).context("無法解析下載的媒體項目")?;
+        ensure!(id.as_deref() == Some(expected.as_str()), Text::WebSelectionChanged);
         Ok(())
     }
 }
@@ -947,6 +949,36 @@ mod tests {
             parse_yt_dlp_progress("[FixupM3u8] Fixing MPEG-TS in MP4 container of \"source.mp4\""),
             Some(Preparation::MergingVideo)
         );
+    }
+
+    #[test]
+    fn verifies_downloaded_web_media_id_and_handles_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_path = dir.path().join(DOWNLOAD_ID_FILE);
+
+        // Missing expected ID should succeed even if yt-dlp wrote null or no ID file.
+        let unpinned = WebSelection {
+            index: 1,
+            media_id: None,
+        };
+        assert!(unpinned.verify_download(dir.path()).is_ok());
+        fs::write(&id_path, "null\n").unwrap();
+        assert!(unpinned.verify_download(dir.path()).is_ok());
+
+        let pinned = WebSelection {
+            index: 2,
+            media_id: Some("clip-42".into()),
+        };
+        fs::write(&id_path, "\"clip-42\"\n").unwrap();
+        assert!(pinned.verify_download(dir.path()).is_ok());
+
+        fs::write(&id_path, "\"clip-99\"\n").unwrap();
+        let mismatch = pinned.verify_download(dir.path()).unwrap_err();
+        assert_eq!(mismatch.downcast_ref::<Text>(), Some(&Text::WebSelectionChanged));
+
+        fs::write(&id_path, "null\n").unwrap();
+        let null_id = pinned.verify_download(dir.path()).unwrap_err();
+        assert_eq!(null_id.downcast_ref::<Text>(), Some(&Text::WebSelectionChanged));
     }
 
     #[test]
