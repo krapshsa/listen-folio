@@ -99,8 +99,13 @@ impl TextInput {
 
     pub(super) fn edit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.clear(cx);
-        self.text.push_str(text);
+        self.text.push_str(&Self::sanitize_single_line(text));
         self.cursor = self.text.len();
+        self.anchor = self.cursor;
+    }
+
+    fn sanitize_single_line(text: &str) -> String {
+        text.replace(['\r', '\n'], " ")
     }
 
     fn selected(&self) -> Range<usize> {
@@ -108,7 +113,7 @@ impl TextInput {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
-        let text = text.replace(['\r', '\n'], " ");
+        let text = Self::sanitize_single_line(text);
         let start = range.start;
         self.text.replace_range(range, &text);
         let end = start + text.len();
@@ -160,11 +165,18 @@ impl TextInput {
             }
             (_, "enter") => {
                 if self.marked.is_some() {
+                    cx.stop_propagation();
                     return;
                 }
                 cx.emit(Submitted);
             }
-            (_, "escape") if self.marked.is_none() => cx.emit(Cancelled),
+            (_, "escape") => {
+                if self.marked.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
+                cx.emit(Cancelled);
+            }
             (_, "backspace") => {
                 let range = if selection.is_empty() {
                     before()..self.cursor
@@ -476,5 +488,10 @@ mod tests {
         assert_eq!(TextInput::clamp_char_boundary(text, 2), 0);
         assert_eq!(TextInput::clamp_char_boundary(text, 3), 3);
         assert_eq!(TextInput::clamp_char_boundary(text, 99), 4);
+    }
+
+    #[test]
+    fn sanitize_single_line_replaces_newlines_with_spaces() {
+        assert_eq!(TextInput::sanitize_single_line("a\r\nb\nc"), "a  b c");
     }
 }

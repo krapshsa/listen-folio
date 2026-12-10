@@ -980,6 +980,12 @@ impl Workspace {
 
     fn can_apply_app_update(&self) -> bool {
         self.can_switch_history()
+            && self.opening_history.is_none()
+            && !self.vocabulary_sync.in_flight
+            && !self
+                .anki_export_modal
+                .as_ref()
+                .is_some_and(|modal| modal.exporting)
             && !self
                 .models
                 .iter()
@@ -1318,6 +1324,9 @@ impl Workspace {
     }
 
     fn confirm_url_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.can_import() {
+            return;
+        }
         let Some(model_kind) = self.effective_selected_model() else {
             return;
         };
@@ -1363,7 +1372,9 @@ impl Workspace {
                     cx,
                 );
             }
-            UrlPreview::Loading { .. } => {
+            UrlPreview::Loading { control, .. } => {
+                control.cancel();
+                self.preview_request = self.preview_request.wrapping_add(1);
                 cx.notify();
             }
         }

@@ -76,7 +76,14 @@ impl Decoder {
             .stderr(Stdio::null())
             .spawn()
             .context("無法啟動影片解碼器")?;
-        let job = crate::child_process::bind_child_to_parent(&mut child)?;
+        let job = match crate::child_process::bind_child_to_parent(&mut child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let stdout = child.stdout.take();
         let (sender, frames) = sync_channel(6);
         let decoder = Self {

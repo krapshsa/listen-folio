@@ -781,7 +781,7 @@ impl Workspace {
     }
 
     fn preview_actions(&self, palette: Palette, cancel_label: Text, cx: &Context<Self>) -> Div {
-        let can_start = self.effective_selected_model().is_some();
+        let can_start = self.can_import() && self.effective_selected_model().is_some();
         div()
             .pt_1()
             .flex()
@@ -803,9 +803,10 @@ impl Workspace {
                 .tab_stop(can_start)
                 .when(can_start, |btn| {
                     btn.tab_index(0)
+                        .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
                         .on_click(cx.listener(|view, _, _, cx| view.confirm_url_preview(cx)))
                 })
-                .when(!can_start, |btn| btn.opacity(0.45)),
+                .when(!can_start, |btn| btn.cursor_default().opacity(0.45)),
             )
     }
 
