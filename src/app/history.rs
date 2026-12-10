@@ -117,13 +117,33 @@ impl Entry {
             metadata.created_at == self.metadata.created_at,
             "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
         );
-        write_json(&self.folder.join(TRANSCRIPT), transcript)?;
-        if !span.is_merged() {
+        let merged_vocabulary = if span.is_merged() {
+            let mut saved = self.load_vocabulary()?;
+            let changed = vocabulary::adjust_lookups_after_merge(&mut saved, span);
+            Some((saved, changed))
+        } else {
+            None
+        };
+        let transcript_path = self.folder.join(TRANSCRIPT);
+        let previous_transcript = if merged_vocabulary.as_ref().is_some_and(|(_, changed)| *changed)
+        {
+            Some(fs::read(&transcript_path).with_context(|| {
+                format!("無法讀取原逐字稿「{}」", transcript_path.display())
+            })?)
+        } else {
+            None
+        };
+        write_json(&transcript_path, transcript)?;
+        let Some((saved, changed)) = merged_vocabulary else {
             return Ok(None);
-        }
-        let mut saved = self.load_vocabulary()?;
-        if vocabulary::adjust_lookups_after_merge(&mut saved, span) {
-            write_json(&self.folder.join(VOCABULARY), &saved)?;
+        };
+        if changed
+            && let Err(error) = write_json(&self.folder.join(VOCABULARY), &saved)
+        {
+            if let Some(previous) = previous_transcript {
+                let _ = crate::app_dirs::write_atomic(&transcript_path, &previous);
+            }
+            return Err(error);
         }
         Ok(Some(saved))
     }
@@ -1428,6 +1448,60 @@ mod tests {
         assert_eq!(reloaded_vocab.len(), 1);
         assert_eq!(reloaded_vocab[0].position(), (0, 2));
         assert_eq!(reloaded_vocab[0].text(), "chips.");
+        Ok(())
+    }
+
+    #[test]
+    fn save_edits_with_merge_preserves_transcript_when_vocabulary_is_corrupt() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("history");
+        let original = sandbox.path().join("clip.mp3");
+        let audio = sandbox.path().join("extracted.mp3");
+        fs::write(&original, b"original")?;
+        fs::write(&audio, b"playback")?;
+        let word = |text: &str, space_before, start, end| Word {
+            text: text.to_owned(),
+            space_before,
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+            confidence: None,
+            alternative: None,
+        };
+        let transcript = Transcript {
+            duration: Duration::from_secs(3),
+            segments: vec![Segment {
+                start: Duration::from_millis(100),
+                end: Duration::from_millis(2400),
+                words: vec![
+                    word("We", false, 100, 300),
+                    word("ed", true, 400, 700),
+                    word("vidia", true, 700, 1200),
+                    word("chips.", true, 1300, 2400),
+                ],
+            }],
+        };
+        let entry = store(
+            &root,
+            &Source::Local {
+                path: original,
+                title: None,
+            },
+            &Audio::from_path(audio),
+            &transcript,
+        )?;
+        fs::write(entry.folder.join(VOCABULARY), "{not valid json")?;
+
+        let span = WordSpan {
+            row: 0,
+            start_column: 1,
+            end_column: 2,
+        };
+        let mut document = entry.load_document()?;
+        assert!(document.replace_word_range(span, "Nvidia".into()));
+        assert!(entry.save_edits(&document.transcript, span).is_err());
+
+        let reloaded_doc = entry.load_document()?;
+        assert_eq!(reloaded_doc.plain_text(), "We ed vidia chips.\n");
         Ok(())
     }
 
