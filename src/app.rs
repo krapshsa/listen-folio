@@ -2771,7 +2771,7 @@ impl Workspace {
         self.export_menu_open = false;
         self.error = None;
         self.export_notice = None;
-        let stem = self.document_title();
+        let stem = sanitize_filename(self.document_title());
         let name = format!("{stem}.{}", format.extension());
         let directory = self
             .active_entry
@@ -3285,17 +3285,60 @@ impl ActivityState {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename(raw: &str) -> String {
+    const MAX_STEM_CHARS: usize = 160;
     let cleaned: String = raw
         .chars()
-        .map(|ch| match ch {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n' | '\t' => '_',
-            other => other,
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed: String = cleaned
+        .trim()
+        .trim_matches('.')
+        .chars()
+        .take(MAX_STEM_CHARS)
+        .collect();
+    let trimmed = trimmed.trim().trim_matches('.');
     if trimmed.is_empty() {
         "ListenFolio".to_owned()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     }
@@ -3466,5 +3509,18 @@ mod tests {
 
         drop(previous);
         assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn sanitize_filename_strips_illegal_control_chars_and_prefixes_reserved_names() {
+        assert_eq!(
+            sanitize_filename("How to: Rust? | Part 1/2\0"),
+            "How to_ Rust_ _ Part 1_2_"
+        );
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.backup"), "_nul.backup");
+        assert_eq!(sanitize_filename("..."), "ListenFolio");
+        let long = "語".repeat(200);
+        assert_eq!(sanitize_filename(&long).chars().count(), 160);
     }
 }
