@@ -3,8 +3,9 @@ use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
 use std::{
     io::{ErrorKind, Read},
+    marker::PhantomData,
     path::Path,
-    process::Stdio,
+    process::{Child, Command, Stdio},
     time::Duration,
 };
 use windows::{
@@ -54,26 +55,12 @@ fn extract_video_text_with(
 
     let workspace = tempfile::tempdir().context("無法建立 OCR 暫存目錄")?;
     let logs = ChildLog::new("OCR", workspace.path())?;
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-skip_frame", "nokey", "-i"])
-        .arg(video)
-        .args(["-an", "-sn", "-dn", "-vf"])
-        .arg(&filter)
-        .args([
-            "-frames:v",
-            &MAX_SAMPLED_FRAMES.to_string(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(logs.writer()?);
+    configure_ffmpeg_ocr_command(&mut command, video, &filter)?;
+    command.stdout(Stdio::piped()).stderr(logs.writer()?);
 
-    let mut child = command.spawn().context("無法啟動 FFmpeg 擷取影片畫面")?;
-    let _job = child_process::bind_child_to_parent(&mut child)?;
-    let mut stdout = child.stdout.take().context("無法讀取 FFmpeg 畫面輸出")?;
+    let mut child = ChildGuard(command.spawn().context("無法啟動 FFmpeg 擷取影片畫面")?);
+    let _job = child_process::bind_child_to_parent(&mut child.0)?;
+    let mut stdout = child.0.stdout.take().context("無法讀取 FFmpeg 畫面輸出")?;
 
     let mut frame = vec![0u8; FRAME_BYTES];
     let mut lines = Vec::new();
@@ -95,9 +82,60 @@ fn extract_video_text_with(
     }
 
     drop(stdout);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     Ok(lines)
+}
+
+fn configure_ffmpeg_ocr_command(command: &mut Command, video: &Path, filter: &str) -> Result<()> {
+    let absolute_video = std::path::absolute(video).context("無法解析影片路徑")?;
+    command.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-skip_frame",
+        "nokey",
+    ]);
+    if let Some(demuxer) = video_demuxer(video) {
+        command.args(["-f", demuxer]);
+    }
+    command
+        .arg("-i")
+        .arg(absolute_video)
+        .args(["-an", "-sn", "-dn", "-vf"])
+        .arg(filter)
+        .args([
+            "-frames:v",
+            &MAX_SAMPLED_FRAMES.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "pipe:1",
+        ]);
+    Ok(())
+}
+
+fn video_demuxer(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("mkv") {
+        Some("matroska,webm")
+    } else if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov") {
+        Some("mov,mp4,m4a,3gp,3g2,mj2")
+    } else {
+        None
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn sample_interval_secs(duration: Duration) -> f64 {
@@ -160,6 +198,7 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
 
 struct WinRtGuard {
     uninit: bool,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl WinRtGuard {
@@ -167,8 +206,14 @@ impl WinRtGuard {
         // SAFETY: Initializes WinRT MTA for the current worker thread and pairs it with
         // `RoUninitialize` on drop only when this call succeeded.
         match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => Ok(Self { uninit: true }),
-            Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(Self { uninit: false }),
+            Ok(()) => Ok(Self {
+                uninit: true,
+                _not_send_sync: PhantomData,
+            }),
+            Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(Self {
+                uninit: false,
+                _not_send_sync: PhantomData,
+            }),
             Err(error) => Err(error).context("無法初始化 Windows Runtime"),
         }
     }
@@ -186,6 +231,26 @@ impl Drop for WinRtGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configures_ffmpeg_ocr_with_file_protocol_whitelist_demuxer_and_absolute_input() {
+        let mut command = Command::new("ffmpeg");
+        configure_ffmpeg_ocr_command(&mut command, Path::new("-tricky.mp4"), "fps=1/6").unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let whitelist_idx = args
+            .iter()
+            .position(|arg| arg == "-protocol_whitelist")
+            .expect("protocol whitelist flag");
+        assert_eq!(args[whitelist_idx + 1], "file,pipe");
+        let format_idx = args.iter().position(|arg| arg == "-f").expect("demuxer flag");
+        assert_eq!(args[format_idx + 1], "mov,mp4,m4a,3gp,3g2,mj2");
+        let input_idx = args.iter().position(|arg| arg == "-i").expect("input flag");
+        assert!(Path::new(&args[input_idx + 1]).is_absolute());
+        assert!(!args[input_idx + 1].starts_with('-'));
+    }
 
     #[test]
     fn computes_bounded_sampling_intervals() {
