@@ -1,22 +1,26 @@
 use crate::app_dirs;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, TryLockError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const MAX_SESSION_ENTRIES: usize = 10_000;
+const MAX_CHILD_LINE_BYTES: usize = 16 * 1024;
+
 static SESSION: Mutex<Session> = Mutex::new(Session {
-    entries: Vec::new(),
+    entries: VecDeque::new(),
     file: None,
     path: None,
 });
 static NOTIFIER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
 
 struct Session {
-    entries: Vec<Entry>,
+    entries: VecDeque<Entry>,
     file: Option<File>,
     path: Option<PathBuf>,
 }
@@ -91,7 +95,7 @@ pub fn init() {
 
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        write(Level::Error, "App", &panic.to_string());
+        try_write(Level::Error, "App", &panic.to_string());
         previous(panic);
     }));
 
@@ -114,19 +118,35 @@ pub fn set_notifier(notifier: Option<async_channel::Sender<()>>) {
     *NOTIFIER.lock().unwrap_or_else(|error| error.into_inner()) = notifier;
 }
 
+fn notify_listener() {
+    let notifier = match NOTIFIER.try_lock() {
+        Ok(guard) => guard.clone(),
+        Err(TryLockError::Poisoned(error)) => error.into_inner().clone(),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    if let Some(notifier) = notifier {
+        let _ = notifier.try_send(());
+    }
+}
+
 pub fn write(level: Level, source: &str, text: &str) {
     let appended = SESSION
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .record(level, source, text);
     if appended {
-        let notifier = NOTIFIER
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(notifier) = notifier {
-            let _ = notifier.try_send(());
-        }
+        notify_listener();
+    }
+}
+
+fn try_write(level: Level, source: &str, text: &str) {
+    let appended = match SESSION.try_lock() {
+        Ok(mut guard) => guard.record(level, source, text),
+        Err(TryLockError::Poisoned(error)) => error.into_inner().record(level, source, text),
+        Err(TryLockError::WouldBlock) => false,
+    };
+    if appended {
+        notify_listener();
     }
 }
 
@@ -153,13 +173,13 @@ impl Session {
                 && let Err(error) = writeln!(file, "{prefix}  {line}")
             {
                 self.file = None;
-                self.entries.push(Entry {
+                self.push_entry(Entry {
                     level: Level::Error,
                     prefix: format!("{timestamp}  [ERROR]  App"),
                     text: format!("無法繼續寫入診斷記錄檔：{error}"),
                 });
             }
-            self.entries.push(Entry {
+            self.push_entry(Entry {
                 level,
                 prefix: prefix.clone(),
                 text: line.to_owned(),
@@ -167,6 +187,13 @@ impl Session {
             appended = true;
         }
         appended
+    }
+
+    fn push_entry(&mut self, entry: Entry) {
+        if self.entries.len() >= MAX_SESSION_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
     }
 }
 
@@ -233,8 +260,19 @@ impl ChildLog {
     }
 
     fn read_available(&mut self, on_line: &mut impl FnMut(&str) -> bool) -> io::Result<()> {
-        while self.reader.read_until(b'\n', &mut self.pending)? > 0 {
-            if self.pending.ends_with(b"\n") {
+        loop {
+            let remaining = MAX_CHILD_LINE_BYTES.saturating_sub(self.pending.len());
+            if remaining == 0 {
+                self.record_pending(on_line);
+                continue;
+            }
+            let read = (&mut self.reader)
+                .take(remaining as u64)
+                .read_until(b'\n', &mut self.pending)?;
+            if read == 0 {
+                break;
+            }
+            if self.pending.ends_with(b"\n") || self.pending.len() >= MAX_CHILD_LINE_BYTES {
                 self.record_pending(on_line);
             }
         }
@@ -280,7 +318,7 @@ mod tests {
     fn persists_the_same_ordered_entries_while_the_log_is_open() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut session = Session {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             file: Some(file.reopen().unwrap()),
             path: Some(file.path().to_owned()),
         };
@@ -324,7 +362,7 @@ mod tests {
     #[test]
     fn record_reports_whether_any_non_empty_entries_were_appended() {
         let mut session = Session {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             file: None,
             path: None,
         };
@@ -343,5 +381,38 @@ mod tests {
         while rx.try_recv().is_ok() {}
         write(Level::Info, "notifier-test", "關閉後不再通知");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn try_write_does_not_deadlock_while_session_locked_and_entries_are_bounded() {
+        let _guard = SESSION.lock().unwrap_or_else(|error| error.into_inner());
+        try_write(Level::Error, "panic-test", "reentrant panic message");
+        drop(_guard);
+
+        let mut session = Session {
+            entries: VecDeque::new(),
+            file: None,
+            path: None,
+        };
+        for i in 0..(MAX_SESSION_ENTRIES + 25) {
+            session.record(Level::Info, "cap", &format!("line-{i}"));
+        }
+        assert_eq!(session.entries.len(), MAX_SESSION_ENTRIES);
+        assert_eq!(
+            session.entries.back().map(|e| e.text.as_str()),
+            Some(format!("line-{}", MAX_SESSION_ENTRIES + 24).as_str())
+        );
+    }
+
+    #[test]
+    fn child_log_bounds_pending_buffer_on_newline_free_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut output = ChildLog::new("child-cap-test", directory.path()).unwrap();
+        let mut writer = output.writer().unwrap();
+        writer
+            .write_all(&vec![b'a'; MAX_CHILD_LINE_BYTES + 128])
+            .unwrap();
+        output.poll();
+        assert!(output.pending.len() < MAX_CHILD_LINE_BYTES);
     }
 }
