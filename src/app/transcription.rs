@@ -139,6 +139,7 @@ impl TranscriptionRequest {
             let transcript = parakeet::transcribe(&paths, path, &self.control, ready)?;
             return Ok((transcript, self.gpu_worker.is_some()));
         }
+        let vad_model = crate::model::ensure_whisper_vad();
         if let Some(worker) = &self.gpu_worker {
             match gpu::transcribe(
                 worker,
@@ -148,6 +149,7 @@ impl TranscriptionRequest {
                     decoding: DecodingMode::BeamSearch {
                         beam_size: GPU_BEAM_SIZE,
                     },
+                    vad_model: vad_model.as_deref(),
                 },
                 &self.control,
                 ready,
@@ -172,6 +174,7 @@ impl TranscriptionRequest {
                 gpu_device: None,
                 dtw_preset,
                 decoding: DecodingMode::Greedy,
+                vad_model: vad_model.as_deref(),
             },
             &self.control,
             ready,

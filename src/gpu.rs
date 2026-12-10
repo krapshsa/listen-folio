@@ -118,6 +118,7 @@ pub struct TranscribeOptions<'a> {
     pub model: &'a Path,
     pub input: &'a Path,
     pub decoding: DecodingMode,
+    pub vad_model: Option<&'a Path>,
 }
 
 pub fn transcribe(
@@ -136,6 +137,7 @@ pub fn transcribe(
         input: options.input.to_path_buf(),
         output: result_file.clone(),
         decoding: options.decoding,
+        vad_model: options.vad_model.map(Path::to_path_buf),
     };
     let writer = File::create(&job_file).context("無法建立 Vulkan 工作設定檔")?;
     serde_json::to_writer(writer, &job).context("無法寫入 Vulkan 工作設定檔")?;
@@ -212,6 +214,7 @@ mod tests {
                 model: Path::new(&model),
                 input: Path::new(&audio),
                 decoding: DecodingMode::BeamSearch { beam_size: 3 },
+                vad_model: None,
             },
             &TranscriptionControl::default(),
             || {},

@@ -91,6 +91,7 @@ fn run() -> Result<()> {
                 gpu_device: Some(gpu.whisper_index),
                 dtw_preset: DtwPreset::from_model_path(&job.model),
                 decoding: job.decoding,
+                vad_model: job.vad_model.as_deref(),
             },
             &control,
             || {

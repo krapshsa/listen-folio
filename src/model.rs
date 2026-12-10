@@ -21,6 +21,22 @@ const MIRRORS: &[(&str, &str)] = &[
     ),
 ];
 
+const VAD_MIRRORS: &[(&str, &str)] = &[
+    (
+        "Hugging Face",
+        "https://huggingface.co/ggml-org/whisper-vad/resolve/main",
+    ),
+    (
+        "HF Mirror",
+        "https://hf-mirror.com/ggml-org/whisper-vad/resolve/main",
+    ),
+];
+
+const WHISPER_VAD_FILE_NAME: &str = "ggml-silero-v6.2.0.bin";
+const WHISPER_VAD_BYTE_LEN: u64 = 885_098;
+const WHISPER_VAD_SHA256: &str =
+    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+
 const PARAKEET_AUDIT_CONFIG: &str = "parakeet-audit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,19 +227,51 @@ pub fn check(kind: ModelKind) -> Result<Check> {
     Ok(Check::Verified(path))
 }
 
-pub fn download(kind: ModelKind, mut progress: impl FnMut(u64)) -> Result<PathBuf> {
+struct MirrorFileSpec<'a> {
+    mirrors: &'a [(&'a str, &'a str)],
+    file_name: &'a str,
+    label: &'a str,
+    expected_len: u64,
+    expected_sha256: &'a str,
+    error_context: &'a str,
+}
+
+pub fn download(kind: ModelKind, progress: impl FnMut(u64)) -> Result<PathBuf> {
     if kind.is_parakeet() {
         return crate::parakeet::download(progress);
     }
     let path = kind.path()?;
+    download_from_mirrors(
+        MirrorFileSpec {
+            mirrors: MIRRORS,
+            file_name: kind.file_name(),
+            label: kind.label(),
+            expected_len: kind.byte_len(),
+            expected_sha256: kind.sha256(),
+            error_context: "無法下載 Whisper 模型",
+        },
+        &path,
+        progress,
+    )?;
+    let _ = ensure_whisper_vad();
+    Ok(path)
+}
+
+fn download_from_mirrors(
+    spec: MirrorFileSpec<'_>,
+    path: &Path,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
     let parent = path.parent().context("找不到模型目錄")?;
     fs::create_dir_all(parent).with_context(|| format!("無法建立 {}", parent.display()))?;
     let mut temporary = NamedTempFile::new_in(parent).context("無法建立模型暫存檔")?;
-    let urls: Vec<String> = MIRRORS
+    let urls: Vec<String> = spec
+        .mirrors
         .iter()
-        .map(|(_, base)| format!("{base}/{}", kind.file_name()))
+        .map(|(_, base)| format!("{base}/{}", spec.file_name))
         .collect();
-    let candidates: Vec<MirrorCandidate<'_>> = MIRRORS
+    let candidates: Vec<MirrorCandidate<'_>> = spec
+        .mirrors
         .iter()
         .zip(&urls)
         .map(|((label, _), url)| MirrorCandidate { label, url })
@@ -237,27 +285,26 @@ pub fn download(kind: ModelKind, mut progress: impl FnMut(u64)) -> Result<PathBu
             target: "Whisper",
             "正在從 {} 下載 {}：{}",
             candidate.label,
-            kind.label(),
+            spec.label,
             candidate.url
         );
-        let spec = VerifiedDownload {
+        let verified = VerifiedDownload {
             url: candidate.url,
-            expected_len: kind.byte_len(),
-            expected_sha256: kind.sha256(),
+            expected_len: spec.expected_len,
+            expected_sha256: spec.expected_sha256,
             log_target: "Whisper",
         };
-        match mirror::download_verified_file(spec, temporary.as_file_mut(), &mut progress) {
+        match mirror::download_verified_file(verified, temporary.as_file_mut(), &mut progress) {
             Ok(_) => {
                 temporary.as_file().sync_all().context("無法儲存模型")?;
-                persist(temporary, &path)?;
-                return Ok(path);
+                return persist(temporary, path);
             }
             Err(error) => {
                 log::warn!(
                     target: "Whisper",
                     "從 {} 下載 {} 失敗：{error:#}",
                     candidate.label,
-                    kind.label()
+                    spec.label
                 );
                 last_error = Some(error);
             }
@@ -265,7 +312,7 @@ pub fn download(kind: ModelKind, mut progress: impl FnMut(u64)) -> Result<PathBu
     }
 
     match last_error {
-        Some(error) => Err(error).context("無法下載 Whisper 模型"),
+        Some(error) => Err(error).context(spec.error_context.to_owned()),
         None => bail!("找不到可用的模型下載來源"),
     }
 }
@@ -276,6 +323,60 @@ fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {
         .map_err(|error| error.error)
         .with_context(|| format!("無法儲存 {}", path.display()))?;
     Ok(())
+}
+
+fn whisper_vad_path() -> Result<PathBuf> {
+    Ok(app_dirs::data_dir()?
+        .join("models")
+        .join(WHISPER_VAD_FILE_NAME))
+}
+
+fn is_verified_file(path: &Path, expected_len: u64, expected_sha256: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == expected_len
+        && mirror::sha256_reader(file)
+            .ok()
+            .is_some_and(|hash| hash == expected_sha256)
+}
+
+/// Ensures the tiny (864 KB) Silero VAD model is present for Whisper pause-aligned
+/// chunking. Returns `None` if unavailable (e.g. offline), allowing Whisper to
+/// proceed cleanly without VAD pre-chunking.
+pub fn ensure_whisper_vad() -> Option<PathBuf> {
+    let path = match whisper_vad_path() {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!(target: "Whisper", "無法取得 Silero VAD 模型路徑：{error:#}");
+            return None;
+        }
+    };
+    if is_verified_file(&path, WHISPER_VAD_BYTE_LEN, WHISPER_VAD_SHA256) {
+        return Some(path);
+    }
+    let spec = MirrorFileSpec {
+        mirrors: VAD_MIRRORS,
+        file_name: WHISPER_VAD_FILE_NAME,
+        label: "Silero VAD",
+        expected_len: WHISPER_VAD_BYTE_LEN,
+        expected_sha256: WHISPER_VAD_SHA256,
+        error_context: "無法下載 Silero VAD 模型",
+    };
+    match download_from_mirrors(spec, &path, |_| {}) {
+        Ok(()) => {
+            log::info!(target: "Whisper", "已備妥 Silero VAD 語音切段模型。");
+            Some(path)
+        }
+        Err(error) => {
+            log::warn!(target: "Whisper", "Silero VAD 模型下載略過，改用標準轉錄：{error:#}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

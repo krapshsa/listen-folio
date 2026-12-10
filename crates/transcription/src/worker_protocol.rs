@@ -15,6 +15,8 @@ pub struct WorkerJob {
     pub output: PathBuf,
     #[serde(default)]
     pub decoding: DecodingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_model: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +90,7 @@ mod tests {
             input: PathBuf::from("audio.mp3"),
             output: PathBuf::from("transcript.json"),
             decoding: DecodingMode::BeamSearch { beam_size: 3 },
+            vad_model: Some(PathBuf::from("ggml-silero-v6.2.0.bin")),
         };
         let encoded = serde_json::to_string(&job).unwrap();
         let decoded: WorkerJob = serde_json::from_str(&encoded).unwrap();
