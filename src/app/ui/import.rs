@@ -7,7 +7,7 @@ use super::{
 use crate::{
     app::{
         GpuFailure, GpuState, LoadedPreview, LocalPreview, Model, Transcription,
-        TranscriptionPhase, UrlPreview, Workspace, theme::Palette,
+        TranscriptionPhase, UrlPreview, Workspace, theme::Palette, transcription::FuzzyEta,
     },
     i18n::{Locale, Text},
     import::{Preparation, RemoteStream, Tool},
@@ -857,10 +857,17 @@ impl Workspace {
         let (message, progress_info) = if stopping {
             (self.locale.text(Text::StoppingTranscription), None)
         } else {
-            let (title, bar, detail) =
-                transcription_stage_display(self.locale, &job.phase, job.progress);
+            let (title, bar, detail) = transcription_stage_display(
+                self.locale,
+                &job.phase,
+                job.progress,
+                job.recognizing_eta(),
+            );
             (title, Some((bar, detail)))
         };
+        let show_audit_follows_note = !stopping
+            && matches!(job.phase, TranscriptionPhase::Recognizing)
+            && job.parakeet_audit_pending;
         div()
             .w_full()
             .flex()
@@ -893,6 +900,15 @@ impl Workspace {
                         .text_color(rgb(palette.muted))
                         .child(detail),
                 )
+                .when(show_audit_follows_note, |zone| {
+                    zone.child(
+                        div()
+                            .mt_0p5()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.muted))
+                            .child(self.locale.text(Text::ParakeetAuditFollowsNote)),
+                    )
+                })
             })
             .when(!stopping, |zone| {
                 zone.when_some(
@@ -1407,6 +1423,7 @@ fn transcription_stage_display(
     locale: Locale,
     phase: &TranscriptionPhase,
     progress: u8,
+    eta: Option<FuzzyEta>,
 ) -> (&'static str, DownloadProgress, String) {
     match *phase {
         TranscriptionPhase::PreparingAudio(Preparation::ResolvingVideo) => (
@@ -1463,16 +1480,34 @@ fn transcription_stage_display(
             DownloadProgress::Indeterminate,
             locale.text(Text::LoadingModelDetail).into(),
         ),
-        TranscriptionPhase::Recognizing => (
-            locale.text(Text::Transcribing),
-            DownloadProgress::Determinate(f32::from(progress) / 100.),
-            format!("{progress}%"),
-        ),
+        TranscriptionPhase::Recognizing => {
+            let detail = match eta {
+                Some(eta) => format!("{progress}% · {}", format_fuzzy_eta(locale, eta)),
+                None => format!("{progress}%"),
+            };
+            (
+                locale.text(Text::Transcribing),
+                DownloadProgress::Determinate(f32::from(progress) / 100.),
+                detail,
+            )
+        }
         TranscriptionPhase::AuditingWithParakeet => (
             locale.text(Text::AuditingWithParakeet),
             DownloadProgress::Indeterminate,
             locale.text(Text::AuditingWithParakeetDetail).into(),
         ),
+    }
+}
+
+fn format_fuzzy_eta(locale: Locale, eta: FuzzyEta) -> String {
+    match eta {
+        FuzzyEta::FinishingSoon => locale.text(Text::EtaFinishingSoon).to_owned(),
+        FuzzyEta::Seconds(seconds) => locale.with_value(Text::EtaSeconds, seconds),
+        FuzzyEta::Minutes(minutes) => locale.with_value(Text::EtaMinutes, minutes),
+        FuzzyEta::Hours(hours) => locale.with_value(Text::EtaHours, hours),
+        FuzzyEta::HoursMinutes(hours, minutes) => {
+            locale.with_two_values(Text::EtaHoursMinutes, hours, minutes)
+        }
     }
 }
 
@@ -1617,9 +1652,57 @@ fn can_retry_transcription(can_import: bool, has_audio: bool, gpu: &GpuState) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveProcessor, GpuAttentionNotice, GpuFailure, GpuNotice, GpuState, Locale, Tone,
-        can_retry_transcription, resolve_gpu_notice, transcription_processor_status,
+        ActiveProcessor, FuzzyEta, GpuAttentionNotice, GpuFailure, GpuNotice, GpuState, Locale,
+        Tone, TranscriptionPhase, can_retry_transcription, format_fuzzy_eta, resolve_gpu_notice,
+        transcription_processor_status, transcription_stage_display,
     };
+
+    #[test]
+    fn recognizing_stage_display_appends_fuzzy_eta_only_when_available() {
+        let (_, _, without_eta) =
+            transcription_stage_display(Locale::English, &TranscriptionPhase::Recognizing, 4, None);
+        assert_eq!(without_eta, "4%");
+
+        let (_, _, with_eta) = transcription_stage_display(
+            Locale::English,
+            &TranscriptionPhase::Recognizing,
+            42,
+            Some(FuzzyEta::Minutes(2)),
+        );
+        assert_eq!(with_eta, "42% · About 2 min left");
+
+        let (_, _, zh_hant) = transcription_stage_display(
+            Locale::TraditionalChinese,
+            &TranscriptionPhase::Recognizing,
+            99,
+            Some(FuzzyEta::FinishingSoon),
+        );
+        assert_eq!(zh_hant, "99% · 即將完成");
+    }
+
+    #[test]
+    fn format_fuzzy_eta_renders_all_buckets_and_locales() {
+        assert_eq!(
+            format_fuzzy_eta(Locale::English, FuzzyEta::Seconds(30)),
+            "About 30s left"
+        );
+        assert_eq!(
+            format_fuzzy_eta(Locale::English, FuzzyEta::Hours(2)),
+            "About 2 hr left"
+        );
+        assert_eq!(
+            format_fuzzy_eta(Locale::English, FuzzyEta::HoursMinutes(1, 15)),
+            "About 1 hr 15 min left"
+        );
+        assert_eq!(
+            format_fuzzy_eta(Locale::TraditionalChinese, FuzzyEta::HoursMinutes(1, 15)),
+            "約剩 1 小時 15 分鐘"
+        );
+        assert_eq!(
+            format_fuzzy_eta(Locale::Japanese, FuzzyEta::Seconds(40)),
+            "残り約40秒"
+        );
+    }
 
     #[test]
     fn gpu_notice_shows_failures_and_checking_when_source_selected() {

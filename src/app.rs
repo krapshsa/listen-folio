@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtitles::{ExportFormat, SavedExport};
-use transcription::TranscriptionRequest;
+use transcription::{EtaEstimator, FuzzyEta, TranscriptionRequest};
 
 mod anki;
 mod dictionary;
@@ -230,6 +230,50 @@ struct Transcription {
     phase: TranscriptionPhase,
     progress: u8,
     using_gpu: bool,
+    parakeet_audit_pending: bool,
+    eta: Option<EtaEstimator>,
+}
+
+impl Transcription {
+    fn begin_recognizing(&mut self, now: Instant) {
+        self.phase = TranscriptionPhase::Recognizing;
+        self.eta = Some(EtaEstimator::new(now));
+    }
+
+    fn begin_audit(&mut self) {
+        self.phase = TranscriptionPhase::AuditingWithParakeet;
+        self.eta = None;
+    }
+
+    fn fallback_to_cpu(&mut self) {
+        self.using_gpu = false;
+        if matches!(self.phase, TranscriptionPhase::Recognizing) {
+            self.phase = TranscriptionPhase::LoadingModel;
+            self.progress = 0;
+            self.eta = None;
+        }
+    }
+
+    fn update_progress(&mut self, progress: u8, now: Instant) -> bool {
+        let progress_changed = progress != self.progress;
+        self.progress = progress;
+        let eta_changed = if matches!(self.phase, TranscriptionPhase::Recognizing)
+            && let Some(estimator) = &mut self.eta
+        {
+            let before = estimator.current();
+            let after = estimator.update(progress, now);
+            before != after
+        } else {
+            false
+        };
+        progress_changed || eta_changed
+    }
+
+    fn recognizing_eta(&self) -> Option<FuzzyEta> {
+        matches!(self.phase, TranscriptionPhase::Recognizing)
+            .then(|| self.eta.as_ref().and_then(EtaEstimator::current))
+            .flatten()
+    }
 }
 
 enum TranscriptionPhase {
@@ -1647,16 +1691,26 @@ impl Workspace {
             _ => None,
         };
         let using_gpu = gpu_worker.is_some();
-        let parakeet_audit = if model_kind.is_whisper() && self.parakeet_audit {
+        let has_source_subtitles = audio
+            .subtitles
+            .as_deref()
+            .is_some_and(|cues| !cues.is_empty());
+        let parakeet_audit = if model_kind.is_whisper()
+            && self.parakeet_audit
+            && !has_source_subtitles
+        {
             self.parakeet_paths()
         } else {
             None
         };
+        let parakeet_audit_pending = parakeet_audit.is_some();
         self.transcribing = Some(Transcription {
             control: Arc::clone(&control),
             phase: TranscriptionPhase::LoadingModel,
             progress: 0,
             using_gpu,
+            parakeet_audit_pending,
+            eta: None,
         });
         self.log(if model_kind.is_parakeet() {
             "Preparing transcription with Parakeet."
@@ -1704,6 +1758,8 @@ impl Workspace {
             }),
             progress: 0,
             using_gpu: matches!(self.gpu, GpuState::Ready(_)),
+            parakeet_audit_pending: false,
+            eta: None,
         });
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1890,8 +1946,7 @@ impl Workspace {
         changed |= self.refresh_video(cx);
         if let Some(job) = &mut self.transcribing {
             let progress = job.control.progress();
-            changed |= progress != job.progress;
-            job.progress = progress;
+            changed |= job.update_progress(progress, Instant::now());
         }
         let next = self.active_tick_interval();
         self.activity_interval = next;
@@ -2228,13 +2283,13 @@ impl Workspace {
             }
             Message::TranscriptionStarted => {
                 if let Some(job) = &mut self.transcribing {
-                    job.phase = TranscriptionPhase::Recognizing;
+                    job.begin_recognizing(Instant::now());
                 }
                 self.log("Model loaded; starting recognition.");
             }
             Message::AuditStarted => {
                 if let Some(job) = &mut self.transcribing {
-                    job.phase = TranscriptionPhase::AuditingWithParakeet;
+                    job.begin_audit();
                 }
             }
             Message::GpuChecked(Ok(probed)) => {
@@ -2265,11 +2320,7 @@ impl Workspace {
                     "Transcription failed; falling back to CPU: {error}"
                 );
                 if let Some(job) = &mut self.transcribing {
-                    job.using_gpu = false;
-                    if matches!(job.phase, TranscriptionPhase::Recognizing) {
-                        job.phase = TranscriptionPhase::LoadingModel;
-                        job.progress = 0;
-                    }
+                    job.fallback_to_cpu();
                 }
             }
             Message::HistoryLoaded(result) => {
@@ -3543,5 +3594,41 @@ mod tests {
         assert_eq!(sanitize_filename("..."), "ListenFolio");
         let long = "語".repeat(200);
         assert_eq!(sanitize_filename(&long).chars().count(), 160);
+    }
+
+    #[test]
+    fn transcription_eta_resets_on_gpu_fallback_and_clears_on_audit() {
+        let start = Instant::now();
+        let mut job = Transcription {
+            control: Arc::new(TranscriptionControl::default()),
+            phase: TranscriptionPhase::LoadingModel,
+            progress: 0,
+            using_gpu: true,
+            parakeet_audit_pending: true,
+            eta: None,
+        };
+
+        job.begin_recognizing(start);
+        assert!(job.update_progress(5, start + Duration::from_secs(2)));
+        assert_eq!(job.recognizing_eta(), None);
+        assert!(job.update_progress(15, start + Duration::from_secs(12)));
+        assert_eq!(job.recognizing_eta(), Some(FuzzyEta::Minutes(1)));
+
+        job.fallback_to_cpu();
+        assert!(!job.using_gpu);
+        assert!(matches!(job.phase, TranscriptionPhase::LoadingModel));
+        assert_eq!(job.progress, 0);
+        assert_eq!(job.recognizing_eta(), None);
+
+        let retry_start = start + Duration::from_secs(20);
+        job.begin_recognizing(retry_start);
+        assert!(job.update_progress(4, retry_start + Duration::from_secs(2)));
+        assert_eq!(job.recognizing_eta(), None);
+        assert!(job.update_progress(10, retry_start + Duration::from_secs(14)));
+        assert_eq!(job.recognizing_eta(), Some(FuzzyEta::Minutes(3)));
+
+        job.begin_audit();
+        assert!(matches!(job.phase, TranscriptionPhase::AuditingWithParakeet));
+        assert_eq!(job.recognizing_eta(), None);
     }
 }

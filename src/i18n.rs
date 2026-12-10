@@ -276,6 +276,12 @@ define_texts! {
     LocalMediaLabel,
     AuditingWithParakeet,
     AuditingWithParakeetDetail,
+    EtaFinishingSoon,
+    EtaSeconds,
+    EtaMinutes,
+    EtaHours,
+    EtaHoursMinutes,
+    ParakeetAuditFollowsNote,
     AlternativeSuggestion,
     ModelSlowWarning,
     GpuAccelerationHint,
@@ -518,6 +524,22 @@ impl Locale {
             Some((before, after)) => format!("{before}{argument}{after}"),
             None => template.to_owned(),
         }
+    }
+
+    pub(crate) fn with_two_values(
+        self,
+        message: Text,
+        first: impl fmt::Display,
+        second: impl fmt::Display,
+    ) -> String {
+        let template = self.text(message);
+        let Some((before_first, rest)) = template.split_once("{}") else {
+            return template.to_owned();
+        };
+        let Some((between, after_second)) = rest.split_once("{}") else {
+            return format!("{before_first}{first}{rest}");
+        };
+        format!("{before_first}{first}{between}{second}{after_second}")
     }
 }
 
