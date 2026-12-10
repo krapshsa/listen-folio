@@ -368,8 +368,12 @@ fn build_preview_items(
         .as_ref()
         .and_then(|_| root.title.clone().or_else(|| root.description.clone()));
     let entries = entries.unwrap_or_else(|| vec![Some(root)]);
-    let thumbnail_agent =
-        crate::mirror::http_agent(Duration::from_secs(8), Duration::from_secs(10));
+    let thumbnail_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .redirects(0)
+        .build();
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         ensure!(!control.cancelled(), "已取消預覽");
@@ -582,7 +586,7 @@ fn extract_eligible_subtitles(
 }
 
 fn is_usable_manual_subtitle(key: &str, formats: &[YtDlpCaption]) -> bool {
-    if key.eq_ignore_ascii_case("live_chat") || formats.is_empty() {
+    if !is_valid_subtitle_lang_tag(key) || formats.is_empty() {
         return false;
     }
     if all_captions_translated(formats) {
@@ -596,6 +600,26 @@ fn is_usable_manual_subtitle(key: &str, formats: &[YtDlpCaption]) -> bool {
             )
         })
     })
+}
+
+fn is_valid_subtitle_lang_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || trimmed.eq_ignore_ascii_case("live_chat")
+        || trimmed.eq_ignore_ascii_case("all")
+    {
+        return false;
+    }
+    if !trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+    }) {
+        return false;
+    }
+    if !trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    base_language(trimmed).is_some()
 }
 
 fn all_captions_translated(formats: &[YtDlpCaption]) -> bool {
@@ -637,7 +661,7 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
         .iter()
         .filter_map(|thumb| {
             let url = thumb.url.as_deref()?.trim();
-            if super::parse_http_url(url).is_err() {
+            if !is_safe_public_thumbnail_url(url) {
                 return None;
             }
             let width = thumb.width.unwrap_or(0);
@@ -658,9 +682,84 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
         info.thumbnail
             .as_deref()
             .map(str::trim)
-            .filter(|url| super::parse_http_url(url).is_ok())
+            .filter(|url| is_safe_public_thumbnail_url(url))
             .map(str::to_owned)
     })
+}
+
+fn is_safe_public_thumbnail_url(raw: &str) -> bool {
+    let Ok(url) = super::parse_http_url(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => is_public_ip(std::net::IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => is_public_ip(std::net::IpAddr::V6(ip)),
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            !lower.is_empty()
+                && lower != "localhost"
+                && !lower.ends_with(".localhost")
+                && !lower.ends_with(".local")
+                && !lower.ends_with(".internal")
+                && lower.contains('.')
+        }
+    }
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_cgnat
+                && !is_benchmark
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_unique_local
+                && !is_unicast_link_local
+        }
+    }
+}
+
+fn resolves_only_public_ips(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
+        return false;
+    };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn fetch_thumbnail(
@@ -668,31 +767,51 @@ fn fetch_thumbnail(
     url: &str,
     control: &TranscriptionControl,
 ) -> Option<PreviewThumbnail> {
-    if control.cancelled() {
-        return None;
-    }
-    let response = match agent.get(url).call() {
-        Ok(response) => response,
-        Err(error) => {
-            log::debug!(target: "匯入", "略過縮圖下載（{url}）：{error}");
+    const MAX_REDIRECTS: usize = 3;
+    let mut current = url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        if control.cancelled() {
             return None;
         }
-    };
-    let mut bytes = Vec::new();
-    if let Err(error) = response
-        .into_reader()
-        .take(MAX_THUMBNAIL_BYTES + 1)
-        .read_to_end(&mut bytes)
-    {
-        log::debug!(target: "匯入", "讀取縮圖失敗（{url}）：{error}");
-        return None;
+        if !is_safe_public_thumbnail_url(&current) {
+            return None;
+        }
+        let parsed = Url::parse(&current).ok()?;
+        let host = parsed.host_str().unwrap_or("unknown").to_owned();
+        if !resolves_only_public_ips(&parsed) {
+            log::debug!(target: "匯入", "略過非公開位址的縮圖主機（{host}）");
+            return None;
+        }
+        let response = match agent.get(&current).call() {
+            Ok(response) => response,
+            Err(error) => {
+                log::debug!(target: "匯入", "略過縮圖下載（{host}）：{error}");
+                return None;
+            }
+        };
+        if (300..400).contains(&response.status()) {
+            let location = response.header("location")?;
+            let next = parsed.join(location).ok()?;
+            current = next.into();
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = response
+            .into_reader()
+            .take(MAX_THUMBNAIL_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            log::debug!(target: "匯入", "讀取縮圖失敗（{host}）：{error}");
+            return None;
+        }
+        if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            log::debug!(target: "匯入", "縮圖超出大小上限，已略過（{host}）");
+            return None;
+        }
+        let format = detect_thumbnail_format(&bytes)?;
+        return Some(PreviewThumbnail { format, bytes });
     }
-    if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
-        log::debug!(target: "匯入", "縮圖超出大小上限，已略過（{url}）");
-        return None;
-    }
-    let format = detect_thumbnail_format(&bytes)?;
-    Some(PreviewThumbnail { format, bytes })
+    None
 }
 
 fn detect_thumbnail_format(bytes: &[u8]) -> Option<ThumbnailFormat> {
@@ -973,5 +1092,58 @@ mod tests {
         assert!(hints.terms.contains(&"Nvidia".to_owned()));
         assert!(hints.terms.contains(&"Jensen Huang".to_owned()));
         assert!(hints.terms.contains(&"Darrell Hammond".to_owned()));
+    }
+
+    #[test]
+    fn rejects_private_loopback_metadata_thumbnail_urls_and_invalid_subtitle_lang_keys() {
+        for blocked in [
+            "http://i.ytimg.com/vi/abc/hqdefault.jpg",
+            "https://127.0.0.1/thumb.jpg",
+            "https://localhost/thumb.jpg",
+            "https://sub.localhost/thumb.jpg",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/thumb.jpg",
+            "https://192.168.1.1/thumb.jpg",
+            "https://[::1]/thumb.jpg",
+            "https://[::ffff:127.0.0.1]/thumb.jpg",
+            "https://printer.local/thumb.jpg",
+        ] {
+            assert!(
+                !is_safe_public_thumbnail_url(blocked),
+                "expected thumbnail URL to be blocked: {blocked}"
+            );
+        }
+        assert!(is_safe_public_thumbnail_url(
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        ));
+
+        let mut info = YtDlpInfo::default();
+        for bad_lang in ["all", "-en", "en-x,all", "en-(a+)+$", "123"] {
+            info.subtitles.insert(
+                bad_lang.into(),
+                vec![caption("vtt", "https://example.com/sub.vtt", None)],
+            );
+        }
+        info.subtitles.insert(
+            "en-US".into(),
+            vec![caption("vtt", "https://example.com/en.vtt", Some("English"))],
+        );
+
+        let tracks_no_detect = extract_eligible_subtitles(&info, None, SourcePlatform::Web);
+        assert_eq!(
+            tracks_no_detect
+                .iter()
+                .map(|track| track.lang.as_str())
+                .collect::<Vec<_>>(),
+            vec!["en-US"]
+        );
+        let tracks_en = extract_eligible_subtitles(&info, Some("en"), SourcePlatform::Web);
+        assert_eq!(
+            tracks_en
+                .iter()
+                .map(|track| track.lang.as_str())
+                .collect::<Vec<_>>(),
+            vec!["en-US"]
+        );
     }
 }
