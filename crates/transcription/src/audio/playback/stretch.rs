@@ -191,13 +191,11 @@ impl<S: Source> TimeStretch<S> {
         self.crossfade_with_candidate(cand_sample_offset);
 
         let next_tail_start = (local_start + self.hop) * self.channels;
-        let next_tail_end = next_tail_start + self.hop * self.channels;
-        if next_tail_end <= self.input.len() {
-            self.tail.clear();
+        let next_tail_end = (next_tail_start + self.hop * self.channels).min(self.input.len());
+        self.tail.clear();
+        if next_tail_start < next_tail_end {
             self.tail
                 .extend_from_slice(&self.input[next_tail_start..next_tail_end]);
-        } else {
-            self.tail.clear();
         }
 
         let next_end = nominal_frame + self.hop as u64;
@@ -276,9 +274,12 @@ impl<S: Source> TimeStretch<S> {
             let base = i * channels;
             let cand_base = cand_offset + base;
             for ch in 0..channels {
-                let prev = self.tail.get(base + ch).copied().unwrap_or(0.0);
                 let next = self.input.get(cand_base + ch).copied().unwrap_or(0.0);
-                self.out.push(prev * w_out + next * w_in);
+                let sample = match self.tail.get(base + ch).copied() {
+                    Some(prev) => prev * w_out + next * w_in,
+                    None => next,
+                };
+                self.out.push(sample);
             }
         }
     }
@@ -481,5 +482,25 @@ mod tests {
         samples.extend(stretch);
         assert!(!samples.is_empty());
         assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.05));
+    }
+
+    #[test]
+    fn half_speed_near_eof_does_not_fade_from_silence() {
+        let sample_rate = 16_000;
+        // 3500 frames (~218.75ms) leaves a partial tail near EOF at 0.5x speed.
+        let source = SineSource {
+            samples: vec![0.8; 3_500],
+            index: 0,
+            channels: 1,
+            sample_rate,
+        };
+        let control = Arc::new(StretchControl::new(0.5, sample_rate));
+        let output: Vec<f32> = TimeStretch::new(source, control).collect();
+        assert!(!output.is_empty());
+        assert!(
+            output.iter().all(|&s| (s - 0.8).abs() < 0.05),
+            "unexpected dip near EOF; min={}",
+            output.iter().copied().fold(f32::INFINITY, f32::min)
+        );
     }
 }
