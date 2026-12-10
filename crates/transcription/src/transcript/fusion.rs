@@ -5,6 +5,10 @@ use std::{collections::HashSet, time::Duration};
 
 const MAX_AUTO_INSERT_WORDS: usize = 6;
 const MIN_AUTO_INSERT_CONFIDENCE: f32 = 0.85;
+const MIN_RELAXED_INSERT_AVG_CONFIDENCE: f32 = 0.55;
+const MIN_RELAXED_INSERT_PEAK_CONFIDENCE: f32 = 0.80;
+const MIN_STRETCHED_DTW_MS: u64 = 450;
+const MAX_STRETCHED_DTW_CONFIDENCE: f32 = 0.50;
 const MIN_AUTO_INSERT_SPAN_MS: u64 = 200;
 const MAX_TIMING_OVERLAP_MS: u64 = 150;
 const MAX_ALTERNATIVE_PRIMARY_WORDS: usize = 4;
@@ -338,8 +342,24 @@ fn maybe_recover_omission(
         .iter()
         .map(|w| w.word.confidence.unwrap_or(0.0))
         .sum();
+    let max_conf: f32 = s_slice
+        .iter()
+        .map(|w| w.word.confidence.unwrap_or(0.0))
+        .fold(0.0, f32::max);
     let avg_conf = conf_sum / s_slice.len() as f32;
-    if avg_conf < MIN_AUTO_INSERT_CONFIDENCE {
+
+    let prev_word = insert_idx
+        .checked_sub(1)
+        .and_then(|i| aligned.primary.get(i));
+    let next_word = aligned.primary.get(insert_idx);
+    let next_stretched = next_word.is_some_and(|w| is_stretched_low_conf_word(&w.word));
+    let prev_dangling = prev_word.is_some_and(|w| is_dangling_phrase_word(&w.norm));
+
+    let confident_enough = avg_conf >= MIN_AUTO_INSERT_CONFIDENCE
+        || ((next_stretched || prev_dangling)
+            && avg_conf >= MIN_RELAXED_INSERT_AVG_CONFIDENCE
+            && max_conf >= MIN_RELAXED_INSERT_PEAK_CONFIDENCE);
+    if !confident_enough {
         return None;
     }
 
@@ -350,25 +370,28 @@ fn maybe_recover_omission(
     }
 
     // Verify that the secondary span fits into a genuine gap in primary's timeline.
-    if let Some(prev) = insert_idx
-        .checked_sub(1)
-        .and_then(|i| aligned.primary.get(i))
+    // When Whisper drops words before `next`, DTW often stretches `next.start` backward to
+    // absorb the missing audio; allow checking against `next.end` in that case.
+    if let Some(prev) = prev_word
         && prev.word.end > first_start + Duration::from_millis(MAX_TIMING_OVERLAP_MS)
     {
         return None;
     }
-    if let Some(next) = aligned.primary.get(insert_idx)
-        && last_end > next.word.start + Duration::from_millis(MAX_TIMING_OVERLAP_MS)
-    {
-        return None;
+    if let Some(next) = next_word {
+        let upper_bound = if next_stretched {
+            next.word.end
+        } else {
+            next.word.start
+        };
+        if last_end > upper_bound + Duration::from_millis(MAX_TIMING_OVERLAP_MS) {
+            return None;
+        }
     }
 
-    let (seg, col) = if let Some(next) = aligned.primary.get(insert_idx) {
+    let (seg, col) = if let Some(next) = next_word {
         (next.seg, next.col)
     } else {
-        let prev = insert_idx
-            .checked_sub(1)
-            .and_then(|i| aligned.primary.get(i))?;
+        let prev = prev_word?;
         (prev.seg, prev.col + 1)
     };
 
@@ -390,6 +413,40 @@ fn maybe_recover_omission(
             reason: "dual-omission",
         },
     })
+}
+
+fn is_stretched_low_conf_word(word: &Word) -> bool {
+    word.end.saturating_sub(word.start) >= Duration::from_millis(MIN_STRETCHED_DTW_MS)
+        && word
+            .confidence
+            .is_some_and(|score| score < MAX_STRETCHED_DTW_CONFIDENCE)
+}
+
+fn is_dangling_phrase_word(norm: &str) -> bool {
+    matches!(
+        norm,
+        "a" | "an"
+            | "the"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "our"
+            | "their"
+            | "this"
+            | "that"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "for"
+            | "with"
+            | "at"
+            | "was"
+            | "is"
+            | "are"
+            | "were"
+    )
 }
 
 fn is_stutter_or_filler_insertion(
@@ -733,8 +790,22 @@ fn apply_actions(transcript: &mut Transcript, mut actions: Vec<EditAction>, repo
                         needs_joining_space(&inserted[i - 1].text, &inserted[i].text);
                 }
                 if let Some(next_word) = segment.words.get_mut(col) {
-                    let last_inserted = &inserted[inserted.len() - 1].text;
-                    next_word.space_before = needs_joining_space(last_inserted, &next_word.text);
+                    let last_inserted = &inserted[inserted.len() - 1];
+                    next_word.space_before =
+                        needs_joining_space(&last_inserted.text, &next_word.text);
+                    // Preserve monotonic `start` order required by `Transcript::active_word`.
+                    if next_word.start < last_inserted.end {
+                        next_word.start = last_inserted.end.min(next_word.end);
+                    }
+                }
+                if col > 0 {
+                    let floor = segment.words[col - 1].start;
+                    for word in &mut inserted {
+                        if word.start < floor {
+                            word.start = floor;
+                            word.end = word.end.max(floor);
+                        }
+                    }
                 }
                 segment.words.splice(col..col, inserted);
                 refresh_segment_bounds(segment);
@@ -944,5 +1015,46 @@ mod tests {
         assert_eq!(report.alternatives_marked, 0);
         let text = join_words(primary.segments[0].words.iter());
         assert_eq!(text, "Bowen Yang and Mr. Huang.");
+    }
+
+    #[test]
+    fn recovers_omission_before_stretched_low_confidence_dtw_word() {
+        let mut primary = mk_transcript(vec![
+            mk_word("scar", 52820, 53180, Some(1.0)),
+            mk_word("you", 53180, 53360, Some(0.97)),
+            mk_word("said", 53360, 53500, Some(1.0)),
+            mk_word("that", 53500, 53620, Some(1.0)),
+            mk_word("was", 53620, 53720, Some(1.0)),
+            mk_word("a", 53720, 53830, Some(1.0)),
+            // Whisper stretched `It` backward across the missing speech with low confidence.
+            mk_word("It", 53840, 54520, Some(0.19)),
+            mk_word("was.", 54520, 54720, Some(0.92)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("scar?", 52700, 52860, Some(0.93)),
+            mk_word("You", 53260, 53340, Some(0.99)),
+            mk_word("said", 53340, 53500, Some(1.0)),
+            mk_word("that", 53500, 53580, Some(1.0)),
+            mk_word("was", 53580, 53660, Some(1.0)),
+            mk_word("a", 53660, 53740, Some(0.97)),
+            mk_word("Viking", 53740, 54060, Some(0.95)),
+            mk_word("accident.", 54060, 54220, Some(0.32)),
+            mk_word("It", 54620, 54700, Some(0.99)),
+            mk_word("was.", 54700, 54780, Some(0.60)),
+        ]);
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        assert_eq!(report.auto_resolved.len(), 1);
+        assert_eq!(report.auto_resolved[0].replacement, "Viking accident.");
+        let words = &primary.segments[0].words;
+        assert_eq!(
+            join_words(words.iter()),
+            "scar you said that was a Viking accident. It was."
+        );
+        // Verify timestamps remain strictly monotonic for `active_word` lookup.
+        for pair in words.windows(2) {
+            assert!(pair[0].start <= pair[1].start);
+        }
+        // Low-confidence recovered word remains marked for user review.
+        assert!(words[7].needs_review());
     }
 }
