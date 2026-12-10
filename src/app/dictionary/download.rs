@@ -183,8 +183,10 @@ impl WordNetBuilder {
     }
 
     fn add_entries_json(&mut self, bytes: &[u8]) -> Result<()> {
-        let parsed: HashMap<String, HashMap<String, OewnPosEntry>> =
-            serde_json::from_slice(bytes)?;
+        let parsed: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, OewnPosEntry>,
+        > = serde_json::from_slice(bytes)?;
         for (term, parts) in parsed {
             let Some(word) = normalize_term(&term) else {
                 continue;

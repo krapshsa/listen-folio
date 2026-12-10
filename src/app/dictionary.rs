@@ -527,13 +527,13 @@ fn regular_stems(term: &str) -> Vec<String> {
         let Some(stem) = term.strip_suffix(suffix).filter(|stem| stem.len() >= 2) else {
             continue;
         };
+        stems.push(format!("{stem}{replacement}"));
         if matches!(suffix, "ed" | "ing") && replacement.is_empty() {
             let last = stem.as_bytes()[stem.len() - 1];
             if !b"aeiou".contains(&last) && stem.as_bytes()[stem.len() - 2] == last {
                 stems.push(stem[..stem.len() - 1].to_owned());
             }
         }
-        stems.push(format!("{stem}{replacement}"));
     }
     stems
 }
@@ -813,5 +813,43 @@ mod tests {
             }
         }
         assert!(Entry::from_transcript("逐字稿", DictionaryLanguage::English, &empty_indices()).is_none());
+    }
+
+    #[test]
+    fn regular_stems_prefers_true_double_consonant_lemmas_over_truncated_matches() {
+        let mut indices = empty_indices();
+        indices[DictionaryPack::WordNet as usize] = Some(build_index(
+            DictionaryPack::WordNet,
+            &[
+                ("ad", &["n.  a public promotion"]),
+                ("add", &["v.  make an addition"]),
+                ("cal", &["n.  unit of heat"]),
+                ("call", &["v.  assign a specified name"]),
+                ("pas", &["n.  ballet step"]),
+                ("pass", &["v.  go across or through"]),
+                ("stop", &["v.  come to a halt"]),
+                ("run", &["v.  move fast by using one's feet"]),
+            ],
+            &[],
+        ));
+
+        for (inflected, expected_lemma) in [
+            ("added", "add"),
+            ("called", "call"),
+            ("passed", "pass"),
+            ("stopped", "stop"),
+            ("running", "run"),
+        ] {
+            let entry = Entry::from_transcript(inflected, DictionaryLanguage::English, &indices)
+                .unwrap_or_else(|| panic!("expected entry for {inflected}"));
+            let def = entry
+                .definition
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected definition for {inflected}"));
+            assert_eq!(
+                def.headword, expected_lemma,
+                "wrong lemma for {inflected}"
+            );
+        }
     }
 }
