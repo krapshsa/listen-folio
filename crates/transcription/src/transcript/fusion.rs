@@ -935,16 +935,27 @@ fn build_replacement_words(p_slice: &[FlatWord], s_slice: &[SecWord]) -> Vec<Wor
     out
 }
 
-fn apply_actions(transcript: &mut Transcript, mut actions: Vec<EditAction>, report: &mut FusionReport) {
-    // Apply from back to front so earlier segment/column indices remain valid!
-    actions.sort_by_key(|action| match action {
-        EditAction::ReplaceSpan { seg, start_col, .. } => (*seg, *start_col, 2u8),
-        EditAction::InsertBefore { seg, col, .. } => (*seg, *col, 1u8),
-        EditAction::MarkAlternative { seg, start_col, .. } => (*seg, *start_col, 0u8),
+fn apply_actions(transcript: &mut Transcript, actions: Vec<EditAction>, report: &mut FusionReport) {
+    // Apply back to front so earlier segment/column indices remain valid. At the same
+    // coordinate, apply MarkAlternative/ReplaceSpan before InsertBefore so insertions
+    // cannot shift the target span, and apply multiple InsertBefore actions in reverse
+    // original order so splicing at `col` preserves chronological order.
+    let mut indexed: Vec<(usize, EditAction)> = actions.into_iter().enumerate().collect();
+    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+        let key = |action: &EditAction| match action {
+            EditAction::MarkAlternative { seg, start_col, .. } => (*seg, *start_col, 0u8),
+            EditAction::ReplaceSpan { seg, start_col, .. } => (*seg, *start_col, 1u8),
+            EditAction::InsertBefore { seg, col, .. } => (*seg, *col, 2u8),
+        };
+        let (seg_a, col_a, prio_a) = key(a);
+        let (seg_b, col_b, prio_b) = key(b);
+        (seg_b, col_b)
+            .cmp(&(seg_a, col_a))
+            .then_with(|| prio_a.cmp(&prio_b))
+            .then_with(|| idx_b.cmp(idx_a))
     });
-    actions.reverse();
 
-    for action in actions {
+    for (_, action) in indexed {
         match action {
             EditAction::MarkAlternative {
                 seg,
@@ -993,6 +1004,10 @@ fn apply_actions(transcript: &mut Transcript, mut actions: Vec<EditAction>, repo
                 mut inserted,
                 change,
             } => {
+                let prev_segment_floor = seg
+                    .checked_sub(1)
+                    .and_then(|prev| transcript.segments.get(prev))
+                    .map(|prev| prev.start);
                 let Some(segment) = transcript.segments.get_mut(seg) else {
                     continue;
                 };
@@ -1009,23 +1024,37 @@ fn apply_actions(transcript: &mut Transcript, mut actions: Vec<EditAction>, repo
                     inserted[i].space_before =
                         needs_joining_space(&inserted[i - 1].text, &inserted[i].text);
                 }
+                let mut floor = if col > 0 {
+                    segment.words[col - 1].start
+                } else {
+                    prev_segment_floor.unwrap_or(Duration::ZERO)
+                };
+                for word in &mut inserted {
+                    if word.start < floor {
+                        word.start = floor;
+                    }
+                    if word.end < word.start {
+                        word.end = word.start;
+                    }
+                    floor = word.start;
+                }
                 if let Some(next_word) = segment.words.get_mut(col) {
                     let last_inserted = &inserted[inserted.len() - 1];
                     next_word.space_before =
                         needs_joining_space(&last_inserted.text, &next_word.text);
-                    // Preserve monotonic `start` order required by `Transcript::active_word`.
                     if next_word.start < last_inserted.end {
-                        next_word.start = last_inserted.end.min(next_word.end);
+                        next_word.start =
+                            last_inserted.end.min(next_word.end).max(last_inserted.start);
+                        next_word.end = next_word.end.max(next_word.start);
                     }
                 }
-                if col > 0 {
-                    let floor = segment.words[col - 1].start;
-                    for word in &mut inserted {
-                        if word.start < floor {
-                            word.start = floor;
-                            word.end = word.end.max(floor);
-                        }
+                let mut trailing_floor = inserted[inserted.len() - 1].start;
+                for word in &mut segment.words[col..] {
+                    if word.start < trailing_floor {
+                        word.start = trailing_floor;
+                        word.end = word.end.max(trailing_floor);
                     }
+                    trailing_floor = word.start;
                 }
                 segment.words.splice(col..col, inserted);
                 refresh_segment_bounds(segment);
@@ -1418,5 +1447,87 @@ ngram 3=2
 
         let hunks = align_windowed(&primary, &secondary);
         assert!(hunks.is_empty(), "identical words should produce no diff hunks: {hunks:?}");
+    }
+
+    #[test]
+    fn apply_actions_keeps_same_coordinate_alternative_on_original_word_and_preserves_monotonic_starts() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(5),
+            segments: vec![
+                Segment {
+                    start: Duration::from_millis(500),
+                    end: Duration::from_millis(800),
+                    words: vec![mk_word("Intro", 500, 800, Some(0.95))],
+                },
+                Segment {
+                    start: Duration::from_millis(1000),
+                    end: Duration::from_millis(1500),
+                    words: vec![
+                        mk_word("head", 1000, 1040, Some(0.90)),
+                        mk_word("target", 1100, 1140, Some(0.60)),
+                    ],
+                },
+            ],
+        };
+        let actions = vec![
+            EditAction::InsertBefore {
+                seg: 1,
+                col: 0,
+                inserted: vec![mk_word("early", 350, 450, Some(0.90))],
+                change: FusionChange {
+                    original: String::new(),
+                    replacement: "early".into(),
+                    reason: "dual-omission",
+                },
+            },
+            EditAction::InsertBefore {
+                seg: 1,
+                col: 1,
+                inserted: vec![mk_word("first", 1050, 1080, Some(0.90))],
+                change: FusionChange {
+                    original: String::new(),
+                    replacement: "first".into(),
+                    reason: "dual-omission",
+                },
+            },
+            EditAction::InsertBefore {
+                seg: 1,
+                col: 1,
+                inserted: vec![mk_word("second", 1160, 1250, Some(0.90))],
+                change: FusionChange {
+                    original: String::new(),
+                    replacement: "second".into(),
+                    reason: "dual-omission",
+                },
+            },
+            EditAction::MarkAlternative {
+                seg: 1,
+                start_col: 1,
+                end_col: 1,
+                alternative: "corrected".into(),
+            },
+        ];
+
+        let mut report = FusionReport::default();
+        apply_actions(&mut transcript, actions, &mut report);
+
+        let words = &transcript.segments[1].words;
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["early", "head", "first", "second", "target"]);
+        assert!(words[2].alternative.is_none());
+        assert!(words[3].alternative.is_none());
+        assert_eq!(
+            words[4].alternative.as_ref().map(|alt| alt.text.as_str()),
+            Some("corrected")
+        );
+        assert!(transcript.segments[0].start <= transcript.segments[1].start);
+        for pair in words.windows(2) {
+            assert!(
+                pair[0].start <= pair[1].start,
+                "non-monotonic starts: {:?} > {:?}",
+                pair[0].start,
+                pair[1].start
+            );
+        }
     }
 }
