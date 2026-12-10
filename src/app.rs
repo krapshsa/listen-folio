@@ -4,6 +4,7 @@ use crate::{
     i18n::{Locale, Text},
     import::{self, Tool, ToolProgress, ToolStatus},
     model::{self, ModelKind},
+    update,
 };
 use async_channel::Sender;
 use document::Document;
@@ -124,6 +125,62 @@ enum Model {
     Error,
 }
 
+pub(super) enum AppUpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Box<update::ReleaseInfo>),
+    Downloading {
+        release: Box<update::ReleaseInfo>,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Extracting(Box<update::ReleaseInfo>),
+    ReadyToRestart {
+        staged: update::StagedUpdate,
+        apply_failed: bool,
+    },
+    Failed {
+        failure: update::UpdateFailure,
+        release: Option<Box<update::ReleaseInfo>>,
+    },
+}
+
+impl AppUpdateState {
+    pub(super) fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Extracting(_)
+        )
+    }
+
+    pub(super) fn needs_attention(&self) -> bool {
+        matches!(
+            self,
+            Self::Available(_) | Self::ReadyToRestart { .. } | Self::Failed { .. }
+        )
+    }
+
+    fn take_release(&mut self) -> Option<Box<update::ReleaseInfo>> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Available(release)
+            | Self::Downloading { release, .. }
+            | Self::Extracting(release) => Some(release),
+            Self::Failed { release, .. } => release,
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateCheckTrigger {
+    Automatic,
+    Manual,
+}
+
 enum Message {
     Checked(ModelKind, u64, anyhow::Result<model::Check>),
     ImportToolChecked(Tool, u64, ToolStatus),
@@ -154,6 +211,16 @@ enum Message {
     Exported(anyhow::Result<Option<SavedExport>>),
     AnkiBatchScanned(u64, Vec<anki::BatchTranscriptSummary>),
     AnkiExported(anyhow::Result<Option<anki::ExportSummary>>),
+    AppUpdateChecked(
+        u64,
+        UpdateCheckTrigger,
+        std::result::Result<update::CheckOutcome, update::UpdateError>,
+    ),
+    AppUpdateProgress(u64, update::UpdateProgress),
+    AppUpdateStaged(
+        u64,
+        std::result::Result<update::StagedUpdate, update::UpdateError>,
+    ),
 }
 
 struct Transcription {
@@ -363,6 +430,10 @@ pub struct Workspace {
     language_save_failed: bool,
     radial_style: ui::RadialStyle,
     radial_style_save_failed: bool,
+    app_update: AppUpdateState,
+    app_update_generation: u64,
+    auto_check_updates: bool,
+    auto_check_updates_save_failed: bool,
     settings_button_focus: FocusHandle,
     url_input: Entity<text_input::TextInput>,
     preview_title_input: Entity<text_input::TextInput>,
@@ -499,6 +570,28 @@ impl Workspace {
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
         Self::spawn_tool_checks(&sender, tool_check_generation, cx);
+        let auto_check_updates = update::load_auto_check();
+        executor
+            .spawn(async move {
+                update::cleanup_stale_updates();
+            })
+            .detach();
+        let app_update = if auto_check_updates {
+            let update_sender = sender.clone();
+            executor
+                .spawn(async move {
+                    let result = update::check_for_updates();
+                    let _ = update_sender.try_send(Message::AppUpdateChecked(
+                        0,
+                        UpdateCheckTrigger::Automatic,
+                        result,
+                    ));
+                })
+                .detach();
+            AppUpdateState::Checking
+        } else {
+            AppUpdateState::Idle
+        };
         let gpu = if let Some(worker) = gpu_worker {
             let sender = sender.clone();
             executor
@@ -646,6 +739,10 @@ impl Workspace {
             language_save_failed: false,
             radial_style,
             radial_style_save_failed: false,
+            app_update,
+            app_update_generation: 0,
+            auto_check_updates,
+            auto_check_updates_save_failed: false,
             settings_button_focus: cx.focus_handle(),
             url_input,
             preview_title_input,
@@ -863,6 +960,99 @@ impl Workspace {
 
     fn can_import(&self) -> bool {
         self.can_switch_history() && self.opening_history.is_none()
+    }
+
+    fn can_apply_app_update(&self) -> bool {
+        self.can_switch_history()
+            && !matches!(self.model, Model::Downloading(_))
+            && !self.import_tools.iter().any(|status| status.is_downloading())
+            && !self
+                .dictionary_packs
+                .iter()
+                .any(|status| matches!(status, dictionary::PackStatus::Downloading(..) | dictionary::PackStatus::Indexing))
+    }
+
+    fn check_app_updates(&mut self, cx: &mut Context<Self>) {
+        if self.app_update.is_busy() {
+            return;
+        }
+        self.app_update_generation = self.app_update_generation.wrapping_add(1);
+        let generation = self.app_update_generation;
+        self.app_update = AppUpdateState::Checking;
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = update::check_for_updates();
+                let _ = sender.try_send(Message::AppUpdateChecked(
+                    generation,
+                    UpdateCheckTrigger::Manual,
+                    result,
+                ));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn download_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.app_update.is_busy() {
+            return;
+        }
+        let Some(release) = self.app_update.take_release() else {
+            return;
+        };
+        self.app_update_generation = self.app_update_generation.wrapping_add(1);
+        let generation = self.app_update_generation;
+        let total = release.asset_size;
+        let release_for_task = release.clone();
+        self.app_update = AppUpdateState::Downloading {
+            release,
+            downloaded: 0,
+            total,
+        };
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = update::download_and_stage(&release_for_task, |progress| {
+                    let _ = sender.try_send(Message::AppUpdateProgress(generation, progress));
+                });
+                let _ = sender.try_send(Message::AppUpdateStaged(generation, result));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
+        if !self.can_apply_app_update() {
+            return;
+        }
+        let AppUpdateState::ReadyToRestart {
+            staged,
+            apply_failed,
+        } = &mut self.app_update
+        else {
+            return;
+        };
+        match update::launch_updater(staged) {
+            Ok(()) => cx.quit(),
+            Err(error) => {
+                log::error!(target: "更新", "無法啟動更新程序：{:#}", error.detail);
+                *apply_failed = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        let next = !self.auto_check_updates;
+        if let Err(error) = update::save_auto_check(next) {
+            log::warn!(target: "更新", "無法儲存自動檢查更新設定：{error}");
+            self.auto_check_updates_save_failed = true;
+            cx.notify();
+            return;
+        }
+        self.auto_check_updates = next;
+        self.auto_check_updates_save_failed = false;
+        cx.notify();
     }
 
     fn spawn_tool_check(
@@ -1565,6 +1755,84 @@ impl Workspace {
             Message::ImportToolDownloaded(tool, Err(error)) => {
                 self.import_tools[tool as usize] = ToolStatus::Failed;
                 log::error!(target: "匯入檢查", "無法下載 {}：{error:#}", tool.label());
+            }
+            Message::AppUpdateChecked(generation, trigger, result) => {
+                if generation != self.app_update_generation {
+                    return;
+                }
+                match result {
+                    Ok(update::CheckOutcome::UpToDate) => {
+                        self.app_update = AppUpdateState::UpToDate;
+                        log::info!(
+                            target: "更新",
+                            "ListenFolio 已是最新版本（v{}）。",
+                            update::CURRENT_VERSION
+                        );
+                    }
+                    Ok(update::CheckOutcome::Available(release)) => {
+                        log::info!(
+                            target: "更新",
+                            "發現新版本 ListenFolio v{}。",
+                            release.version
+                        );
+                        self.app_update = AppUpdateState::Available(release);
+                    }
+                    Err(error) => {
+                        log::warn!(target: "更新", "檢查更新失敗：{:#}", error.detail);
+                        if trigger == UpdateCheckTrigger::Manual {
+                            self.app_update = AppUpdateState::Failed {
+                                failure: error.kind,
+                                release: None,
+                            };
+                        } else {
+                            self.app_update = AppUpdateState::Idle;
+                        }
+                    }
+                }
+            }
+            Message::AppUpdateProgress(generation, progress) => {
+                if generation != self.app_update_generation {
+                    return;
+                }
+                match progress {
+                    update::UpdateProgress::Downloading { downloaded, total } => {
+                        if let AppUpdateState::Downloading {
+                            downloaded: current,
+                            total: current_total,
+                            ..
+                        } = &mut self.app_update
+                        {
+                            *current = downloaded;
+                            *current_total = total;
+                        }
+                    }
+                    update::UpdateProgress::Extracting => {
+                        if let Some(release) = self.app_update.take_release() {
+                            self.app_update = AppUpdateState::Extracting(release);
+                        }
+                    }
+                }
+            }
+            Message::AppUpdateStaged(generation, result) => {
+                if generation != self.app_update_generation {
+                    return;
+                }
+                match result {
+                    Ok(staged) => {
+                        self.app_update = AppUpdateState::ReadyToRestart {
+                            staged,
+                            apply_failed: false,
+                        };
+                    }
+                    Err(error) => {
+                        log::error!(target: "更新", "下載或驗證更新失敗：{:#}", error.detail);
+                        let release = self.app_update.take_release();
+                        self.app_update = AppUpdateState::Failed {
+                            failure: error.kind,
+                            release,
+                        };
+                    }
+                }
             }
             Message::DictionaryPackChecked(pack, installed) => {
                 if !self.dictionary_packs[pack as usize].is_busy() {

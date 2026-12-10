@@ -678,7 +678,7 @@ pub(in crate::app::ui) fn detail_note(palette: Palette, note: impl Into<SharedSt
 
 pub(in crate::app::ui) fn labeled_progress_row(
     palette: Palette,
-    label: &'static str,
+    label: impl Into<SharedString>,
     status: String,
     state: DownloadProgress,
 ) -> Div {
@@ -697,7 +697,7 @@ pub(in crate::app::ui) fn labeled_progress_row(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
                     div()

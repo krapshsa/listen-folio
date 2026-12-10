@@ -1,0 +1,155 @@
+name: Bump Version
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version increment level'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: 'Optional exact version (e.g. 0.2.0) overriding increment level'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.compute.outputs.version }}
+      tag: ${{ steps.compute.outputs.tag }}
+    steps:
+      - name: Verify default branch
+        env:
+          CURRENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$CURRENT_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "Bump Version must be run from the default branch ($DEFAULT_BRANCH), got $CURRENT_REF." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Compute and apply next version
+        id: compute
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+          PKG_VERSION_RE = re.compile(
+              r'(^name = "listenfolio"\r?\nversion = ")([^"]+)(")',
+              re.MULTILINE,
+          )
+
+          def parse_semver(raw: str) -> tuple[int, int, int]:
+              match = SEMVER_RE.fullmatch(raw.strip())
+              if not match:
+                  raise SystemExit(f"Invalid semantic version: {raw!r} (expected MAJOR.MINOR.PATCH)")
+              return tuple(int(part) for part in match.groups())
+
+          def read_raw(path: str) -> str:
+              with open(path, "r", encoding="utf-8", newline="") as handle:
+                  return handle.read()
+
+          def write_raw(path: str, content: str) -> None:
+              with open(path, "w", encoding="utf-8", newline="") as handle:
+                  handle.write(content)
+
+          cargo_toml = read_raw("Cargo.toml")
+          cargo_lock = read_raw("Cargo.lock")
+
+          toml_match = PKG_VERSION_RE.search(cargo_toml)
+          if not toml_match:
+              raise SystemExit("Could not find listenfolio version in Cargo.toml")
+          base = parse_semver(toml_match.group(2))
+
+          tags = subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
+          existing_tags = set(tags)
+          for tag in tags:
+              match = SEMVER_RE.fullmatch(tag.strip())
+              if match:
+                  parsed = tuple(int(part) for part in match.groups())
+                  if parsed > base:
+                      base = parsed
+
+          override = os.environ.get("INPUT_VERSION", "").strip()
+          if override:
+              target = parse_semver(override)
+              if target <= base:
+                  base_str = ".".join(map(str, base))
+                  target_str = ".".join(map(str, target))
+                  raise SystemExit(f"Requested version {target_str} must be greater than {base_str}")
+          else:
+              bump = os.environ.get("INPUT_BUMP", "patch").strip()
+              major, minor, patch = base
+              if bump == "patch":
+                  target = (major, minor, patch + 1)
+              elif bump == "minor":
+                  target = (major, minor + 1, 0)
+              elif bump == "major":
+                  target = (major + 1, 0, 0)
+              else:
+                  raise SystemExit(f"Unsupported bump level: {bump!r}")
+
+          new_version = ".".join(map(str, target))
+          new_tag = f"v{new_version}"
+          if new_tag in existing_tags:
+              raise SystemExit(f"Git tag {new_tag} already exists")
+
+          for path, content in (("Cargo.toml", cargo_toml), ("Cargo.lock", cargo_lock)):
+              updated, count = PKG_VERSION_RE.subn(rf"\g<1>{new_version}\g<3>", content, count=1)
+              if count != 1:
+                  raise SystemExit(f"Failed to update listenfolio version in {path}")
+              write_raw(path, updated)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={new_version}\n")
+              out.write(f"tag={new_tag}\n")
+
+          print(f"Bumped listenfolio version to {new_version} ({new_tag})")
+          PY
+
+      - name: Commit version bump and push tag
+        env:
+          NEW_TAG: ${{ steps.compute.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git diff --cached --stat
+          git commit -m "Bump version to $NEW_TAG"
+          git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
+          git push origin HEAD --follow-tags
+
+  release:
+    needs: bump
+    permissions:
+      contents: write
+    uses: ./.github/workflows/windows-packages.yml
+    with:
+      tag: ${{ needs.bump.outputs.tag }}

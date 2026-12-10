@@ -1,6 +1,7 @@
 mod anki_pane;
 mod dictionary_pane;
 mod gpu_card;
+mod update_pane;
 
 use super::{
     Palette, outline_button,
@@ -8,7 +9,7 @@ use super::{
     toolbar_icon_button,
 };
 use crate::{
-    app::{GpuState, Model, Workspace},
+    app::{AppUpdateState, GpuState, Model, Workspace},
     i18n::Text,
     import::{Tool, ToolStatus},
 };
@@ -17,13 +18,40 @@ use gpui::{prelude::*, *};
 impl Workspace {
     pub(super) fn settings_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
-        toolbar_icon_button(palette, "open-settings", self.locale.text(Text::OpenSettings))
+        let (tooltip, dot_color): (SharedString, Option<u32>) = match &self.app_update {
+            AppUpdateState::Available(release) => (
+                self.locale
+                    .with_value(Text::SettingsUpdateAvailableTip, &release.version)
+                    .into(),
+                Some(palette.review),
+            ),
+            AppUpdateState::ReadyToRestart { staged, .. } => (
+                self.locale
+                    .with_value(Text::SettingsUpdateReadyTip, &staged.version)
+                    .into(),
+                Some(palette.ready),
+            ),
+            _ => (self.locale.text(Text::OpenSettings).into(), None),
+        };
+        toolbar_icon_button(palette, "open-settings", tooltip)
+            .relative()
             .track_focus(&self.settings_button_focus)
             .tab_index(0)
             .hover(move |style| style.bg(rgb(palette.hover)))
             .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
             .active(move |style| style.bg(rgb(palette.highlight)))
             .child(menu_icon(palette))
+            .when_some(dot_color, |button, color| {
+                button.child(
+                    div()
+                        .absolute()
+                        .top(px(5.))
+                        .right(px(5.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(color)),
+                )
+            })
             .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
                 let return_focus = matches!(event, ClickEvent::Keyboard(_))
                     .then(|| view.settings_button_focus.clone());
@@ -216,7 +244,11 @@ impl Workspace {
     fn settings_tab_tone(&self, tab: SettingsTab) -> Tone {
         match tab {
             SettingsTab::General => {
-                if self.language_save_failed || self.radial_style_save_failed {
+                if self.language_save_failed
+                    || self.radial_style_save_failed
+                    || self.auto_check_updates_save_failed
+                    || self.app_update.needs_attention()
+                {
                     Tone::Attention
                 } else {
                     Tone::Neutral
@@ -299,6 +331,7 @@ impl Workspace {
                     ))
                     .child(self.radial_style_settings_picker(cx)),
             )
+            .child(self.update_settings_section(cx))
     }
 
     fn environment_settings_pane(&self, cx: &Context<Self>) -> Div {

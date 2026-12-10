@@ -447,7 +447,12 @@ fn checkbox_box(palette: Palette, checked: bool) -> Div {
         .when(checked, |box_div| box_div.child("✓"))
 }
 
-fn toolbar_icon_button(palette: Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
+fn toolbar_icon_button(
+    palette: Palette,
+    id: &'static str,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
         .size(px(32.))
@@ -457,7 +462,7 @@ fn toolbar_icon_button(palette: Palette, id: &'static str, label: &'static str) 
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .tooltip(move |_, cx| text_tooltip(label.into(), palette, cx))
+        .tooltip(move |_, cx| text_tooltip(label.clone(), palette, cx))
 }
 
 fn theme_button(palette: Palette, theme: Theme, angle: f32, locale: Locale) -> Stateful<Div> {

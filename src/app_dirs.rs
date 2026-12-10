@@ -31,6 +31,10 @@ pub(crate) fn dictionaries_dir() -> io::Result<PathBuf> {
     Ok(data_dir()?.join("dictionaries"))
 }
 
+pub(crate) fn updates_dir() -> io::Result<PathBuf> {
+    Ok(data_dir()?.join("updates"))
+}
+
 pub(crate) fn write_config(name: &str, contents: &str) -> io::Result<()> {
     write_atomic(&config_dir()?.join(name), contents.as_bytes())
 }

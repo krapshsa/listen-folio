@@ -431,6 +431,33 @@ messages! {
     AnkiExportFailed => ["Could not export the Anki package. Check that the destination is writable.", "無法匯出 Anki 檔案，請確認目的地可寫入。", "无法导出 Anki 文件，请确认目标位置可写入。", "Anki パッケージを書き出せませんでした。保存先に書き込めることを確認してください。"];
     AnkiExportExtension => ["Use the .apkg file extension.", "請使用 .apkg 副檔名。", "请使用 .apkg 文件扩展名。", "拡張子には .apkg を使用してください。"];
     AnkiDone => ["Done", "完成", "完成", "完了"];
+    AppUpdates => ["Application updates", "應用程式更新", "应用更新", "アプリのアップデート"];
+    AppUpdatesHint => ["Check and install updates from GitHub Releases while keeping all local data.", "透過 GitHub Releases 檢查並安裝更新，所有本機資料都會保留。", "通过 GitHub Releases 检查并安装更新，所有本地数据都会保留。", "GitHub Releases から更新を確認・インストールします。ローカルデータはすべて保持されます。"];
+    CurrentVersion => ["Current version v{}", "目前版本 v{}", "当前版本 v{}", "現在のバージョン v{}"];
+    CheckForUpdates => ["Check for updates", "檢查更新", "检查更新", "更新を確認"];
+    CheckingForUpdates => ["Checking GitHub Releases…", "正在檢查 GitHub Releases…", "正在检查 GitHub Releases…", "GitHub Releases を確認中…"];
+    UpToDate => ["Up to date", "已是最新版本", "已是最新版本", "最新バージョンです"];
+    NewVersionAvailable => ["Version v{} is available", "發現新版本 v{}", "发现新版本 v{}", "新しいバージョン v{} が利用可能です"];
+    DownloadUpdate => ["Download update", "下載更新", "下载更新", "アップデートをダウンロード"];
+    DownloadingUpdate => ["Downloading v{}", "正在下載 v{}", "正在下载 v{}", "v{} をダウンロード中"];
+    ExtractingUpdate => ["Verifying and extracting update…", "正在驗證並解壓更新檔…", "正在校验并解压更新文件…", "アップデートを検証して展開中…"];
+    UpdateReadyToRestart => ["Version v{} is ready to install", "新版本 v{} 已準備就緒", "新版本 v{} 已准备就绪", "バージョン v{} のインストール準備が完了しました"];
+    UpdateReadyHint => ["Restart ListenFolio to apply the update. Your transcripts, models, dictionaries, and settings will be preserved.", "重新啟動 ListenFolio 即可套用更新，所有逐字稿、模型、詞庫與設定都會保留。", "重新启动 ListenFolio 即可应用更新，所有逐字稿、模型、词库和设置都会保留。", "ListenFolio を再起動して更新を適用します。文字起こし、モデル、辞書、設定はすべて保持されます。"];
+    RestartAndUpdate => ["Restart and update", "立即重啟並更新", "立即重启并更新", "再起動して更新"];
+    UpdateBusyHint => ["Finish active transcription, downloads, or exports before restarting.", "請先等待目前的轉錄、下載或匯出作業完成後再重啟。", "请先等待当前的转录、下载或导出任务完成后再重启。", "進行中の文字起こし、ダウンロード、または書き出しが完了してから再起動してください。"];
+    ViewReleaseNotes => ["View release notes on GitHub", "在 GitHub 查看更新內容", "在 GitHub 查看更新内容", "GitHub でリリースノートを見る"];
+    OpenGitHubReleases => ["Open GitHub Releases", "前往 GitHub Releases", "前往 GitHub Releases", "GitHub Releases を開く"];
+    AutoCheckUpdates => ["Automatically check for updates on startup", "啟動時自動檢查更新", "启动时自动检查更新", "起動時に自動で更新を確認する"];
+    AutoCheckUpdatesSaveFailed => ["Could not save the update preference. Check that the app folder is writable and try again.", "無法儲存自動檢查更新設定。請確認應用程式資料夾可寫入後再試。", "无法保存自动检查更新设置。请确认应用文件夹可写入后重试。", "自動更新確認の設定を保存できませんでした。アプリのフォルダーに書き込めることを確認してから、もう一度お試しください。"];
+    UpdateCheckFailedNetwork => ["Could not reach GitHub. Check your internet connection and try again.", "無法連線至 GitHub，請確認網路連線後再試。", "无法连接到 GitHub，请确认网络连接后重试。", "GitHub に接続できませんでした。インターネット接続を確認して再試行してください。"];
+    UpdateCheckFailedRateLimited => ["GitHub API rate limit reached. Try again later or open GitHub Releases directly.", "GitHub API 請求次數已達上限，請稍後再試或直接前往 GitHub Releases 查看。", "GitHub API 请求次数已达上限，请稍后再试或直接前往 GitHub Releases 查看。", "GitHub API のレート制限に達しました。しばらくしてから再試行するか、GitHub Releases を直接開いてください。"];
+    UpdateFailedNotWritable => ["The application folder is not writable. Move ListenFolio to a writable folder or download the release manually from GitHub.", "應用程式資料夾無法寫入。請將 ListenFolio 移至可寫入的資料夾，或直接從 GitHub 手動下載覆蓋。", "应用文件夹无法写入。请将 ListenFolio 移动到可写入的文件夹，或直接从 GitHub 手动下载覆盖。", "アプリのフォルダーに書き込めません。書き込み可能なフォルダーに移動するか、GitHub から手動でダウンロードしてください。"];
+    UpdateFailedIntegrity => ["The update package failed verification and was not installed. Try again or download it from GitHub Releases.", "更新檔驗證失敗，已中止安裝。請重試或前往 GitHub Releases 手動下載。", "更新包校验失败，已中止安装。请重试或前往 GitHub Releases 手动下载。", "アップデートパッケージの検証に失敗したためインストールを中止しました。再試行するか、GitHub Releases から手動でダウンロードしてください。"];
+    UpdateFailedApply => ["Could not launch the updater. Check folder permissions and try again, or update manually from GitHub Releases.", "無法啟動更新程序。請確認資料夾權限後再試，或前往 GitHub Releases 手動更新。", "无法启动更新程序。请确认文件夹权限后重试，或前往 GitHub Releases 手动更新。", "アップデーターを起動できませんでした。フォルダーの権限を確認して再試行するか、GitHub Releases から手動で更新してください。"];
+    UpdateFailedGeneric => ["Could not complete the update. Open the diagnostic log for details and try again.", "更新過程發生錯誤，請開啟診斷記錄查看詳細資訊後重試。", "更新过程发生错误，请打开诊断日志查看详细信息后重试。", "アップデートを完了できませんでした。診断ログで詳細を確認してから再試行してください。"];
+    RetryUpdate => ["Retry", "重試", "重试", "再試行"];
+    SettingsUpdateAvailableTip => ["Settings · Update v{} available", "設定 · 發現新版本 v{}", "设置 · 发现新版本 v{}", "設定 · 新バージョン v{} あり"];
+    SettingsUpdateReadyTip => ["Settings · Update v{} ready to install", "設定 · 新版本 v{} 已就緒", "设置 · 新版本 v{} 已就绪", "設定 · バージョン v{} の準備完了"];
 }
 
 impl fmt::Display for Text {

@@ -15,8 +15,12 @@ mod import;
 mod mirror;
 mod model;
 mod sync_file;
+mod update;
 
 fn main() {
+    if let Some(exit_code) = update::maybe_run_updater_mode() {
+        std::process::exit(exit_code);
+    }
     diagnostics::init();
     Application::new().run(|cx: &mut App| {
         app::bind_keys(cx);
