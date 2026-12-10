@@ -14,6 +14,7 @@ pub(super) struct TextInput {
     cursor: usize,
     marked: Option<Range<usize>>,
     layout: Option<(ShapedLine, Bounds<Pixels>)>,
+    last_bounds: Option<Bounds<Pixels>>,
     ink: u32,
     muted: u32,
     selection: u32,
@@ -43,6 +44,7 @@ impl TextInput {
             cursor: 0,
             marked: None,
             layout: None,
+            last_bounds: None,
             ink: palette.ink,
             muted: palette.muted,
             selection: palette.highlight,
@@ -129,6 +131,11 @@ impl TextInput {
             return;
         }
         let key = &event.keystroke;
+        let ctrl_or_cmd = key.modifiers.control || key.modifiers.platform;
+        if self.marked.is_some() && key_blocked_during_ime(ctrl_or_cmd, key.key.as_str()) {
+            cx.stop_propagation();
+            return;
+        }
         let selection = self.selected();
         let before = || {
             self.text
@@ -334,12 +341,19 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (line, bounds) = self.layout.as_ref()?;
-        let range = self.bytes(range);
-        Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
-        ))
+        if let Some((line, bounds)) = self.layout.as_ref() {
+            let range = self.bytes(range);
+            return Some(Bounds::from_corners(
+                point(bounds.left() + line.x_for_index(range.start), bounds.top()),
+                point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+            ));
+        }
+        self.last_bounds.map(|bounds| {
+            Bounds::from_corners(
+                point(bounds.left(), bounds.top()),
+                point(bounds.left() + px(1.), bounds.bottom()),
+            )
+        })
     }
 
     fn character_index_for_point(
@@ -373,6 +387,7 @@ impl Render for TextInput {
         });
         let cursor = self.cursor;
         let selected = self.selected();
+        let marked = (!self.text.is_empty()).then(|| self.marked.clone()).flatten();
         let focus = self.focus.clone();
         let selection_color = rgb(self.selection);
         let ink = rgb(self.ink);
@@ -408,14 +423,7 @@ impl Render for TextInput {
                 canvas(
                     move |bounds, window, _| {
                         let style = window.text_style();
-                        let runs = [TextRun {
-                            len: text.len(),
-                            font: style.font(),
-                            color: color.into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }];
+                        let runs = text_runs(text.len(), marked.clone(), style.font(), color.into());
                         let line = window.text_system().shape_line(
                             text,
                             style.font_size.to_pixels(window.rem_size()),
@@ -456,7 +464,10 @@ impl Render for TextInput {
                                 ink,
                             ));
                         }
-                        entity.update(cx, |input, _| input.layout = Some((line, text_bounds)));
+                        entity.update(cx, |input, _| {
+                            input.layout = Some((line, text_bounds));
+                            input.last_bounds = Some(text_bounds);
+                        });
                     },
                 )
                 .w_full()
@@ -465,11 +476,55 @@ impl Render for TextInput {
     }
 }
 
+fn key_blocked_during_ime(ctrl_or_cmd: bool, key: &str) -> bool {
+    matches!(
+        key,
+        "enter" | "escape" | "backspace" | "delete" | "left" | "right" | "home" | "end"
+    ) || (ctrl_or_cmd && matches!(key, "a" | "c" | "x" | "v"))
+}
+
+fn text_runs(
+    text_len: usize,
+    marked: Option<Range<usize>>,
+    font: Font,
+    color: Hsla,
+) -> Vec<TextRun> {
+    let make_run = |len: usize, underlined: bool| TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: underlined.then_some(UnderlineStyle {
+            color: Some(color),
+            thickness: px(1.),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
+    let Some(range) = marked else {
+        return vec![make_run(text_len, false)];
+    };
+    let start = range.start.min(text_len);
+    let end = range.end.clamp(start, text_len);
+    if start == end {
+        return vec![make_run(text_len, false)];
+    }
+    let mut runs = Vec::with_capacity(3);
+    if start > 0 {
+        runs.push(make_run(start, false));
+    }
+    runs.push(make_run(end - start, true));
+    if end < text_len {
+        runs.push(make_run(text_len - end, false));
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
 
-    use super::TextInput;
+    use super::{TextInput, key_blocked_during_ime, text_runs};
 
     #[test]
     fn normalizes_inverted_and_out_of_bounds_utf16_ranges() {
@@ -493,5 +548,29 @@ mod tests {
     #[test]
     fn sanitize_single_line_replaces_newlines_with_spaces() {
         assert_eq!(TextInput::sanitize_single_line("a\r\nb\nc"), "a  b c");
+    }
+
+    #[test]
+    fn text_runs_underlines_only_marked_ime_span() {
+        let font = gpui::font("Segoe UI");
+        let color = gpui::black();
+        let runs = text_runs(10, Some(2..7), font, color);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].len, 2);
+        assert!(runs[0].underline.is_none());
+        assert_eq!(runs[1].len, 5);
+        assert!(runs[1].underline.is_some());
+        assert_eq!(runs[2].len, 3);
+        assert!(runs[2].underline.is_none());
+    }
+
+    #[test]
+    fn key_blocked_during_ime_guards_editing_and_navigation() {
+        for key in ["enter", "escape", "backspace", "delete", "left", "right", "home", "end"] {
+            assert!(key_blocked_during_ime(false, key));
+        }
+        assert!(key_blocked_during_ime(true, "a"));
+        assert!(key_blocked_during_ime(true, "v"));
+        assert!(!key_blocked_during_ime(false, "a"));
     }
 }
