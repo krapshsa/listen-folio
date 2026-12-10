@@ -125,16 +125,25 @@ impl HintCollector {
         collector
     }
     fn collect_ocr_segment(&mut self, text: &str) {
-        let before = self.terms.len();
-        self.collect_prose(text, ProseStyle::Title);
-        let mut kept = self.terms.split_off(before);
-        // Drop index entries for all newly appended terms before re-indexing only the kept ones.
-        self.term_index.retain(|_, idx| *idx < before);
-        kept.retain(|term| is_clean_ocr_term(term));
-        for term in kept {
+        let mut scratch = HintCollector::default();
+        scratch.collect_prose(text, ProseStyle::Title);
+        for term in scratch.terms {
+            if !is_clean_ocr_term(&term) {
+                continue;
+            }
             let key = term.to_ascii_lowercase();
-            self.term_index.insert(key, self.terms.len());
-            self.terms.push(term);
+            if self.term_index.contains_key(&key) {
+                continue;
+            }
+            self.add_term(&term);
+        }
+        for phrase in scratch.phrases {
+            if phrase
+                .split_whitespace()
+                .all(|word| word.len() <= 1 || is_clean_ocr_term(word))
+            {
+                self.add_phrase(&phrase);
+            }
         }
     }
 
@@ -242,18 +251,24 @@ impl HintCollector {
             }
             let title_case_heavy = matches!(style, ProseStyle::Title) && looks_title_cased(&tokens);
             let mut run: Vec<&ClauseToken<'_>> = Vec::new();
+            let mut run_started_at_clause_start = false;
             for (index, token) in tokens.iter().enumerate() {
                 let at_start = index == 0;
                 if token.is_entity_candidate(at_start, title_case_heavy) {
+                    if run.is_empty() {
+                        run_started_at_clause_start = at_start;
+                    }
                     run.push(token);
                 } else {
-                    self.flush_run(&mut run, at_start && index == 1);
+                    self.flush_run(&mut run, run_started_at_clause_start);
+                    run_started_at_clause_start = false;
                 }
                 if token.ends_phrase {
-                    self.flush_run(&mut run, at_start);
+                    self.flush_run(&mut run, run_started_at_clause_start);
+                    run_started_at_clause_start = false;
                 }
             }
-            self.flush_run(&mut run, false);
+            self.flush_run(&mut run, run_started_at_clause_start);
         }
     }
 
@@ -261,26 +276,25 @@ impl HintCollector {
         if run.is_empty() {
             return;
         }
+        let lone_clause_start = started_at_clause_start && run.len() == 1;
         // Split capitalized runs around role/title tokens ("Nvidia CEO Jensen Huang") and
         // Title-Case <-> ALL-CAPS transitions ("Jensen Huang NVIDIA GTC") so each entity stays clean.
         let mut sub_run: Vec<&ClauseToken<'_>> = Vec::new();
-        for (idx, token) in run.iter().enumerate() {
+        for token in run.iter() {
             if is_role_word(token.core) {
-                self.emit_sub_run(&sub_run, started_at_clause_start && idx == 0);
+                self.emit_sub_run(&sub_run, lone_clause_start);
                 sub_run.clear();
                 continue;
             }
             if let Some(prev) = sub_run.last()
                 && is_acronym(prev.core) != is_acronym(token.core)
             {
-                let sub_started_at_start = started_at_clause_start && sub_run.len() == idx;
-                self.emit_sub_run(&sub_run, sub_started_at_start);
+                self.emit_sub_run(&sub_run, lone_clause_start);
                 sub_run.clear();
             }
             sub_run.push(token);
         }
-        let sub_started_at_start = started_at_clause_start && sub_run.len() == run.len();
-        self.emit_sub_run(&sub_run, sub_started_at_start);
+        self.emit_sub_run(&sub_run, lone_clause_start);
         run.clear();
     }
 
@@ -491,7 +505,7 @@ fn extract_quoted_spans(text: &str) -> Vec<String> {
         while end < chars.len() {
             let (end_byte, candidate) = chars[end];
             if candidate == close_ch
-                && (close_ch != '\'' || is_closing_single_quote(&chars, end))
+                && (!matches!(close_ch, '\'' | '’') || is_closing_single_quote(&chars, end))
             {
                 found = Some((end, end_byte));
                 break;
@@ -1238,5 +1252,33 @@ mod tests {
         assert!(!hints.terms.iter().any(|t| t.contains('\\')));
         assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("qgpt")));
         assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("et et et")));
+    }
+
+    #[test]
+    fn filters_sentence_initial_common_words_and_preserves_metadata_over_garbled_ocr_and_curly_apostrophes() {
+        let desc = "Recently, engineers discussed architecture. However, analysts disagreed. \
+            Earlier, guests praised ‘Live from New York it’s Saturday Night,’ in Midtown.";
+        let tags = vec!["Nvidia".to_owned()];
+        let mut hints = TranscriptionHints::from_metadata(&MediaMetadata {
+            title: Some("Nvidia CEO Jensen Huang Keynote"),
+            tags: &tags,
+            description: Some(desc),
+            ..Default::default()
+        });
+
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("recently")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("however")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("earlier")));
+        assert!(hints.terms.contains(&"Nvidia".to_owned()));
+        assert!(
+            hints
+                .phrases
+                .contains(&"Live from New York it’s Saturday Night".to_owned())
+        );
+
+        hints.merge_ocr_lines(&["nVIDIA".to_owned(), "cSPAN".to_owned()]);
+        assert!(hints.terms.contains(&"Nvidia".to_owned()));
+        assert!(!hints.terms.contains(&"nVIDIA".to_owned()));
+        assert!(!hints.terms.contains(&"cSPAN".to_owned()));
     }
 }
