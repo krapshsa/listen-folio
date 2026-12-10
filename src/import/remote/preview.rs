@@ -436,13 +436,20 @@ fn detect_original_language(info: &YtDlpInfo) -> Option<String> {
 fn detect_language_from_automatic_captions(
     captions: &BTreeMap<String, Vec<YtDlpCaption>>,
 ) -> Option<String> {
+    // Auto-dubbed YouTube videos emit one `*-orig` caption track per dubbed audio language.
+    // Only trust `*-orig` when it unambiguously points to a single base language.
+    let mut orig_langs = HashSet::new();
     for (key, formats) in captions {
         if key.to_ascii_lowercase().ends_with("-orig")
+            && !formats.is_empty()
             && !all_captions_translated(formats)
             && let Some(base) = base_language(key)
         {
-            return Some(base);
+            orig_langs.insert(base);
         }
+    }
+    if orig_langs.len() == 1 {
+        return orig_langs.into_iter().next();
     }
     let mut untranslated = HashSet::new();
     for (key, formats) in captions {
@@ -781,6 +788,25 @@ mod tests {
             )],
         );
         assert_eq!(detect_original_language(&info).as_deref(), Some("ja"));
+    }
+
+    #[test]
+    fn ignores_ambiguous_multi_dub_orig_captions_and_uses_video_language() {
+        let mut info = YtDlpInfo {
+            language: Some("en-US".into()),
+            ..Default::default()
+        };
+        for lang in ["de-orig", "en-orig", "es-orig", "fr-orig"] {
+            info.automatic_captions.insert(
+                lang.into(),
+                vec![caption(
+                    "vtt",
+                    &format!("https://www.youtube.com/api/timedtext?lang={lang}&kind=asr"),
+                    None,
+                )],
+            );
+        }
+        assert_eq!(detect_original_language(&info).as_deref(), Some("en"));
     }
 
     #[test]
