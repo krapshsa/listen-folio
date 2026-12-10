@@ -235,50 +235,84 @@ fn flatten_secondary(transcript: &Transcript) -> Vec<SecWord> {
     out
 }
 
-/// Align two word sequences in overlapping time chunks so even multi-hour podcasts stay O(N).
+const MAX_LCS_CELLS: usize = 400_000;
+const MAX_WINDOW_WORDS: usize = 600;
+
+/// Align two word sequences in time-bounded windows while carrying boundary disagreements
+/// across adjacent windows so multi-hour transcripts stay synchronized and O(N).
 fn align_windowed(
     primary: &[FlatWord],
     secondary: &[SecWord],
 ) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
     let total_p = primary.len();
     let total_s = secondary.len();
-    if total_p * total_s <= 400_000 {
+    if total_p.saturating_mul(total_s) <= MAX_LCS_CELLS {
         return lcs_diff_hunks(primary, 0..total_p, secondary, 0..total_s);
     }
 
-    let mut hunks = Vec::new();
+    let mut hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
     let mut p_cursor = 0;
     let mut s_cursor = 0;
-    let mut window_end = ALIGNMENT_WINDOW_SECS;
 
     while p_cursor < total_p || s_cursor < total_s {
-        let p_end = primary[p_cursor..]
+        let next_time = match (primary.get(p_cursor), secondary.get(s_cursor)) {
+            (Some(p), Some(s)) => p.word.start.as_secs_f64().min(s.word.start.as_secs_f64()),
+            (Some(p), None) => p.word.start.as_secs_f64(),
+            (None, Some(s)) => s.word.start.as_secs_f64(),
+            (None, None) => break,
+        };
+        let window_end = next_time + ALIGNMENT_WINDOW_SECS;
+
+        let mut p_end = primary[p_cursor..]
             .partition_point(|w| w.word.start.as_secs_f64() < window_end)
             + p_cursor;
-        let s_end = secondary[s_cursor..]
+        let mut s_end = secondary[s_cursor..]
             .partition_point(|w| w.word.start.as_secs_f64() < window_end)
             + s_cursor;
 
-        let p_end = if p_end == p_cursor && p_cursor < total_p {
-            (p_cursor + 200).min(total_p)
-        } else {
-            p_end
-        };
-        let s_end = if s_end == s_cursor && s_cursor < total_s {
-            (s_cursor + 200).min(total_s)
-        } else {
-            s_end
-        };
+        if p_end == p_cursor && s_end == s_cursor {
+            if p_cursor < total_p {
+                p_end = (p_cursor + MAX_WINDOW_WORDS).min(total_p);
+            }
+            if s_cursor < total_s {
+                s_end = (s_cursor + MAX_WINDOW_WORDS).min(total_s);
+            }
+        }
 
-        hunks.extend(lcs_diff_hunks(
-            primary,
-            p_cursor..p_end,
-            secondary,
-            s_cursor..s_end,
-        ));
-        p_cursor = p_end;
-        s_cursor = s_end;
-        window_end += ALIGNMENT_WINDOW_SECS;
+        if (p_end - p_cursor).saturating_mul(s_end - s_cursor) > MAX_LCS_CELLS {
+            p_end = p_end.min(p_cursor + MAX_WINDOW_WORDS);
+            s_end = s_end.min(s_cursor + MAX_WINDOW_WORDS);
+        }
+
+        let mut window_hunks = lcs_diff_hunks(primary, p_cursor..p_end, secondary, s_cursor..s_end);
+        let has_more = p_end < total_p || s_end < total_s;
+        let carry = has_more
+            .then(|| {
+                window_hunks.pop_if(|last| {
+                    (last.0.end == p_end || last.1.end == s_end)
+                        && last.0.start > p_cursor
+                        && last.1.start > s_cursor
+                })
+            })
+            .flatten();
+        for hunk in window_hunks {
+            if let Some(prev) = hunks.last_mut()
+                && prev.0.end == hunk.0.start
+                && prev.1.end == hunk.1.start
+            {
+                prev.0.end = hunk.0.end;
+                prev.1.end = hunk.1.end;
+            } else {
+                hunks.push(hunk);
+            }
+        }
+        if let Some(carry) = carry {
+            p_cursor = carry.0.start;
+            s_cursor = carry.1.start;
+        } else {
+            p_cursor = p_end;
+            s_cursor = s_end;
+        }
     }
     hunks
 }
@@ -312,7 +346,7 @@ fn lcs_diff_hunks(
         }
     }
 
-    let mut hunks = Vec::new();
+    let mut hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
     let mut i = 0;
     let mut j = 0;
     while i < n || j < m {
@@ -1343,5 +1377,46 @@ ngram 3=2
         assert_eq!(join_words(solo.segments[0].words.iter()), "was a biking accident.");
 
         let _ = std::fs::remove_file(&index);
+    }
+
+    #[test]
+    fn align_windowed_stays_synchronized_across_long_silence_and_dropout() {
+        // Exceed the 400_000 cell threshold (700 * 650 > 400_000) to exercise align_windowed.
+        let mut primary_words = Vec::new();
+        let mut secondary_words = Vec::new();
+        // Start after 50s of intro music, then drop secondary words between indices 150..250 (35s+ gap).
+        for idx in 0..700u64 {
+            let start = 50_000 + idx * 400;
+            let text = format!("tok{idx}");
+            primary_words.push(mk_word(&text, start, start + 300, Some(0.95)));
+            if !(150..250).contains(&idx) {
+                // Slight 250ms clock drift across the 35s window boundaries.
+                secondary_words.push(mk_word(&text, start + 250, start + 500, Some(0.95)));
+            }
+        }
+        let primary = flatten_primary(&mk_transcript(primary_words));
+        let secondary = flatten_secondary(&mk_transcript(secondary_words));
+
+        let hunks = align_windowed(&primary, &secondary);
+        // Only the dropped 150..250 span should appear as a diff hunk; the trailing 450 words stay aligned.
+        assert_eq!(hunks.len(), 1, "unexpected desync hunks: {hunks:?}");
+        assert_eq!(hunks[0].0, 150..250);
+        assert_eq!(hunks[0].1, 150..150);
+    }
+
+    #[test]
+    fn align_windowed_handles_clustered_zero_timestamps_without_unbounded_dp() {
+        let mut primary_words = Vec::new();
+        let mut secondary_words = Vec::new();
+        for idx in 0..700usize {
+            let text = format!("word{idx}");
+            primary_words.push(mk_word(&text, 0, 10, Some(0.95)));
+            secondary_words.push(mk_word(&text, 0, 10, Some(0.95)));
+        }
+        let primary = flatten_primary(&mk_transcript(primary_words));
+        let secondary = flatten_secondary(&mk_transcript(secondary_words));
+
+        let hunks = align_windowed(&primary, &secondary);
+        assert!(hunks.is_empty(), "identical words should produce no diff hunks: {hunks:?}");
     }
 }
