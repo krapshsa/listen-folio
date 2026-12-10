@@ -69,6 +69,32 @@ impl TranscriptionHints {
 
         collector.finish()
     }
+
+    /// Merges proper-noun terms extracted from on-screen video OCR lines without
+    /// overriding higher-priority metadata terms. Returns the newly added terms.
+    pub fn merge_ocr_lines(&mut self, lines: &[String]) -> Vec<String> {
+        let mut collector = HintCollector::from_existing(self);
+        let before = collector.terms.len();
+
+        for line in lines {
+            for segment in split_ocr_segments(line) {
+                if looks_like_ocr_noise(&segment) {
+                    continue;
+                }
+                let cleaned = clean_ocr_segment(&segment);
+                if cleaned.is_empty() || looks_like_ocr_noise(&cleaned) {
+                    continue;
+                }
+                let normalized = normalize_ocr_all_caps(&cleaned);
+                collector.collect_ocr_segment(&normalized);
+            }
+        }
+
+        let merged = collector.finish();
+        let added = merged.terms[before..].to_vec();
+        *self = merged;
+        added
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +106,38 @@ struct HintCollector {
 }
 
 impl HintCollector {
+    fn from_existing(hints: &TranscriptionHints) -> Self {
+        let mut collector = Self::default();
+        for term in &hints.terms {
+            let key = term.to_ascii_lowercase();
+            if !collector.term_index.contains_key(&key) {
+                collector.term_index.insert(key, collector.terms.len());
+                collector.terms.push(term.clone());
+            }
+        }
+        for phrase in &hints.phrases {
+            let key = phrase.to_ascii_lowercase();
+            if !collector.phrase_index.contains_key(&key) {
+                collector.phrase_index.insert(key, collector.phrases.len());
+                collector.phrases.push(phrase.clone());
+            }
+        }
+        collector
+    }
+    fn collect_ocr_segment(&mut self, text: &str) {
+        let before = self.terms.len();
+        self.collect_prose(text, ProseStyle::Title);
+        let mut kept = self.terms.split_off(before);
+        // Drop index entries for all newly appended terms before re-indexing only the kept ones.
+        self.term_index.retain(|_, idx| *idx < before);
+        kept.retain(|term| is_clean_ocr_term(term));
+        for term in kept {
+            let key = term.to_ascii_lowercase();
+            self.term_index.insert(key, self.terms.len());
+            self.terms.push(term);
+        }
+    }
+
     fn add_term(&mut self, raw: &str) {
         let cleaned = clean_entity_edges(raw);
         if cleaned.is_empty() || cleaned.chars().count() < 2 {
@@ -863,6 +921,216 @@ fn is_common_headline_word(word: &str) -> bool {
     )
 }
 
+fn split_ocr_segments(line: &str) -> Vec<String> {
+    line.split(['|', '•', '·', '—', '–', '©', '™', '®'])
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn clean_ocr_segment(segment: &str) -> String {
+    // Separate fused honorifics like "MR.JENSEN" -> "MR. JENSEN" and drop leading honorifics.
+    let mut expanded = String::with_capacity(segment.len() + 4);
+    let chars: Vec<char> = segment.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        expanded.push(ch);
+        if ch == '.'
+            && idx > 0
+            && chars[idx - 1].is_ascii_alphabetic()
+            && chars.get(idx + 1).is_some_and(char::is_ascii_alphabetic)
+        {
+            expanded.push(' ');
+        }
+    }
+    let words: Vec<&str> = expanded
+        .split_whitespace()
+        .filter(|word| !is_ocr_honorific(word))
+        .collect();
+    words.join(" ")
+}
+
+fn is_ocr_honorific(word: &str) -> bool {
+    let trimmed = word.trim_end_matches('.');
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "miss" | "dr" | "prof" | "sen" | "rep"
+    )
+}
+
+fn is_clean_ocr_term(term: &str) -> bool {
+    if term.chars().count() < 3 {
+        return false;
+    }
+    let words: Vec<&str> = term.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    // Reject repeated-word watermark artifacts like "ET ET ET".
+    if words.len() >= 2
+        && words
+            .iter()
+            .all(|word| word.eq_ignore_ascii_case(words[0]))
+    {
+        return false;
+    }
+    words.iter().all(|word| is_clean_ocr_word(word))
+}
+
+fn is_clean_ocr_word(word: &str) -> bool {
+    if word.chars().any(|ch| {
+        matches!(
+            ch,
+            '\\' | '/' | '^' | '~' | '{' | '}' | '[' | ']' | '<' | '>' | '_' | '=' | '+' | '*' | '@' | '#'
+        )
+    }) {
+        return false;
+    }
+    let alpha: Vec<char> = word.chars().filter(|ch| ch.is_alphabetic()).collect();
+    if alpha.is_empty() {
+        return false;
+    }
+    // Reject garbled OCR glyphs with non-ASCII diacritics mixed with ASCII or weird casing
+    // like "CuSPAN" (lowercase before multiple uppercase) or "qGPt" (lowercase start + uppercase).
+    let has_ascii = alpha.iter().any(char::is_ascii_alphabetic);
+    let has_non_ascii = alpha.iter().any(|ch| !ch.is_ascii_alphabetic());
+    if has_ascii && has_non_ascii {
+        return false;
+    }
+    if alpha.len() >= 3 && alpha[0].is_ascii_lowercase() && alpha[1..].iter().any(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    if alpha.len() >= 4
+        && alpha[0].is_ascii_uppercase()
+        && alpha[1].is_ascii_lowercase()
+        && alpha[2..].iter().filter(|c| c.is_ascii_uppercase()).count() >= 2
+    {
+        return false;
+    }
+    true
+}
+
+fn looks_like_ocr_noise(segment: &str) -> bool {
+    if segment.chars().count() < 3 || looks_like_url_or_noise(segment) {
+        return true;
+    }
+    if segment.contains('\\') {
+        return true;
+    }
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    // Reject spaced single-letter OCR artifacts such as "S N L" or "E T".
+    if words.len() >= 2 && words.iter().all(|word| word.chars().count() == 1) {
+        return true;
+    }
+    // Reject timestamps or mostly-numeric overlays like "12:34" or "2026-12-10".
+    let alpha = segment.chars().filter(|ch| ch.is_alphabetic()).count();
+    if alpha < 2 {
+        return true;
+    }
+    const PROMO_TRIGGERS: &[&str] = &[
+        "subscribe",
+        "subscribed",
+        "courtesy",
+        "follow",
+        "unsubscribe",
+    ];
+    const PROMO_WORDS: &[&str] = &[
+        "subscribe",
+        "subscribed",
+        "like",
+        "share",
+        "follow",
+        "watch",
+        "live",
+        "breaking",
+        "exclusive",
+        "courtesy",
+        "credit",
+        "photo",
+        "video",
+        "replay",
+        "hd",
+        "now",
+        "us",
+        "here",
+        "more",
+        "news",
+    ];
+    let lowers: Vec<String> = words
+        .iter()
+        .map(|word| {
+            word.trim_matches(|ch: char| !ch.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    if lowers.len() <= 4 && lowers.iter().any(|w| PROMO_TRIGGERS.contains(&w.as_str())) {
+        return true;
+    }
+    lowers.iter().all(|lower| {
+        lower.is_empty()
+            || lower.chars().all(|ch| ch.is_ascii_digit())
+            || PROMO_WORDS.contains(&lower.as_str())
+    })
+}
+
+fn normalize_ocr_all_caps(segment: &str) -> String {
+    let letters: Vec<char> = segment.chars().filter(|ch| ch.is_alphabetic()).collect();
+    let upper = letters.iter().filter(|ch| ch.is_uppercase()).count();
+    if letters.is_empty() || upper * 100 < letters.len() * 80 {
+        return segment.to_owned();
+    }
+
+    segment
+        .split_whitespace()
+        .map(title_case_ocr_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn title_case_ocr_word(word: &str) -> String {
+    // Preserve short acronyms (<= 3 letters like SNL, CEO, GPU, NBC) and alphanumeric codes (8H, MI6).
+    let has_digit = word.chars().any(|ch| ch.is_ascii_digit());
+    let alpha_len = word.chars().filter(|ch| ch.is_alphabetic()).count();
+    if has_digit || alpha_len <= 3 {
+        return word.to_owned();
+    }
+    if let Some(rest) = word.strip_prefix("Mc")
+        && !rest.is_empty()
+        && rest.chars().all(|ch| !ch.is_alphabetic() || ch.is_uppercase())
+    {
+        return format!("Mc{}", title_case_letters(rest));
+    }
+    let all_upper = word
+        .chars()
+        .filter(|ch| ch.is_alphabetic())
+        .all(char::is_uppercase);
+    if all_upper {
+        title_case_letters(word)
+    } else {
+        word.to_owned()
+    }
+}
+
+fn title_case_letters(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut seen_alpha = false;
+    for ch in word.chars() {
+        if ch.is_alphabetic() {
+            if !seen_alpha {
+                out.extend(ch.to_uppercase());
+                seen_alpha = true;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,5 +1208,35 @@ mod tests {
         assert!(hints.terms.contains(&"Nvidia".to_owned()));
         assert!(hints.terms.contains(&"Jensen Huang".to_owned()));
         assert!(!hints.terms.iter().any(|term| term.contains("CEO")));
+    }
+
+    #[test]
+    fn merges_ocr_lower_thirds_and_filters_screen_noise() {
+        let mut hints = TranscriptionHints::default();
+        let lines = vec![
+            "JENSEN HUANG | NVIDIA CEO".to_owned(),
+            "KATE McKINNON · STUDIO 8H".to_owned(),
+            "SUBSCRIBE NOW · LIVE 12:34".to_owned(),
+            "S N L".to_owned(),
+            "COURTESY: NBC".to_owned(),
+            "MR.JENSEN".to_owned(),
+            "CuSPAN".to_owned(),
+            "MS.\\NÄRREN".to_owned(),
+            "qGPt".to_owned(),
+            "ET ET ET".to_owned(),
+            "Stanford Graduate School of Business".to_owned(),
+        ];
+        let added = hints.merge_ocr_lines(&lines);
+        assert!(added.contains(&"Jensen Huang".to_owned()));
+        assert!(added.contains(&"Nvidia".to_owned()));
+        assert!(added.contains(&"Kate McKinnon".to_owned()));
+        assert!(added.contains(&"Studio 8H".to_owned()));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("subscribe")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("live")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("courtesy")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("cuspan")));
+        assert!(!hints.terms.iter().any(|t| t.contains('\\')));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("qgpt")));
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("et et et")));
     }
 }

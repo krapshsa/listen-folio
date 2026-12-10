@@ -14,6 +14,7 @@ mod i18n;
 mod import;
 mod mirror;
 mod model;
+mod ocr;
 mod parakeet;
 mod sync_file;
 mod update;

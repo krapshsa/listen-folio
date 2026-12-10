@@ -2,6 +2,7 @@ use super::{CompletedTranscription, Message};
 use crate::{
     gpu, import,
     model::ModelKind,
+    ocr,
     parakeet::{self, ParakeetPaths},
 };
 use async_channel::Sender;
@@ -45,6 +46,8 @@ impl TranscriptionRequest {
 
     fn post_process(&self, transcript: Transcript, sender: &Sender<Message>) -> Transcript {
         let mut transcript = transcript.into_readable_paragraphs();
+        let mut hints = self.audio.hints.clone();
+        self.enrich_hints_with_video_ocr(&mut hints, transcript.duration);
 
         if self.model_kind.is_whisper()
             && !self.control.cancelled()
@@ -55,8 +58,7 @@ impl TranscriptionRequest {
             log::info!(target: "轉錄", "偵測為英文內容，啟動 Parakeet 聲學複檢。");
             match parakeet::transcribe(paths, &self.audio.path, &self.control, || {}) {
                 Ok(secondary) if !self.control.cancelled() => {
-                    let report =
-                        transcript::fuse_secondary(&mut transcript, &secondary, &self.audio.hints);
+                    let report = transcript::fuse_secondary(&mut transcript, &secondary, &hints);
                     if !report.auto_resolved.is_empty() || report.alternatives_marked > 0 {
                         log::info!(
                             target: "轉錄",
@@ -73,7 +75,7 @@ impl TranscriptionRequest {
             }
         }
 
-        let report = transcript::refine(&mut transcript, &self.audio.hints);
+        let report = transcript::refine(&mut transcript, &hints);
         if !report.changes.is_empty() {
             let preview: Vec<String> = report
                 .changes
@@ -94,6 +96,37 @@ impl TranscriptionRequest {
             );
         }
         transcript
+    }
+
+    fn enrich_hints_with_video_ocr(
+        &self,
+        hints: &mut transcript::TranscriptionHints,
+        duration: std::time::Duration,
+    ) {
+        if self.control.cancelled() {
+            return;
+        }
+        let Some(video_path) = &self.audio.video else {
+            return;
+        };
+        match ocr::extract_video_text(video_path, duration, &self.control) {
+            Ok(lines) if !lines.is_empty() => {
+                let added = hints.merge_ocr_lines(&lines);
+                if !added.is_empty() {
+                    let preview: Vec<&str> = added.iter().take(6).map(String::as_str).collect();
+                    log::info!(
+                        target: "OCR",
+                        "從影片畫面擷取到 {} 個新關鍵詞（{}）。",
+                        added.len(),
+                        preview.join("、")
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!(target: "OCR", "影片畫面 OCR 略過：{error:#}");
+            }
+        }
     }
 
     fn recognize(&self, sender: &Sender<Message>) -> anyhow::Result<(Transcript, bool)> {

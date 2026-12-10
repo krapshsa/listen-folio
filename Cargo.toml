@@ -35,6 +35,15 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", 
 url = "2"
 ferrous-opencc = { version = "0.4", default-features = false, features = ["s2t-conversion"] }
 log = "0.4"
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
