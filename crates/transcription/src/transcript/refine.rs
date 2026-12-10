@@ -402,15 +402,22 @@ fn matches_multi_word_entity(
     let mut possessive = Possessive::PreserveExisting;
 
     for (i, (word, target_norm)) in span.iter().zip(&entity.norm_words).enumerate() {
+        let is_last = i + 1 == span.len();
         let (core, _) = split_core_and_edges(&word.text);
+        if !is_last && has_possessive_suffix(core) {
+            return None;
+        }
         let had_apostrophe_s = core.ends_with("'s") || core.ends_with("’s");
-        let base_core = strip_possessive(core);
+        let base_core = if is_last {
+            strip_possessive(core)
+        } else {
+            core
+        };
         let norm = normalized_letters(base_core);
         if norm.is_empty() {
             return None;
         }
 
-        let is_last = i + 1 == span.len();
         let (effective_norm, dropped_s) = if is_last
             && !had_apostrophe_s
             && !target_norm.ends_with('s')
@@ -666,15 +673,26 @@ fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut
             let span = &segment.words[idx..idx + len];
             let all_exact = span
                 .iter()
+                .enumerate()
                 .zip(&entity.norm_words)
-                .all(|(word, target)| {
+                .all(|((offset, word), target)| {
                     let (core, _) = split_core_and_edges(&word.text);
-                    normalized_letters(strip_possessive(core)) == *target
+                    let candidate = if offset + 1 == len {
+                        strip_possessive(core)
+                    } else {
+                        core
+                    };
+                    normalized_letters(candidate) == *target
                 });
             let needs_casing = all_exact
-                && span.iter().zip(&entity.words).any(|(word, target)| {
+                && span.iter().enumerate().zip(&entity.words).any(|((offset, word), target)| {
                     let (core, _) = split_core_and_edges(&word.text);
-                    strip_possessive(core) != target
+                    let candidate = if offset + 1 == len {
+                        strip_possessive(core)
+                    } else {
+                        core
+                    };
+                    candidate != target
                 });
             if !needs_casing {
                 continue;
@@ -1009,7 +1027,24 @@ fn replace_span(segment: &mut Segment, replacement: SpanReplacement<'_>) {
         })
         .collect();
 
+    clear_overlapping_alternatives(&mut segment.words, start, end);
     segment.words.splice(start..end, built);
+}
+
+fn clear_overlapping_alternatives(words: &mut [Word], start: usize, end: usize) {
+    let mut ranges = Vec::new();
+    for (col, word) in words.iter().enumerate().take(end).skip(start) {
+        if let Some(alt) = &word.alternative {
+            let span_start = col.saturating_sub(alt.span_offset);
+            let span_end = (span_start + alt.span_len.max(1)).min(words.len());
+            ranges.push(span_start..span_end);
+        }
+    }
+    for range in ranges {
+        for word in &mut words[range] {
+            word.alternative = None;
+        }
+    }
 }
 
 /// English ASR-oriented Metaphone-like phonetic encoder.
@@ -1775,5 +1810,53 @@ mod tests {
         };
         let _ = refine(&mut transcript, &hints);
         assert_eq!(join_words(&transcript.segments[0].words), "Nvidia's chips");
+    }
+
+    #[test]
+    fn replace_span_clears_overlapping_multi_word_alternatives_on_siblings() {
+        let mut segment = segment_from(vec![
+            make_word("about", 0, 200, Some(0.95)),
+            make_word("ed", 200, 400, Some(0.55)),
+            make_word("vidia", 400, 600, Some(0.55)),
+            make_word("chips", 600, 900, Some(0.95)),
+        ]);
+        for (offset, word) in segment.words.iter_mut().enumerate().take(3) {
+            word.alternative = Some(crate::transcript::WordAlternative {
+                text: "about Nvidia".into(),
+                span_offset: offset,
+                span_len: 3,
+            });
+        }
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(2),
+            segments: vec![segment],
+        };
+        let hints = TranscriptionHints {
+            terms: vec!["Nvidia".into()],
+            phrases: Vec::new(),
+        };
+
+        let _ = refine(&mut transcript, &hints);
+        let words = &transcript.segments[0].words;
+        assert_eq!(join_words(words), "about Nvidia chips");
+        assert!(words.iter().all(|w| w.alternative.is_none()));
+    }
+
+    #[test]
+    fn refine_exact_casing_does_not_strip_non_final_possessive() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(3),
+            segments: vec![segment_from(vec![
+                make_word("Jensen's", 0, 400, Some(0.95)),
+                make_word("huang", 400, 800, Some(0.95)),
+            ])],
+        };
+        let hints = TranscriptionHints {
+            terms: vec!["Jensen Huang".into()],
+            phrases: Vec::new(),
+        };
+
+        let _ = refine(&mut transcript, &hints);
+        assert_eq!(join_words(&transcript.segments[0].words), "Jensen's huang");
     }
 }
