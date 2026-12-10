@@ -20,7 +20,8 @@ async-channel = "2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
 flate2 = "1"
 futures-lite = "2"
-gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false }
 image = { version = "0.25.10", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 listenfolio-transcription = { path = "crates/transcription", features = ["playback"] }
@@ -47,6 +48,7 @@ windows = { version = "0.61", features = [
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_JobObjects",

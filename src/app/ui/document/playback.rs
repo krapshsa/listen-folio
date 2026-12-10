@@ -160,9 +160,9 @@ impl Workspace {
                         view.speed_slider_dragging = false;
                         if view.speed_menu_open {
                             view.export_menu_open = false;
-                            window.focus(&view.speed_menu_focus);
+                            window.focus(&view.speed_menu_focus, cx);
                         } else {
-                            window.focus(&view.speed_button_focus);
+                            window.focus(&view.speed_button_focus, cx);
                         }
                         cx.notify();
                     }))

@@ -201,7 +201,7 @@ impl RadialGeometry {
         center: Point<Pixels>,
         center_angle: f32,
         mut path: PathBuilder,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let r_out = f32::from(self.radius) - self.sector_inset;
         let r_in = f32::from(self.center_radius) + self.sector_inset;
         let diag_start = center_angle - FRAC_PI_4;
@@ -268,7 +268,7 @@ impl RadialGeometry {
             .ok()
     }
 
-    fn indicator_arc_path(self, center: Point<Pixels>, center_angle: f32) -> Option<Path<Pixels>> {
+    fn indicator_arc_path(self, center: Point<Pixels>, center_angle: f32) -> Option<Path> {
         let r_mid = f32::from(self.center_radius) + self.arc_offset;
         let r_out = r_mid + RADIAL_ARC_HALF_THICKNESS;
         let r_in = r_mid - RADIAL_ARC_HALF_THICKNESS;
@@ -461,7 +461,7 @@ impl Workspace {
             move |_, _, window, _| {
                 register_word_motion(window, workspace.clone());
                 register_word_release(window, workspace.clone());
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
                         && let Some(view) = workspace.upgrade()
                     {
@@ -501,7 +501,7 @@ impl Workspace {
             gesture.direction_at(position, window.viewport_size(), self.radial_geometry());
         if direction == WordDirection::Center && gesture.button == MouseButton::Right {
             self.word_menu = Some(gesture.target);
-            window.focus(&self.word_menu_focus);
+            window.focus(&self.word_menu_focus, cx);
         } else {
             self.perform_word_action(gesture.target, direction, window, cx);
         }
@@ -516,7 +516,7 @@ impl Workspace {
         self.word_gesture = None;
         self.word_menu = None;
         if self.word_menu_focus.contains_focused(window, cx) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }

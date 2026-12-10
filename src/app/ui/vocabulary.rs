@@ -77,7 +77,7 @@ impl Workspace {
                     .on_click(cx.listener(|view, event, window, cx| {
                         view.toggle_vocabulary_panel(window, cx);
                         if matches!(event, ClickEvent::Mouse(_)) {
-                            window.focus(&view.focus);
+                            window.focus(&view.focus, cx);
                         }
                     }))
             })

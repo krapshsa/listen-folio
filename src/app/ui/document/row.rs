@@ -680,7 +680,7 @@ fn vocabulary_marks(
                     .next()
                 {
                     let origin = point(segment.start.x, segment.start.y - px(6.));
-                    let _ = label.paint(origin, px(10.), window, cx);
+                    let _ = label.paint(origin, px(10.), TextAlign::Left, None, window, cx);
                 }
             }
         },

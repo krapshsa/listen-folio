@@ -299,7 +299,7 @@ impl Workspace {
     ) {
         self.sidebar_status.open_tab = Some(tab);
         self.sidebar_status.return_focus = return_focus;
-        window.focus(&self.sidebar_status.panel_focus);
+        window.focus(&self.sidebar_status.panel_focus, cx);
         cx.notify();
     }
 
@@ -335,7 +335,7 @@ impl Workspace {
                 .return_focus
                 .take()
                 .unwrap_or_else(|| self.focus.clone());
-            window.focus(&target);
+            window.focus(&target, cx);
             cx.notify();
         }
     }

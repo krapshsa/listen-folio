@@ -541,13 +541,13 @@ impl Workspace {
             },
             position,
         });
-        window.focus(&self.history_menu_focus);
+        window.focus(&self.history_menu_focus, cx);
         cx.notify();
     }
 
     pub(super) fn close_history_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.history_menu.take() {
-            window.focus(&menu.target.return_focus);
+            window.focus(&menu.target.return_focus, cx);
             cx.notify();
         }
     }
@@ -565,13 +565,13 @@ impl Workspace {
         };
         self.history_deletion = Some(HistoryDeletion::Confirming(Box::new(target)));
         self.history_open_error = None;
-        window.focus(&self.history_delete_focus.cancel);
+        window.focus(&self.history_delete_focus.cancel, cx);
         cx.notify();
     }
 
     pub(super) fn cancel_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = self.take_confirming_history_delete() {
-            window.focus(&target.return_focus);
+            window.focus(&target.return_focus, cx);
             self.save_vocabulary(cx);
             cx.notify();
         }
@@ -589,15 +589,28 @@ impl Workspace {
         matches!(self.history_deletion, Some(HistoryDeletion::Confirming(_)))
     }
 
-    pub(super) fn focus_next_history_delete_action(&self, window: &mut Window) {
-        self.focus_history_delete_action(window, &self.history_delete_focus.cancel);
+    pub(super) fn focus_next_history_delete_action(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_history_delete_action(window, &self.history_delete_focus.cancel, cx);
     }
 
-    pub(super) fn focus_previous_history_delete_action(&self, window: &mut Window) {
-        self.focus_history_delete_action(window, &self.history_delete_focus.confirm);
+    pub(super) fn focus_previous_history_delete_action(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_history_delete_action(window, &self.history_delete_focus.confirm, cx);
     }
 
-    fn focus_history_delete_action(&self, window: &mut Window, fallback: &FocusHandle) {
+    fn focus_history_delete_action(
+        &self,
+        window: &mut Window,
+        fallback: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) {
         let next = if self.history_delete_focus.cancel.is_focused(window) {
             &self.history_delete_focus.confirm
         } else if self.history_delete_focus.confirm.is_focused(window) {
@@ -605,7 +618,7 @@ impl Workspace {
         } else {
             fallback
         };
-        window.focus(next);
+        window.focus(next, cx);
     }
 
     fn take_confirming_history_delete(&mut self) -> Option<HistoryTarget> {
@@ -636,11 +649,14 @@ impl Workspace {
             let _ = view.update_in(cx, |view, window, cx| {
                 let removed = deletion.is_ok();
                 view.finish_history_delete(&folder, deletion, resume_at, cx);
-                window.focus(if removed {
-                    &view.history_navigation_focus
-                } else {
-                    &return_focus
-                });
+                window.focus(
+                    if removed {
+                        &view.history_navigation_focus
+                    } else {
+                        &return_focus
+                    },
+                    cx,
+                );
             });
         })
         .detach();
@@ -728,7 +744,7 @@ impl Workspace {
             input.set_height(input_height);
             input.edit_text(target.entry.title(), cx);
             input.select_all();
-            input.focus(window);
+            input.focus(window, cx);
         });
         self.history_rename = Some(HistoryRename {
             target,
@@ -750,7 +766,7 @@ impl Workspace {
 
     fn close_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(rename) = self.history_rename.take() {
-            window.focus(&rename.target.return_focus);
+            window.focus(&rename.target.return_focus, cx);
             self.save_vocabulary(cx);
             cx.notify();
         }
@@ -775,7 +791,8 @@ impl Workspace {
                         .copied()
                         .unwrap_or(Text::HistoryRenameFailed),
                 ));
-                self.rename_input.read(cx).focus(window);
+                self.rename_input
+                    .update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
                 return;
             }
@@ -822,7 +839,7 @@ impl Workspace {
                     RenameLocation::Sidebar => &self.history_navigation_focus,
                     RenameLocation::DocumentTitle => &return_focus,
                 };
-                window.focus(next_focus);
+                window.focus(next_focus, cx);
             }
             Err(error) => {
                 log::error!(target: "History", "Failed to rename transcript: {error:#}");
@@ -834,7 +851,8 @@ impl Workspace {
                             .unwrap_or(Text::HistoryRenameFailed),
                     ));
                 }
-                self.rename_input.read(cx).focus(window);
+                self.rename_input
+                    .update(cx, |input, cx| input.focus(window, cx));
             }
         }
         if active {

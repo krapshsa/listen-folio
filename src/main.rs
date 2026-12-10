@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
 mod app;
@@ -24,10 +24,10 @@ fn main() {
         std::process::exit(exit_code);
     }
     diagnostics::init();
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         app::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1140.), px(780.)), cx);
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(740.), px(560.))),
@@ -39,8 +39,15 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
-        )
-        .expect("Failed to open ListenFolio window");
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                log::error!("Failed to open ListenFolio window: {error:#}");
+                cx.update(|cx| cx.quit());
+            } else {
+                cx.update(|cx| cx.activate(true));
+            }
+        })
+        .detach();
     });
 }

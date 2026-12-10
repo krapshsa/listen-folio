@@ -215,12 +215,14 @@ impl Theme {
                 offset: point(px(0.), px(8.)),
                 blur_radius: px(24.),
                 spread_radius: px(-2.),
+                inset: false,
             },
             BoxShadow {
                 color: Hsla::black().opacity(contact),
                 offset: point(px(0.), px(2.)),
                 blur_radius: px(6.),
                 spread_radius: px(0.),
+                inset: false,
             },
         ]
     }

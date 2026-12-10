@@ -56,8 +56,8 @@ impl TextInput {
         self.height = height;
     }
 
-    pub(super) fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     pub(super) fn with_tab_stop(mut self) -> Self {
@@ -401,7 +401,7 @@ impl Render for TextInput {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|input, event: &MouseDownEvent, window, cx| {
-                    input.focus(window);
+                    input.focus(window, cx);
                     input.marked = None;
                     if let Some((line, bounds)) = &input.layout {
                         input.cursor = if input.text.is_empty() {
@@ -454,7 +454,14 @@ impl Render for TextInput {
                                 selection_color,
                             ));
                         }
-                        let _ = line.paint(origin, bounds.size.height, window, cx);
+                        let _ = line.paint(
+                            origin,
+                            bounds.size.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                         if focused && selected.is_empty() {
                             window.paint_quad(fill(
                                 Bounds::new(

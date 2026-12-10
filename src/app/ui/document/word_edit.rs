@@ -233,7 +233,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
-                    view.word_input.update(cx, |input, _| input.focus(window));
+                    view.word_input.update(cx, |input, cx| input.focus(window, cx));
                 }),
             )
             .child(div().flex_1().min_w_0().child(self.word_input.clone()))

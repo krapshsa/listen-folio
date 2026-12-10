@@ -625,7 +625,7 @@ impl Workspace {
             GpuState::Unavailable
         };
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
 
         let message_task = cx.spawn(async move |this, cx| {
             while let Ok(first) = receiver.recv().await {
@@ -2646,7 +2646,7 @@ impl Workspace {
         };
         self.word_input.update(cx, |input, cx| {
             input.edit_text(&text, cx);
-            input.focus(window);
+            input.focus(window, cx);
         });
         self.editing_word = Some(word);
         self.error = None;
@@ -2704,7 +2704,7 @@ impl Workspace {
                 input.edit_text(text, cx);
                 input.select_all();
             }
-            input.focus(window);
+            input.focus(window, cx);
         });
         cx.notify();
     }
@@ -2714,7 +2714,7 @@ impl Workspace {
             self.editing_word = None;
             self.error = None;
             if self.word_edit_focus.contains_focused(window, cx) {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             cx.notify();
         }
@@ -2913,7 +2913,7 @@ impl Workspace {
             return_focus,
             cx,
         );
-        window.focus(&modal.focus);
+        window.focus(&modal.focus, cx);
         self.anki_export_modal = Some(modal);
 
         self.anki_scan_request = self.anki_scan_request.wrapping_add(1);
@@ -2949,9 +2949,9 @@ impl Workspace {
             .take()
             .and_then(|modal| modal.return_focus);
         if let Some(target) = return_focus {
-            window.focus(&target);
+            window.focus(&target, cx);
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -3157,7 +3157,7 @@ impl Workspace {
             self.exit_window_fullscreen(window);
         }
         if previous == VideoSize::Large || size == VideoSize::Large {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         self.sync_video_quality(cx);
         cx.notify();
@@ -3243,7 +3243,7 @@ impl Workspace {
         }
         self.speed_menu_open = false;
         self.speed_slider_dragging = false;
-        window.focus(&self.speed_button_focus);
+        window.focus(&self.speed_button_focus, cx);
         cx.notify();
     }
 

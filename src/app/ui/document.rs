@@ -456,9 +456,9 @@ impl Workspace {
                         if view.export_menu_open {
                             view.speed_menu_open = false;
                             view.speed_slider_dragging = false;
-                            window.focus(&view.export_menu_focus);
+                            window.focus(&view.export_menu_focus, cx);
                         } else {
-                            window.focus(&view.export_button_focus);
+                            window.focus(&view.export_button_focus, cx);
                         }
                         cx.notify();
                     }))
@@ -484,7 +484,7 @@ impl Workspace {
                         .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key == "escape" {
                                 view.export_menu_open = false;
-                                window.focus(&view.export_button_focus);
+                                window.focus(&view.export_button_focus, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -522,7 +522,7 @@ impl Workspace {
                                                 .focus(|style| style.bg(rgb(palette.hover)))
                                                 .on_click(cx.listener(
                                                     move |view, _, window, cx| {
-                                                        window.focus(&view.export_button_focus);
+                                                        window.focus(&view.export_button_focus, cx);
                                                         view.save_transcript(format, cx);
                                                     },
                                                 ))

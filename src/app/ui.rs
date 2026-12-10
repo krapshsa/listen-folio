@@ -56,26 +56,26 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &FocusNext, window, cx| {
                 if view.is_confirming_history_delete() {
-                    view.focus_next_history_delete_action(window);
+                    view.focus_next_history_delete_action(window, cx);
                 } else if let Some(modal_focus) = view.active_modal_focus() {
-                    window.focus_next();
+                    window.focus_next(cx);
                     if !modal_focus.contains_focused(window, cx) {
-                        window.focus(&modal_focus);
+                        window.focus(&modal_focus, cx);
                     }
                 } else {
-                    window.focus_next();
+                    window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &FocusPrevious, window, cx| {
                 if view.is_confirming_history_delete() {
-                    view.focus_previous_history_delete_action(window);
+                    view.focus_previous_history_delete_action(window, cx);
                 } else if let Some(modal_focus) = view.active_modal_focus() {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                     if !modal_focus.contains_focused(window, cx) {
-                        window.focus(&modal_focus);
+                        window.focus(&modal_focus, cx);
                     }
                 } else {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                 }
             }))
             .size_full()
@@ -103,7 +103,7 @@ impl Render for Workspace {
                         cx.stop_propagation();
                     } else if view.export_menu_open {
                         view.export_menu_open = false;
-                        window.focus(&view.export_button_focus);
+                        window.focus(&view.export_button_focus, cx);
                         cx.stop_propagation();
                         cx.notify();
                     } else if view.word_menu.is_some() || view.word_gesture.is_some() {
@@ -532,7 +532,7 @@ fn theme_button(palette: Palette, theme: Theme, angle: f32, locale: Locale) -> S
         )
 }
 
-fn theme_semicircle_path(bounds: Bounds<Pixels>, angle: f32) -> Option<Path<Pixels>> {
+fn theme_semicircle_path(bounds: Bounds<Pixels>, angle: f32) -> Option<Path> {
     let radius = bounds.size.width.min(bounds.size.height) / 2.;
     if radius <= px(0.) {
         return None;

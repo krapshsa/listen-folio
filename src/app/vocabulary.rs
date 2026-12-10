@@ -325,7 +325,7 @@ impl Workspace {
             if self.vocabulary_selection == Some(position) {
                 self.vocabulary_selection = None;
             }
-            window.focus(&self.vocabulary_toggle_focus);
+            window.focus(&self.vocabulary_toggle_focus, cx);
         }
     }
 
@@ -391,7 +391,7 @@ impl Workspace {
                         cx,
                     );
                     if succeeded {
-                        window.focus(&view.vocabulary_toggle_focus);
+                        window.focus(&view.vocabulary_toggle_focus, cx);
                     }
                 });
             })
