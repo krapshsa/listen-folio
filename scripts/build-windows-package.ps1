@@ -26,8 +26,21 @@ if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) {
 $installations = & $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Visual Studio C++ toolchain.' }
 $runtimeDirectory = $installations | ForEach-Object {
-    Get-Item -Path (Join-Path $_ 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT')
-} | Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+    $redistRoot = Join-Path $_ 'VC\Redist\MSVC'
+    if (Test-Path -LiteralPath $redistRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $redistRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $parsed = $null
+            if ([version]::TryParse($_.Name, [ref]$parsed)) {
+                $x64Dir = Join-Path $_.FullName 'x64'
+                if (Test-Path -LiteralPath $x64Dir -PathType Container) {
+                    Get-ChildItem -LiteralPath $x64Dir -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | ForEach-Object {
+                        [PSCustomObject]@{ Version = $parsed; Directory = $_ }
+                    }
+                }
+            }
+        }
+    }
+} | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty Directory
 if (!$runtimeDirectory) { throw 'The x64 Visual C++ Redistributable files are missing from Visual Studio.' }
 $runtimeNames = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 $runtime = @($runtimeNames | ForEach-Object {
@@ -38,7 +51,7 @@ cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --release --locked -p
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $executable = Join-Path $release 'listenfolio.exe'
-Copy-Item -LiteralPath $runtime.FullName -Destination $release
+Copy-Item -LiteralPath $runtime.FullName -Destination $release -Force
 $files = @($executable, $vulkanWorker) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
 Compress-Archive -LiteralPath $files -DestinationPath $output

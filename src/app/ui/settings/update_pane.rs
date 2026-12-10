@@ -20,7 +20,8 @@ use gpui::{prelude::*, *};
 impl Workspace {
     pub(super) fn update_settings_section(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
-        let busy = self.app_update.is_busy();
+        let busy = self.app_update.is_busy()
+            || matches!(self.app_update, AppUpdateState::ReadyToRestart { .. });
         let check_label = if matches!(self.app_update, AppUpdateState::Checking) {
             Text::Checking
         } else {

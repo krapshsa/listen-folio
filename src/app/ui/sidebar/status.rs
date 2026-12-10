@@ -14,7 +14,12 @@ use gpui::{prelude::*, *};
 impl Workspace {
     pub(super) fn environment_summary(&self) -> (SharedString, Tone) {
         let model_status = self.aggregate_model_status();
-        let (text, tone) = environment_status(&model_status, &self.import_tools);
+        let any_model_failed = self
+            .models
+            .iter()
+            .any(|state| matches!(state, Model::Invalid | Model::Error));
+        let (text, tone) =
+            environment_status_with_failures(&model_status, any_model_failed, &self.import_tools);
         (self.locale.text(text).into(), tone)
     }
 
@@ -577,14 +582,25 @@ fn acceleration_status(gpu: &GpuState, locale: Locale) -> (SharedString, Tone) {
     }
 }
 
+#[cfg(test)]
 fn environment_status(model: &Model, tools: &[ToolStatus]) -> (Text, Tone) {
+    environment_status_with_failures(model, false, tools)
+}
+
+fn environment_status_with_failures(
+    model: &Model,
+    any_model_failed: bool,
+    tools: &[ToolStatus],
+) -> (Text, Tone) {
     match model {
         Model::Missing => (Text::ModelRequired, Tone::Attention),
         Model::Invalid | Model::Error => (Text::ModelNeedsAttention, Tone::Attention),
         Model::Downloading(_) => (Text::ModelDownloading, Tone::Neutral),
         Model::Checking => (Text::Checking, Tone::Neutral),
         Model::Ready(_) => {
-            if tools.iter().any(|status| status.is_downloading()) {
+            if any_model_failed {
+                (Text::ModelNeedsAttention, Tone::Attention)
+            } else if tools.iter().any(|status| status.is_downloading()) {
                 (Text::ModelDownloading, Tone::Neutral)
             } else if tools.iter().any(|status| {
                 matches!(
@@ -768,6 +784,18 @@ mod tests {
                 &[ToolStatus::Ready, ToolStatus::Ready, ToolStatus::Failed],
             ),
             (Text::ImportLimited, Tone::Attention)
+        ));
+    }
+
+    #[test]
+    fn failed_secondary_model_surfaces_attention_even_when_another_model_is_ready() {
+        assert!(matches!(
+            super::environment_status_with_failures(
+                &Model::Ready(Default::default()),
+                true,
+                &[ToolStatus::Ready, ToolStatus::Ready, ToolStatus::Ready],
+            ),
+            (Text::ModelNeedsAttention, Tone::Attention)
         ));
     }
 

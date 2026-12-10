@@ -137,7 +137,7 @@ impl Workspace {
                         .id("anki-export-dialog")
                         .w(px(560.))
                         .max_w(relative(1.))
-                        .max_h(px(640.))
+                        .max_h(relative(1.))
                         .bg(rgb(palette.surface))
                         .border_1()
                         .border_color(rgb(palette.outline))
@@ -536,10 +536,11 @@ impl Workspace {
         exporting: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let base_deck = self.anki_settings.sanitized_base_deck();
         let deck_preview = if self.anki_settings.subdeck_per_transcript {
-            format!("{}::…", self.anki_settings.effective_deck_name())
+            format!("{base_deck}::…")
         } else {
-            self.anki_settings.effective_deck_name().to_owned()
+            base_deck
         };
         let style_summary = format!(
             "{} · {}",

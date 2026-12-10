@@ -2892,7 +2892,6 @@ impl Workspace {
         if modal.exporting {
             return;
         }
-        self.commit_anki_deck_name(cx);
 
         let Some((scope, selected_folders, include_unsaved_current, summaries)) =
             self.anki_export_modal.as_ref().map(|modal| {

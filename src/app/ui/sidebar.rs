@@ -324,6 +324,12 @@ impl Workspace {
             self.dictionary_language_save_failed = false;
             self.dictionary_pack_remove_error = None;
             self.anki_settings_save_failed = false;
+            let saved_deck = self.anki_settings.effective_deck_name().to_owned();
+            self.anki_deck_input.update(cx, |input, cx| {
+                if input.text() != saved_deck {
+                    input.edit_text(&saved_deck, cx);
+                }
+            });
             let target = self
                 .sidebar_status
                 .return_focus

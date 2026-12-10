@@ -261,8 +261,17 @@ impl AnkiSettings {
         }
     }
 
-    pub(super) fn deck_for_transcript(&self, title: &str) -> String {
+    pub(super) fn sanitized_base_deck(&self) -> String {
         let base = sanitize_deck_segment(self.effective_deck_name());
+        if base.is_empty() {
+            DEFAULT_DECK_NAME.to_owned()
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn deck_for_transcript(&self, title: &str) -> String {
+        let base = self.sanitized_base_deck();
         if self.subdeck_per_transcript {
             let child = sanitize_deck_segment(title);
             if child.is_empty() {

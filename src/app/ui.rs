@@ -296,8 +296,8 @@ impl Workspace {
                         .whitespace_normal()
                         .when_some(diagnostics::entry(row), |line, entry| {
                             let color = match entry.level {
-                                log::Level::Error => 0xe06c64,
-                                log::Level::Warn => 0xb38a43,
+                                log::Level::Error => palette.danger,
+                                log::Level::Warn => palette.review,
                                 _ => palette.muted,
                             };
                             line.child(div().text_color(rgb(color)).child(entry.prefix))
