@@ -17,9 +17,15 @@ const POPOVER_TOP_MARGIN: Pixels = px(52.);
 pub(super) fn popover_bounds(
     anchor: Point<Pixels>,
     line_height: Pixels,
+    has_alternative: bool,
     viewport: Size<Pixels>,
 ) -> Bounds<Pixels> {
-    popover_bounds_with_height(anchor, line_height, POPOVER_HEIGHT, viewport)
+    let height = if has_alternative {
+        POPOVER_WITH_ALT_HEIGHT
+    } else {
+        POPOVER_HEIGHT
+    };
+    popover_bounds_with_height(anchor, line_height, height, viewport)
 }
 
 fn popover_bounds_with_height(
@@ -57,13 +63,12 @@ impl Workspace {
             .as_ref()
             .and_then(|document| document.alternative_for(edit.span))
             .map(str::to_owned);
-        let height = if alternative.is_some() {
-            POPOVER_WITH_ALT_HEIGHT
-        } else {
-            POPOVER_HEIGHT
-        };
-        let bounds =
-            popover_bounds_with_height(edit.anchor, edit.line_height, height, window.viewport_size());
+        let bounds = popover_bounds(
+            edit.anchor,
+            edit.line_height,
+            alternative.is_some(),
+            window.viewport_size(),
+        );
         let saving = self.saving_document;
 
         Some(
@@ -73,6 +78,7 @@ impl Workspace {
                         .id("word-edit-popover")
                         .track_focus(&self.word_edit_focus)
                         .tab_group()
+                        .tab_stop(false)
                         .w(bounds.size.width)
                         .h(bounds.size.height)
                         .p_1()
@@ -310,21 +316,26 @@ mod tests {
     #[test]
     fn popover_places_above_word_by_default_and_flips_below_near_top() {
         let viewport = size(px(1000.), px(700.));
-        let normal = popover_bounds(point(px(400.), px(220.)), px(26.), viewport);
+        let normal = popover_bounds(point(px(400.), px(220.)), px(26.), false, viewport);
         assert_eq!(normal.origin.y, px(220. - 38. - 6.));
         assert_eq!(normal.size.width, POPOVER_WIDTH);
+        assert_eq!(normal.size.height, px(38.));
 
-        let near_top = popover_bounds(point(px(400.), px(64.)), px(26.), viewport);
+        let near_top = popover_bounds(point(px(400.), px(64.)), px(26.), false, viewport);
         assert_eq!(near_top.origin.y, px(64. + 26. + 6.));
+
+        let with_alt = popover_bounds(point(px(400.), px(110.)), px(26.), true, viewport);
+        assert_eq!(with_alt.size.height, px(74.));
+        assert_eq!(with_alt.origin.y, px(110. + 26. + 6.));
     }
 
     #[test]
     fn popover_clamps_horizontally_and_shrinks_on_narrow_viewports() {
         let viewport = size(px(800.), px(600.));
-        let left_edge = popover_bounds(point(px(20.), px(300.)), px(26.), viewport);
+        let left_edge = popover_bounds(point(px(20.), px(300.)), px(26.), false, viewport);
         assert_eq!(left_edge.origin.x, POPOVER_MARGIN);
 
-        let right_edge = popover_bounds(point(px(790.), px(300.)), px(26.), viewport);
+        let right_edge = popover_bounds(point(px(790.), px(300.)), px(26.), false, viewport);
         assert_eq!(
             right_edge.origin.x,
             px(800.) - POPOVER_WIDTH - POPOVER_MARGIN
@@ -333,6 +344,7 @@ mod tests {
         let narrow = popover_bounds(
             point(px(100.), px(300.)),
             px(26.),
+            false,
             size(px(220.), px(600.)),
         );
         assert_eq!(narrow.size.width, px(204.));

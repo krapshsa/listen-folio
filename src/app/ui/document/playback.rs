@@ -448,9 +448,13 @@ fn speed_slider_drag_events(
                 if phase == DispatchPhase::Capture
                     && let Some(view) = move_workspace.upgrade()
                     && view.read(cx).speed_slider_dragging
-                    && let Some(next) = speed_from_pointer(event.position.x, move_bounds.get())
                 {
-                    view.update(cx, |view, cx| view.set_playback_speed(next, cx));
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.update(cx, |view, _| view.speed_slider_dragging = false);
+                    } else if let Some(next) = speed_from_pointer(event.position.x, move_bounds.get())
+                    {
+                        view.update(cx, |view, cx| view.set_playback_speed(next, cx));
+                    }
                 }
             });
             let up_workspace = workspace.clone();

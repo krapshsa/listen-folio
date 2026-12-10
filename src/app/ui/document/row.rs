@@ -418,8 +418,13 @@ fn adjacent_word_click_events(target: WordTarget, edit: WordEdit) -> impl IntoEl
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let popover =
-                word_edit::popover_bounds(edit.anchor, edit.line_height, window.viewport_size());
+            let has_alternative = target.document.alternative_for(edit.span).is_some();
+            let popover = word_edit::popover_bounds(
+                edit.anchor,
+                edit.line_height,
+                has_alternative,
+                window.viewport_size(),
+            );
             let target = target.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture
