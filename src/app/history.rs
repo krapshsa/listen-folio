@@ -94,7 +94,7 @@ impl Entry {
     }
 
     pub(super) fn media(&self) -> Audio {
-        let video = ["source.mp4", "source.mkv"]
+        let video = ["source.mp4", "source.mkv", "source.webm"]
             .into_iter()
             .map(|name| self.folder.join(name))
             .find(|path| path.is_file());
@@ -1582,5 +1582,25 @@ mod tests {
 
         assert_eq!(take_confirming_delete(&mut slot, false), Some("target-a"));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn preserves_archived_source_webm_video_in_entry_media() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let audio_file = sandbox.path().join("audio.mp3");
+        let webm_file = sandbox.path().join("source.webm");
+        fs::write(&audio_file, b"mp3")?;
+        fs::write(&webm_file, b"webm")?;
+        let audio = Audio::from_archive(audio_file, Some(webm_file.clone()), TranscriptionHints::default());
+        let transcript = Transcript {
+            duration: Duration::from_secs(3),
+            segments: Vec::new(),
+        };
+
+        let source = Source::from_url("https://x.com/user/status/1234567890")
+            .map_err(|_| anyhow!("invalid X url"))?;
+        let entry = store(sandbox.path(), &source, &audio, &transcript)?;
+        assert_eq!(entry.media().video, Some(entry.folder.join("source.webm")));
+        Ok(())
     }
 }
