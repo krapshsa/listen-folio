@@ -4,6 +4,18 @@ English | [繁體中文](docs/README.zh-TW.md) | [简体中文](docs/README.zh-C
 
 A Windows desktop study tool built with Rust and GPUI. Turn audio or video into playable, editable transcripts with offline dictionary lookup and Anki export.
 
+### Click-to-Seek Playback
+
+Click any word in the transcript to jump playback immediately and follow along with word-level highlighting.
+
+![Click any word to jump playback and follow synced word highlighting](docs/assets/click-to-seek.webp)
+
+### Radial Dictionary & Vocabulary Cards
+
+Right-click (or drag right on) a word to open the radial menu, look it up in the offline dictionary, and build numbered vocabulary cards ready for Anki export.
+
+![Open the radial word menu to look up offline definitions and build vocabulary cards](docs/assets/radial-dictionary.webp)
+
 ## Features
 
 - **Import**: Local MP3 / MP4 / M4A files, direct MP3 URLs, and YouTube / X videos (with original-language subtitle alignment)
