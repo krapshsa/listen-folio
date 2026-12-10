@@ -373,6 +373,7 @@ fn build_preview_items(
         .timeout_read(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .redirects(0)
+        .resolver(PublicIpResolver)
         .build();
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
@@ -716,8 +717,11 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
+            let is_this_network = octets[0] == 0;
             let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
             let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            let is_reserved = octets[0] >= 240;
             !v4.is_private()
                 && !v4.is_loopback()
                 && !v4.is_link_local()
@@ -725,41 +729,54 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 && !v4.is_documentation()
                 && !v4.is_unspecified()
                 && !v4.is_multicast()
+                && !is_this_network
                 && !is_cgnat
+                && !is_ietf_protocol
                 && !is_benchmark
+                && !is_reserved
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ip(std::net::IpAddr::V4(mapped));
             }
             let segments = v6.segments();
+            let is_ipv4_compatible = segments[0..6] == [0; 6];
+            let is_nat64 = segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && (segments[2..6] == [0; 4] || segments[2] == 1);
+            let is_discard = segments[0] == 0x0100 && segments[1..4] == [0; 3];
+            let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
             let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
             let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
+                && !is_ipv4_compatible
+                && !is_nat64
+                && !is_discard
+                && !is_documentation
                 && !is_unique_local
                 && !is_unicast_link_local
+                && !is_site_local
         }
     }
 }
 
-fn resolves_only_public_ips(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let port = url.port_or_known_default().unwrap_or(443);
-    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
-        return false;
-    };
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if !is_public_ip(addr.ip()) {
-            return false;
+struct PublicIpResolver;
+
+impl ureq::Resolver for PublicIpResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addrs: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+        if addrs.is_empty() || !addrs.iter().all(|addr| is_public_ip(addr.ip())) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked non-public thumbnail address",
+            ));
         }
+        Ok(addrs)
     }
-    saw_any
 }
 
 fn fetch_thumbnail(
@@ -778,10 +795,6 @@ fn fetch_thumbnail(
         }
         let parsed = Url::parse(&current).ok()?;
         let host = parsed.host_str().unwrap_or("unknown").to_owned();
-        if !resolves_only_public_ips(&parsed) {
-            log::debug!(target: "匯入", "略過非公開位址的縮圖主機（{host}）");
-            return None;
-        }
         let response = match agent.get(&current).call() {
             Ok(response) => response,
             Err(error) => {
@@ -1145,5 +1158,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["en-US"]
         );
+    }
+
+    #[test]
+    fn public_ip_resolver_blocks_special_use_ranges_and_allows_public_ips() {
+        use ureq::Resolver as _;
+
+        for blocked in [
+            "0.1.2.3",
+            "192.0.0.1",
+            "240.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "::127.0.0.1",
+            "100::1",
+            "2001:db8::1",
+            "fec0::1",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected non-public IP to be blocked: {blocked}");
+        }
+        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: std::net::IpAddr = allowed.parse().unwrap();
+            assert!(is_public_ip(ip), "expected public IP to be allowed: {allowed}");
+        }
+
+        let err = PublicIpResolver.resolve("127.0.0.1:443").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let ok = PublicIpResolver.resolve("1.1.1.1:443").unwrap();
+        assert_eq!(ok.len(), 1);
     }
 }
