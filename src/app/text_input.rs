@@ -181,7 +181,7 @@ impl TextInput {
                 };
                 self.edit(range, "");
             }
-            (_, "left" | "right" | "home" | "end") => {
+            (_, "left" | "right" | "home" | "end") if !key.modifiers.alt => {
                 self.cursor = match key.key.as_str() {
                     "left" if !key.modifiers.shift && !selection.is_empty() => selection.start,
                     "right" if !key.modifiers.shift && !selection.is_empty() => selection.end,
@@ -366,6 +366,7 @@ impl Render for TextInput {
         let ink = rgb(self.ink);
         div()
             .id("text-input")
+            .w_full()
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()

@@ -1,4 +1,4 @@
-use super::{Document, Workspace, dictionary};
+use super::{Document, Workspace, dictionary, document::WordSpan};
 use gpui::{Context, Window};
 use listenfolio_transcription::transcript::Word;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ impl SyncState {
     }
 }
 
-#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct Lookup {
     row: usize,
     column: usize,
@@ -57,6 +57,44 @@ impl StorageError {
             Self::Delete => crate::i18n::Text::VocabularyDeleteFailed,
         }
     }
+}
+
+pub(super) fn remap_position_after_merge(
+    position: (usize, usize),
+    span: WordSpan,
+) -> Option<(usize, usize)> {
+    if !span.is_merged() || position.0 != span.row || position.1 < span.start_column {
+        return Some(position);
+    }
+    if position.1 <= span.end_column {
+        return None;
+    }
+    Some((position.0, position.1 - span.removed_count()))
+}
+
+pub(super) fn adjust_lookups_after_merge(lookups: &mut Vec<Lookup>, span: WordSpan) -> bool {
+    if !span.is_merged() {
+        return false;
+    }
+    let mut changed = false;
+    lookups.retain_mut(|lookup| {
+        let before = lookup.position();
+        match remap_position_after_merge(before, span) {
+            Some((row, column)) => {
+                if (row, column) != before {
+                    lookup.row = row;
+                    lookup.column = column;
+                    changed = true;
+                }
+                true
+            }
+            None => {
+                changed = true;
+                false
+            }
+        }
+    });
+    changed
 }
 
 impl Document {
@@ -188,6 +226,38 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn apply_vocabulary_after_merge(
+        &mut self,
+        span: WordSpan,
+        saved_vocabulary: Option<Vec<Lookup>>,
+    ) {
+        if !span.is_merged() {
+            return;
+        }
+        self.vocabulary.retain_mut(|card| {
+            let Some((row, column)) = remap_position_after_merge(card.lookup.position(), span)
+            else {
+                return false;
+            };
+            card.lookup.row = row;
+            card.lookup.column = column;
+            true
+        });
+        self.vocabulary_selection = self
+            .vocabulary_selection
+            .and_then(|position| remap_position_after_merge(position, span));
+        self.vocabulary_sync.pending_removals.retain_mut(|position| {
+            let Some(next) = remap_position_after_merge(*position, span) else {
+                return false;
+            };
+            *position = next;
+            true
+        });
+        if let Some(saved) = saved_vocabulary {
+            self.update_vocabulary(Ok(saved), StorageError::Save, None);
+        }
+    }
+
     pub(super) fn save_vocabulary(&mut self, cx: &mut Context<Self>) {
         self.flush_vocabulary_sync(None, cx);
     }
@@ -213,7 +283,7 @@ impl Workspace {
     }
 
     fn next_vocabulary_sync(&mut self) -> Option<SyncRequest> {
-        if self.vocabulary_sync.in_flight {
+        if self.vocabulary_sync.in_flight || self.saving_document {
             return None;
         }
         let entry = self.active_entry.clone()?;
@@ -386,7 +456,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::SyncState;
+    use super::{
+        Lookup, SyncState, WordSpan, adjust_lookups_after_merge, remap_position_after_merge,
+    };
 
     #[test]
     fn sync_state_reset_advances_generation_and_clears_inflight_queue() {
@@ -402,5 +474,67 @@ mod tests {
         assert_ne!(sync.generation, previous);
         assert!(!sync.in_flight);
         assert!(sync.pending_removals.is_empty());
+    }
+
+    #[test]
+    fn merge_removes_cards_inside_span_and_shifts_trailing_cards_in_same_row() {
+        let span = WordSpan {
+            row: 0,
+            start_column: 2,
+            end_column: 4,
+        };
+        let mut lookups = vec![
+            Lookup {
+                row: 0,
+                column: 1,
+                text: "use".into(),
+            },
+            Lookup {
+                row: 0,
+                column: 2,
+                text: "in".into(),
+            },
+            Lookup {
+                row: 0,
+                column: 4,
+                text: "dia".into(),
+            },
+            Lookup {
+                row: 0,
+                column: 5,
+                text: "chips".into(),
+            },
+            Lookup {
+                row: 1,
+                column: 3,
+                text: "other".into(),
+            },
+        ];
+
+        assert!(adjust_lookups_after_merge(&mut lookups, span));
+        assert_eq!(
+            lookups,
+            vec![
+                Lookup {
+                    row: 0,
+                    column: 1,
+                    text: "use".into(),
+                },
+                Lookup {
+                    row: 0,
+                    column: 3,
+                    text: "chips".into(),
+                },
+                Lookup {
+                    row: 1,
+                    column: 3,
+                    text: "other".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            remap_position_after_merge((0, 2), WordSpan::single(0, 2)),
+            Some((0, 2))
+        );
     }
 }

@@ -1,6 +1,8 @@
 use super::{
     Document, HistoryDeletion, HistoryMenu, HistoryRename, HistoryTarget, Message, OpeningHistory,
-    RenameLocation, RenameState, Workspace, vocabulary::Lookup,
+    RenameLocation, RenameState, Workspace,
+    document::WordSpan,
+    vocabulary::{self, Lookup},
 };
 use crate::i18n::{Locale, Text};
 use crate::import::{Audio, Format, Source, SourceLink};
@@ -101,7 +103,11 @@ impl Entry {
         read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
     }
 
-    pub(super) fn save_edits(&self, transcript: &Transcript) -> Result<()> {
+    pub(super) fn save_edits(
+        &self,
+        transcript: &Transcript,
+        span: WordSpan,
+    ) -> Result<Option<Vec<Lookup>>> {
         let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
         let _lock = lock_history(root)?;
         let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
@@ -109,7 +115,15 @@ impl Entry {
             metadata.created_at == self.metadata.created_at,
             "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
         );
-        write_json(&self.folder.join(TRANSCRIPT), transcript)
+        write_json(&self.folder.join(TRANSCRIPT), transcript)?;
+        if !span.is_merged() {
+            return Ok(None);
+        }
+        let mut saved = self.load_vocabulary()?;
+        if vocabulary::adjust_lookups_after_merge(&mut saved, span) {
+            write_json(&self.folder.join(VOCABULARY), &saved)?;
+        }
+        Ok(Some(saved))
     }
 
     pub(super) fn load_vocabulary(&self) -> Result<Vec<Lookup>> {
@@ -996,8 +1010,8 @@ mod tests {
         fs::remove_file(original)?;
         fs::remove_file(audio)?;
         let mut document = first.load_document()?;
-        document.replace_word(0, 0, "你好".into());
-        first.save_edits(&document.transcript)?;
+        document.replace_word_range(WordSpan::single(0, 0), "你好".into());
+        first.save_edits(&document.transcript, WordSpan::single(0, 0))?;
 
         let entries = scan(&root)?;
         assert_eq!(entries.len(), 2);
@@ -1316,6 +1330,73 @@ mod tests {
 
         let reloaded = scan(sandbox.path())?;
         assert_eq!(reloaded[0].source_link(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn save_edits_with_merge_updates_transcript_and_remaps_vocabulary() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("history");
+        let original = sandbox.path().join("clip.mp3");
+        let audio = sandbox.path().join("extracted.mp3");
+        fs::write(&original, b"original")?;
+        fs::write(&audio, b"playback")?;
+        let word = |text: &str, space_before, start, end| Word {
+            text: text.to_owned(),
+            space_before,
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+            confidence: None,
+        };
+        let transcript = Transcript {
+            duration: Duration::from_secs(3),
+            segments: vec![Segment {
+                start: Duration::from_millis(100),
+                end: Duration::from_millis(2400),
+                words: vec![
+                    word("We", false, 100, 300),
+                    word("ed", true, 400, 700),
+                    word("vidia", true, 700, 1200),
+                    word("chips.", true, 1300, 2400),
+                ],
+            }],
+        };
+        let entry = store(
+            &root,
+            &Source::Local(original),
+            &Audio::from_path(audio),
+            &transcript,
+        )?;
+        let initial_vocab = [
+            serde_json::from_value::<Lookup>(serde_json::json!({
+                "row": 0,
+                "column": 2,
+                "text": "vidia"
+            }))?,
+            serde_json::from_value::<Lookup>(serde_json::json!({
+                "row": 0,
+                "column": 3,
+                "text": "chips."
+            }))?,
+        ];
+        entry.update_vocabulary(initial_vocab.iter(), None)?;
+
+        let span = WordSpan {
+            row: 0,
+            start_column: 1,
+            end_column: 2,
+        };
+        let mut document = entry.load_document()?;
+        assert!(document.replace_word_range(span, "Nvidia".into()));
+        let saved_vocab = entry.save_edits(&document.transcript, span)?;
+
+        let reloaded_doc = entry.load_document()?;
+        assert_eq!(reloaded_doc.plain_text(), "We Nvidia chips.\n");
+        let reloaded_vocab = entry.load_vocabulary()?;
+        assert_eq!(saved_vocab.as_ref(), Some(&reloaded_vocab));
+        assert_eq!(reloaded_vocab.len(), 1);
+        assert_eq!(reloaded_vocab[0].position(), (0, 2));
+        assert_eq!(reloaded_vocab[0].text(), "chips.");
         Ok(())
     }
 }

@@ -145,6 +145,7 @@ fn timestamp(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::document::WordSpan;
     use listenfolio_transcription::transcript::{Segment, Transcript, Word};
 
     #[test]
@@ -169,7 +170,7 @@ mod tests {
         let path = folder.path().join("test.srt");
         let saved = save(path.clone(), &document, ExportFormat::Srt, &Replace::Never).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("Thees"));
-        document.replace_word(0, 0, "These".into());
+        document.replace_word_range(WordSpan::single(0, 0), "These".into());
         let saved = saved.rewrite_subtitle(&document).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -180,7 +181,7 @@ mod tests {
         assert_eq!(document.transcript.active_word(start), Some((0, 0)));
 
         std::fs::write(&path, "外部改動").unwrap();
-        document.replace_word(0, 0, "This".into());
+        document.replace_word_range(WordSpan::single(0, 0), "This".into());
         assert!(saved.rewrite_subtitle(&document).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部改動");
         assert_eq!(document.plain_text(), "This\n");

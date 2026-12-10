@@ -469,10 +469,12 @@ impl Workspace {
                         if state.word_menu.is_some()
                             || state.word_gesture.is_some()
                             || state.word_copy_bubble.is_some()
+                            || (state.editing_word.is_some() && !state.saving_document)
                         {
                             view.update(cx, |view, cx| {
                                 view.word_copy_bubble = None;
                                 view.dismiss_word_radial(window, cx);
+                                view.cancel_word_edit(window, cx);
                             });
                         }
                     }
@@ -532,7 +534,7 @@ impl Workspace {
                 if let Some(start) = self
                     .transcript
                     .as_ref()
-                    .and_then(|document| document.word_at(word.row, word.column))
+                    .and_then(|document| document.word_at(word.span.row, word.span.start_column))
                     .map(|item| item.start)
                 {
                     self.play(Some(start), cx);
@@ -545,7 +547,9 @@ impl Workspace {
                 }
             }
             WordDirection::Left => self.start_word_edit(word, window, cx),
-            WordDirection::Right => self.lookup_word(word.row, word.column, window, cx),
+            WordDirection::Right => {
+                self.lookup_word(word.span.row, word.span.start_column, window, cx)
+            }
             WordDirection::Down | WordDirection::Outside => {}
         }
     }
@@ -605,7 +609,7 @@ impl Workspace {
     fn word_copy_text(&self, word: WordEdit) -> Option<&str> {
         self.transcript
             .as_ref()?
-            .word_at(word.row, word.column)
+            .word_at(word.span.row, word.span.start_column)
             .and_then(|item| copyable_word(&item.text))
     }
 
@@ -613,7 +617,10 @@ impl Workspace {
         match direction {
             WordDirection::Up => self.word_copy_text(word).is_some(),
             WordDirection::Left => self.can_edit_document(),
-            WordDirection::Right => self.dictionary_word(word.row, word.column).is_some(),
+            WordDirection::Right => {
+                self.dictionary_word(word.span.row, word.span.start_column)
+                    .is_some()
+            }
             WordDirection::Center | WordDirection::Down => true,
             WordDirection::Outside => false,
         }

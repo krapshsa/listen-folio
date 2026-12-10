@@ -213,6 +213,9 @@ messages! {
     SavingCorrections => ["Saving corrections…", "正在儲存修正…", "正在保存更正…", "修正内容を保存中…"];
     SavingTranscriptAndMedia => ["Saving transcript and media…", "正在儲存逐字稿與媒體…", "正在保存逐字稿和媒体…", "文字起こしとメディアを保存中…"];
     EditShortcuts => ["Enter to save · Esc or click outside to cancel", "Enter 儲存 · Esc 或點擊輸入框外取消", "Enter 保存 · Esc 或点击输入框外取消", "Enter で保存 · Esc または枠外クリックでキャンセル"];
+    WordEditShortcuts => ["Enter to save · Alt+←/→ or click adjacent word to merge · Esc to cancel", "Enter 儲存 · Alt+←/→ 或點擊相鄰字合併 · Esc 取消", "Enter 保存 · Alt+←/→ 或点击相邻字合并 · Esc 取消", "Enter で保存 · Alt+←/→ または隣接する語をクリックして結合 · Esc でキャンセル"];
+    IncludePreviousWord => ["Include previous word (Alt+←)", "併入前一個字（Alt+←）", "并入前一个词（Alt+←）", "前の語を結合（Alt+←）"];
+    IncludeNextWord => ["Include next word (Alt+→)", "併入下一個字（Alt+→）", "并入下一个词（Alt+→）", "次の語を結合（Alt+→）"];
     WordGestures => ["Click to play from word · Drag up to copy, left to edit, right to look up, down to cancel", "點擊單字從該處播放 · 向上拖曳複製單字、向左編輯、向右查字典、向下取消", "点击单词从该处播放 · 向上拖动复制单词、向左编辑、向右查词、向下取消", "単語をクリックして再生 · 上にドラッグで単語をコピー、左で編集、右で辞書検索、下でキャンセル"];
     RetrySave => ["Retry save", "重新儲存", "重新保存", "保存を再試行"];
     NoSpeech => ["No speech was recognized. You can still play the media.", "未辨識到語音，仍可播放媒體。", "未识别到语音，仍可播放媒体。", "音声を認識できませんでした。メディアは再生できます。"];

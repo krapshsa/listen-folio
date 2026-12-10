@@ -12,6 +12,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 mod playback;
 mod radial;
 mod row;
+mod word_edit;
 
 pub(in crate::app) use radial::{WordCopyBubble, WordGesture};
 use row::{SubtitleOverlay, TranscriptRow};
@@ -58,8 +59,6 @@ impl Workspace {
         let entity = cx.weak_entity();
         let rows = Arc::clone(document);
         let editing = self.editing_word;
-        let word_input = self.word_input.clone();
-        let word_edit_focus = self.word_edit_focus.clone();
         let document_rename = self
             .history_rename
             .as_ref()
@@ -98,7 +97,9 @@ impl Workspace {
                                 } else {
                                     self.locale.text(Text::SavingTranscriptAndMedia)
                                 }
-                            } else if self.editing_word.is_some() || document_rename.is_some() {
+                            } else if self.editing_word.is_some() {
+                                self.locale.text(Text::WordEditShortcuts)
+                            } else if document_rename.is_some() {
                                 self.locale.text(Text::EditShortcuts)
                             } else {
                                 self.locale.text(Text::WordGestures)
@@ -191,13 +192,7 @@ impl Workspace {
                             .render(
                                 active_column,
                                 cx,
-                                editing.filter(|edit| edit.row == row).map(|word| {
-                                    row::InlineWordEdit {
-                                        word,
-                                        input: word_input.clone(),
-                                        focus: word_edit_focus.clone(),
-                                    }
-                                }),
+                                editing.filter(|edit| edit.span.row == row),
                             )
                             .into_any_element()
                         })
@@ -209,6 +204,7 @@ impl Workspace {
             })
             .child(self.player_bar(layout.stack_player, cx))
             .children(self.word_radial(window, cx))
+            .children(self.word_edit_popover(window, cx))
             .children(self.word_copy_bubble(window))
     }
 
@@ -568,6 +564,7 @@ impl Workspace {
             )
             .child(self.player_bar(false, cx))
             .children(self.word_radial(window, cx))
+            .children(self.word_edit_popover(window, cx))
             .children(self.word_copy_bubble(window))
     }
 
@@ -623,18 +620,15 @@ impl Workspace {
     ) -> Option<Div> {
         let cue = self
             .editing_word
-            .and_then(|edit| document.cue_for_word(edit.row, edit.column))
+            .and_then(|edit| document.cue_for_word(edit.span.row, edit.span.start_column))
             .or_else(|| document.cue_at(self.position))?
             .clone();
         let palette = self.palette();
-        let editing = self
-            .editing_word
-            .filter(|edit| edit.row == cue.row && cue.range_for_column(edit.column).is_some())
-            .map(|word| row::InlineWordEdit {
-                word,
-                input: self.word_input.clone(),
-                focus: self.word_edit_focus.clone(),
-            });
+        let editing = self.editing_word.filter(|edit| {
+            edit.span.row == cue.row
+                && cue.range_for_column(edit.span.start_column).is_some()
+                && cue.range_for_column(edit.span.end_column).is_some()
+        });
         Some(
             div()
                 .absolute()

@@ -150,7 +150,7 @@ enum Message {
     Transcribed(anyhow::Result<CompletedTranscription>),
     HistoryLoaded(anyhow::Result<Vec<Entry>>),
     HistoryStored(anyhow::Result<Entry>),
-    EditStored(anyhow::Result<Document>),
+    EditStored(anyhow::Result<StoredEdit>),
     Exported(anyhow::Result<Option<SavedExport>>),
     AnkiBatchScanned(u64, Vec<anki::BatchTranscriptSummary>),
     AnkiExported(anyhow::Result<Option<anki::ExportSummary>>),
@@ -186,12 +186,47 @@ enum GpuFailure {
     Transcription,
 }
 
+struct StoredEdit {
+    document: Document,
+    span: document::WordSpan,
+    saved_vocabulary: Option<Vec<vocabulary::Lookup>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum WordEditExpand {
+    Previous,
+    Next,
+}
+
 #[derive(Clone, Copy)]
 struct WordEdit {
-    row: usize,
-    column: usize,
-    offset: Point<Pixels>,
-    width: Pixels,
+    span: document::WordSpan,
+    min_column: usize,
+    max_column: usize,
+    anchor: Point<Pixels>,
+    line_height: Pixels,
+}
+
+impl WordEdit {
+    const fn can_expand_left(self) -> bool {
+        self.span.start_column > self.min_column
+    }
+
+    const fn can_expand_right(self) -> bool {
+        self.span.end_column < self.max_column
+    }
+
+    const fn is_adjacent_left(self, row: usize, column: usize) -> bool {
+        self.span.row == row
+            && self.can_expand_left()
+            && matches!(self.span.start_column.checked_sub(1), Some(left) if left == column)
+    }
+
+    const fn is_adjacent_right(self, row: usize, column: usize) -> bool {
+        self.span.row == row
+            && self.can_expand_right()
+            && matches!(self.span.end_column.checked_add(1), Some(right) if right == column)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -531,6 +566,7 @@ impl Workspace {
                 theme.palette(),
                 cx,
             )
+            .with_tab_stop()
         });
         let word_edit_focus = cx.focus_handle();
         let rename_input = cx.new(|cx| {
@@ -1788,10 +1824,13 @@ impl Workspace {
                 self.word_input
                     .update(cx, |input, _| input.set_read_only(false));
                 match result {
-                    Ok(document) => {
-                        let document = Arc::new(document);
+                    Ok(stored) => {
+                        let document = Arc::new(stored.document);
+                        self.active_word = document.transcript.active_word(self.position);
                         self.transcript = Some(Arc::clone(&document));
                         self.editing_word = None;
+                        self.apply_vocabulary_after_merge(stored.span, stored.saved_vocabulary);
+                        self.save_vocabulary(cx);
                         self.update_exported_subtitle(document, cx);
                     }
                     Err(error) => {
@@ -2083,18 +2122,61 @@ impl Workspace {
         else {
             return;
         };
-        let Some(text) = document
-            .word_at(word.row, word.column)
-            .map(|item| item.text.as_str())
-        else {
+        let Some(text) = document.range_text(word.span) else {
             return;
         };
         self.word_input.update(cx, |input, cx| {
-            input.edit_text(text, cx);
+            input.edit_text(&text, cx);
             input.focus(window);
         });
         self.editing_word = Some(word);
         self.error = None;
+        cx.notify();
+    }
+
+    fn expand_word_edit(
+        &mut self,
+        direction: WordEditExpand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(mut edit), Some(document)) = (self.editing_word, self.transcript.as_ref()) else {
+            return;
+        };
+        if self.saving_document {
+            return;
+        }
+        let previous_span = edit.span;
+        match direction {
+            WordEditExpand::Previous => {
+                if !edit.can_expand_left() {
+                    return;
+                }
+                edit.span.start_column -= 1;
+            }
+            WordEditExpand::Next => {
+                if !edit.can_expand_right() {
+                    return;
+                }
+                edit.span.end_column += 1;
+            }
+        }
+        let previous_original = document.range_text(previous_span);
+        let next_original = document.range_text(edit.span);
+        self.editing_word = Some(edit);
+        self.error = None;
+        let should_sync_text = previous_original
+            .as_deref()
+            .is_some_and(|original| self.word_input.read(cx).text() == original);
+        self.word_input.update(cx, |input, cx| {
+            if should_sync_text
+                && let Some(text) = next_original.as_deref()
+            {
+                input.edit_text(text, cx);
+                input.select_all();
+            }
+            input.focus(window);
+        });
         cx.notify();
     }
 
@@ -2118,7 +2200,7 @@ impl Workspace {
         if !self.can_edit_document() {
             return;
         };
-        if document.word_at(word.row, word.column).is_none() {
+        if document.range_text(word.span).is_none() {
             self.editing_word = None;
             cx.notify();
             return;
@@ -2137,11 +2219,18 @@ impl Workspace {
         let entry = entry.clone();
         let document = Arc::clone(document);
         let sender = self.sender.clone();
+        let span = word.span;
         cx.background_executor()
             .spawn(async move {
                 let mut document = document.as_ref().clone();
-                let result = if document.replace_word(word.row, word.column, replacement) {
-                    entry.save_edits(&document.transcript).map(|()| document)
+                let result = if document.replace_word_range(span, replacement) {
+                    entry
+                        .save_edits(&document.transcript, span)
+                        .map(|saved_vocabulary| StoredEdit {
+                            document,
+                            span,
+                            saved_vocabulary,
+                        })
                 } else {
                     Err(anyhow::anyhow!("找不到要修改的單字位置"))
                 };

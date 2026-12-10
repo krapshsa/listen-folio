@@ -1,8 +1,7 @@
-use super::{document_width, timestamp};
+use super::{document_width, timestamp, word_edit};
 use crate::app::{
-    Document, WordEdit, WordMenu, Workspace,
-    document::{SubtitleCue, column_at},
-    text_input::TextInput,
+    Document, WordEdit, WordEditExpand, WordMenu, Workspace,
+    document::{SubtitleCue, WordSpan, column_at},
     theme::Palette,
     vocabulary::Card as VocabularyCard,
 };
@@ -39,7 +38,6 @@ struct InteractiveWordText {
     id: ElementId,
     document: Arc<Document>,
     workspace: WeakEntity<Workspace>,
-    palette: Palette,
     row: usize,
     column_offset: usize,
     text: SharedString,
@@ -48,50 +46,12 @@ struct InteractiveWordText {
     style: WordTextStyle,
 }
 
-pub(super) struct InlineWordEdit {
-    pub word: WordEdit,
-    pub input: Entity<TextInput>,
-    pub focus: FocusHandle,
-}
-
-impl InlineWordEdit {
-    fn render(self, workspace: WeakEntity<Workspace>, palette: Palette) -> Stateful<Div> {
-        div()
-            .id("inline-word-edit")
-            .track_focus(&self.focus)
-            .absolute()
-            .left(self.word.offset.x)
-            .top(self.word.offset.y)
-            .w(self.word.width)
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .px_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(rgb(palette.outline))
-            .bg(rgb(palette.surface))
-            .text_size(px(14.))
-            .text_color(rgb(palette.ink))
-            .occlude()
-            .on_mouse_down_out(move |_, window, cx| {
-                let _ = workspace.update(cx, |view, cx| {
-                    if view.editing_word.is_some() && !view.saving_document {
-                        view.cancel_word_edit(window, cx);
-                        cx.stop_propagation();
-                    }
-                });
-            })
-            .child(div().flex_1().min_w_0().child(self.input))
-    }
-}
-
 impl TranscriptRow {
     pub fn render(
         self,
         active_column: Option<usize>,
         cx: &App,
-        editing: Option<InlineWordEdit>,
+        editing: Option<WordEdit>,
     ) -> impl IntoElement {
         let Some(segment) = self.document.transcript.segments.get(self.row) else {
             return document_width().id(("transcript-row", self.row));
@@ -134,7 +94,7 @@ impl TranscriptRow {
     fn paragraph(
         self,
         active_column: Option<usize>,
-        editing: Option<InlineWordEdit>,
+        editing: Option<WordEdit>,
         cx: &App,
     ) -> Stateful<Div> {
         let (text, word_ranges) = {
@@ -156,7 +116,6 @@ impl TranscriptRow {
             id: ("paragraph", self.row).into(),
             document: self.document,
             workspace: self.workspace,
-            palette: self.palette,
             row: self.row,
             column_offset: 0,
             text,
@@ -182,7 +141,7 @@ impl SubtitleOverlay {
     pub fn render(
         self,
         active_word: Option<(usize, usize)>,
-        editing: Option<InlineWordEdit>,
+        editing: Option<WordEdit>,
         vocabulary: &[VocabularyCard],
     ) -> Stateful<Div> {
         let active_column = active_word
@@ -199,7 +158,6 @@ impl SubtitleOverlay {
             id: "subtitle-cue".into(),
             document: self.document,
             workspace: self.workspace,
-            palette: self.palette,
             row: self.cue.row,
             column_offset: self.cue.column_offset,
             text: self.cue.text,
@@ -248,33 +206,53 @@ impl InteractiveWordText {
             .and_then(|local| self.word_ranges.get(local).cloned())
     }
 
-    fn render(
-        self,
-        active_column: Option<usize>,
-        editing: Option<InlineWordEdit>,
-    ) -> Stateful<Div> {
-        let edited_column = editing.as_ref().map(|edit| edit.word.column);
-        let highlight = active_column
-            .filter(|column| Some(*column) != edited_column)
-            .and_then(|column| self.range_for_column(column))
-            .map(|range| {
-                (
-                    range,
-                    HighlightStyle {
-                        color: Some(rgb(self.style.highlight_ink).into()),
-                        background_color: Some(rgb(self.style.highlight_bg).into()),
-                        ..Default::default()
-                    },
-                )
-            });
-        let text = StyledText::new(self.text.clone()).with_highlights(highlight);
+    fn render(self, active_column: Option<usize>, editing: Option<WordEdit>) -> Stateful<Div> {
+        let edit_range = editing.and_then(|edit| {
+            let start = self.range_for_column(edit.span.start_column)?.start;
+            let end = self.range_for_column(edit.span.end_column)?.end;
+            (start < end).then_some(start..end)
+        });
+        let mut highlights = Vec::new();
+        if let Some(range) = edit_range {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    background_color: Some(
+                        Hsla::from(rgb(self.style.vocabulary_number)).opacity(0.22),
+                    ),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(rgb(self.style.vocabulary_number).into()),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
+        }
+        let active_in_edit = active_column.is_some_and(|column| {
+            editing.is_some_and(|edit| {
+                column >= edit.span.start_column && column <= edit.span.end_column
+            })
+        });
+        if !active_in_edit
+            && let Some(range) = active_column.and_then(|column| self.range_for_column(column))
+        {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    color: Some(rgb(self.style.highlight_ink).into()),
+                    background_color: Some(rgb(self.style.highlight_bg).into()),
+                    ..Default::default()
+                },
+            ));
+        }
+        highlights.sort_by_key(|(range, _)| range.start);
+        let text = StyledText::new(self.text.clone()).with_highlights(highlights);
         let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
         let marks = self.marks;
-        let edit_workspace = self.workspace.clone();
         let style = self.style;
-        let palette = self.palette;
         let target = WordTarget {
             document: self.document,
             row: self.row,
@@ -285,6 +263,7 @@ impl InteractiveWordText {
             workspace: self.workspace,
         };
         let left_target = target.clone();
+        let edit_target = target.clone();
         div()
             .id(self.id)
             .relative()
@@ -319,7 +298,7 @@ impl InteractiveWordText {
                 ))
             })
             .when_some(editing, |paragraph, edit| {
-                paragraph.child(edit.render(edit_workspace, palette))
+                paragraph.child(adjacent_word_click_events(edit_target, edit))
             })
     }
 
@@ -373,10 +352,10 @@ impl WordTarget {
         let Some(column) = self.column_at(position) else {
             return;
         };
-        let Some(word) = self.edit_at(column) else {
+        let anchor = self.word_anchor(column, position);
+        let Some(word) = self.edit_at(column, anchor) else {
             return;
         };
-        let anchor = self.word_anchor(column, position);
         let _ = self.workspace.update(cx, |view, cx| {
             if self.is_current(view) && view.editing_word.is_none() {
                 view.begin_word_gesture(
@@ -407,30 +386,70 @@ impl WordTarget {
         point(x.round(), first.start.y.round())
     }
 
-    fn edit_at(&self, column: usize) -> Option<WordEdit> {
-        let range = self.range_for_column(column)?;
-        let bounds = self.layout.bounds();
-        let segments = visual_segments(&self.layout, self.text.as_ref(), range);
-        let first = segments.first()?;
-        let width = if segments.len() == 1 {
-            (first.end_x - first.start.x).abs() + px(12.)
-        } else {
-            px(120.)
-        };
-        let width = width.max(px(100.)).min(bounds.size.width);
-        let offset = point(
-            (first.start.x - bounds.left())
-                .min(bounds.size.width - width)
-                .max(px(0.)),
-            first.start.y - bounds.top() + px(1.),
-        );
+    fn edit_at(&self, column: usize, anchor: Point<Pixels>) -> Option<WordEdit> {
+        let len = self.word_ranges.len();
+        if len == 0 {
+            return None;
+        }
+        let max_column = self.column_offset + len - 1;
+        if column < self.column_offset || column > max_column {
+            return None;
+        }
         Some(WordEdit {
-            row: self.row,
-            column,
-            offset,
-            width,
+            span: WordSpan::single(self.row, column),
+            min_column: self.column_offset,
+            max_column,
+            anchor,
+            line_height: self.layout.line_height(),
         })
     }
+}
+
+fn adjacent_word_click_events(target: WordTarget, edit: WordEdit) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let popover =
+                word_edit::popover_bounds(edit.anchor, edit.line_height, window.viewport_size());
+            let target = target.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture
+                    || event.button != MouseButton::Left
+                    || !bounds.contains(&event.position)
+                    || popover.contains(&event.position)
+                {
+                    return;
+                }
+                let Some(column) = target.column_at(event.position) else {
+                    return;
+                };
+                let direction = if edit.is_adjacent_left(target.row, column) {
+                    Some(WordEditExpand::Previous)
+                } else if edit.is_adjacent_right(target.row, column) {
+                    Some(WordEditExpand::Next)
+                } else {
+                    None
+                };
+                let Some(direction) = direction else {
+                    return;
+                };
+                let _ = target.workspace.update(cx, |view, cx| {
+                    if target.is_current(view)
+                        && view
+                            .editing_word
+                            .is_some_and(|current| current.span == edit.span)
+                    {
+                        view.expand_word_edit(direction, window, cx);
+                        cx.stop_propagation();
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

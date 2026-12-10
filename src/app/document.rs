@@ -6,6 +6,31 @@ const CUE_MAX_DURATION: Duration = Duration::from_secs(6);
 const CUE_PAUSE_GAP: Duration = Duration::from_millis(900);
 const CUE_TRAIL_LINGER: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WordSpan {
+    pub(super) row: usize,
+    pub(super) start_column: usize,
+    pub(super) end_column: usize,
+}
+
+impl WordSpan {
+    pub(super) const fn single(row: usize, column: usize) -> Self {
+        Self {
+            row,
+            start_column: column,
+            end_column: column,
+        }
+    }
+
+    pub(super) const fn is_merged(self) -> bool {
+        self.end_column > self.start_column
+    }
+
+    pub(super) const fn removed_count(self) -> usize {
+        self.end_column.saturating_sub(self.start_column)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Paragraph {
     pub(super) text: SharedString,
@@ -173,18 +198,44 @@ impl Document {
             + "\n"
     }
 
-    pub(super) fn replace_word(&mut self, row: usize, column: usize, replacement: String) -> bool {
-        let Some(segment) = self.transcript.segments.get_mut(row) else {
+    pub(super) fn range_text(&self, span: WordSpan) -> Option<String> {
+        let words = self
+            .transcript
+            .segments
+            .get(span.row)?
+            .words
+            .get(span.start_column..=span.end_column)?;
+        let mut text = String::new();
+        for (index, word) in words.iter().enumerate() {
+            if index > 0 && word.space_before {
+                text.push(' ');
+            }
+            text.push_str(&word.text);
+        }
+        Some(text)
+    }
+
+    pub(super) fn replace_word_range(&mut self, span: WordSpan, replacement: String) -> bool {
+        let Some(segment) = self.transcript.segments.get_mut(span.row) else {
             return false;
         };
-        let Some(word) = segment.words.get_mut(column) else {
+        if span.start_column > span.end_column || span.end_column >= segment.words.len() {
+            return false;
+        }
+        let Some(paragraph) = self.paragraphs.get_mut(span.row) else {
             return false;
         };
-        let Some(paragraph) = self.paragraphs.get_mut(row) else {
-            return false;
-        };
-        word.text = replacement;
-        word.confidence = None;
+        let first_start = segment.words[span.start_column].start;
+        let last_end = segment.words[span.end_column].end.max(first_start);
+        let merged = &mut segment.words[span.start_column];
+        merged.text = replacement;
+        merged.end = last_end;
+        merged.confidence = None;
+        if span.is_merged() {
+            segment
+                .words
+                .drain((span.start_column + 1)..=span.end_column);
+        }
         *paragraph = Paragraph::new(segment);
         self.cues = build_cues(&self.transcript);
         true
@@ -248,11 +299,11 @@ mod tests {
         }
 
         let mut editable = document;
-        assert!(editable.replace_word(0, 2, "demo".to_owned()));
+        assert!(editable.replace_word_range(WordSpan::single(0, 2), "demo".to_owned()));
         assert_eq!(editable.paragraphs[0].text.as_ref(), "語音 demo");
         assert_eq!(editable.cues[0].text.as_ref(), "語音 demo");
-        assert!(!editable.replace_word(99, 0, "noop".to_owned()));
-        assert!(!editable.replace_word(0, 99, "noop".to_owned()));
+        assert!(!editable.replace_word_range(WordSpan::single(99, 0), "noop".to_owned()));
+        assert!(!editable.replace_word_range(WordSpan::single(0, 99), "noop".to_owned()));
     }
 
     #[test]
@@ -292,5 +343,76 @@ mod tests {
             document.cue_for_word(0, 2).map(|cue| cue.text.as_ref()),
             Some("again")
         );
+    }
+
+    #[test]
+    fn merges_split_words_while_preserving_combined_audio_span() {
+        let word = |text: &str, space_before, start, end, confidence| Word {
+            text: text.to_owned(),
+            space_before,
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+            confidence,
+        };
+        let mut document = Document::from_paragraphs(Transcript {
+            duration: Duration::from_secs(4),
+            segments: vec![Segment {
+                start: Duration::from_millis(100),
+                end: Duration::from_millis(2600),
+                words: vec![
+                    word("We", false, 100, 300, Some(0.95)),
+                    word("use", true, 300, 600, Some(0.92)),
+                    word("ed", true, 650, 900, Some(0.4)),
+                    word("vidia", true, 900, 1400, Some(0.5)),
+                    word("chips.", true, 1500, 2600, Some(0.91)),
+                ],
+            }],
+        });
+
+        let span = WordSpan {
+            row: 0,
+            start_column: 2,
+            end_column: 3,
+        };
+        assert_eq!(document.range_text(span).as_deref(), Some("ed vidia"));
+        assert!(document.replace_word_range(span, "Nvidia".to_owned()));
+
+        assert_eq!(document.paragraphs[0].text.as_ref(), "We use Nvidia chips.");
+        assert_eq!(document.cues[0].text.as_ref(), "We use Nvidia chips.");
+        let merged = &document.transcript.segments[0].words[2];
+        assert_eq!(merged.text, "Nvidia");
+        assert!(merged.space_before);
+        assert_eq!(merged.start, Duration::from_millis(650));
+        assert_eq!(merged.end, Duration::from_millis(1400));
+        assert!(!merged.needs_review());
+        assert_eq!(
+            document.transcript.active_word(Duration::from_millis(700)),
+            Some((0, 2))
+        );
+        assert_eq!(
+            document.transcript.active_word(Duration::from_millis(1200)),
+            Some((0, 2))
+        );
+        assert_eq!(
+            document.transcript.active_word(Duration::from_millis(1600)),
+            Some((0, 3))
+        );
+
+        assert!(!document.replace_word_range(
+            WordSpan {
+                row: 0,
+                start_column: 3,
+                end_column: 2,
+            },
+            "invalid".to_owned(),
+        ));
+        assert!(!document.replace_word_range(
+            WordSpan {
+                row: 0,
+                start_column: 2,
+                end_column: 9,
+            },
+            "invalid".to_owned(),
+        ));
     }
 }
