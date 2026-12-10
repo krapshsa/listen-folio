@@ -2251,13 +2251,32 @@ impl Workspace {
                 self.saving_document = false;
                 match result {
                     Ok(entry) => {
-                        let had_video = self.video_decoder.is_some();
-                        self.video_decoder = None;
-                        self.audio = Some(Arc::new(entry.media()));
-                        if had_video {
-                            self.start_video(self.position, cx);
+                        self.refresh_playhead();
+                        let (previous_audio, resume_at, had_video) =
+                            release_media_before_audio_swap(
+                                &mut self.player,
+                                &mut self.video_decoder,
+                                &mut self.playing,
+                                self.position,
+                                &mut self.audio,
+                                entry.media(),
+                            );
+                        if let Some(previous_audio) = previous_audio {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    drop(previous_audio);
+                                })
+                                .detach();
                         }
                         self.active_entry = Some(entry.clone());
+                        if let Some(position) = resume_at {
+                            self.play(Some(position), cx);
+                        } else {
+                            if had_video {
+                                self.start_video(self.position, cx);
+                            }
+                            self.sync_activity_timer(cx);
+                        }
                         self.save_vocabulary(cx);
                         self.update_history(vec![entry]);
                     }
@@ -3281,6 +3300,23 @@ impl Drop for Workspace {
     }
 }
 
+fn release_media_before_audio_swap<P, V>(
+    player: &mut Option<P>,
+    video_decoder: &mut Option<V>,
+    playing: &mut bool,
+    position: Duration,
+    audio: &mut Option<Arc<import::Audio>>,
+    archived: import::Audio,
+) -> (Option<Arc<import::Audio>>, Option<Duration>, bool) {
+    let resume_at = (*playing).then_some(position);
+    let had_video = video_decoder.is_some();
+    *player = None;
+    *video_decoder = None;
+    *playing = false;
+    let previous_audio = audio.replace(Arc::new(archived));
+    (previous_audio, resume_at, had_video)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3361,5 +3397,41 @@ mod tests {
             .tick_interval(),
             Some(MEDIA_TICK_INTERVAL)
         );
+    }
+
+    #[test]
+    fn release_media_before_audio_swap_closes_player_handle_so_temp_dir_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().to_path_buf();
+        let temp_audio_path = temp_path.join("audio.mp3");
+        std::fs::write(&temp_audio_path, b"mp3").unwrap();
+
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archived_audio_path = archive_dir.path().join("audio.mp3");
+        std::fs::write(&archived_audio_path, b"mp3").unwrap();
+
+        let mut player = Some(std::fs::File::open(&temp_audio_path).unwrap());
+        let mut video_decoder = Some(());
+        let mut playing = true;
+        let mut audio = Some(Arc::new(import::Audio::from_temp_dir(temp_audio_path, temp)));
+
+        let (previous, resume_at, had_video) = release_media_before_audio_swap(
+            &mut player,
+            &mut video_decoder,
+            &mut playing,
+            Duration::from_secs(12),
+            &mut audio,
+            import::Audio::from_path(archived_audio_path.clone()),
+        );
+
+        assert!(player.is_none());
+        assert!(video_decoder.is_none());
+        assert!(!playing);
+        assert_eq!(resume_at, Some(Duration::from_secs(12)));
+        assert!(had_video);
+        assert_eq!(audio.as_ref().unwrap().path, archived_audio_path);
+
+        drop(previous);
+        assert!(!temp_path.exists());
     }
 }

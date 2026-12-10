@@ -127,6 +127,14 @@ impl Audio {
             ..Self::from_path(path)
         }
     }
+
+    #[cfg(test)]
+    pub fn from_temp_dir(path: PathBuf, directory: tempfile::TempDir) -> Self {
+        Self {
+            _directory: Some(directory),
+            ..Self::from_path(path)
+        }
+    }
 }
 
 pub fn prepare(
