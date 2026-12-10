@@ -178,6 +178,7 @@ impl CandidatePool {
                 .cmp(&a.words.len())
                 .then_with(|| b.source.is_metadata().cmp(&a.source.is_metadata()))
                 .then_with(|| b.joined_norm.len().cmp(&a.joined_norm.len()))
+                .then_with(|| a.display.cmp(&b.display))
         });
 
         let mut seen_surnames = HashSet::new();
@@ -242,12 +243,13 @@ fn extract_self_consistent_entities(transcript: &Transcript) -> Vec<String> {
         }
     }
 
-    pair_counts
+    let mut items: Vec<(String, usize)> = pair_counts
         .into_values()
         .chain(single_counts.into_values())
         .filter(|(_, count)| *count >= 2)
-        .map(|(display, _)| display)
-        .collect()
+        .collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items.into_iter().map(|(display, _)| display).collect()
 }
 
 fn record_self_consistent_pair(
@@ -960,8 +962,7 @@ fn replace_span(segment: &mut Segment, replacement: SpanReplacement<'_>) {
     let last = &segment.words[end - 1];
     let (_, (leading_punct, _)) = split_core_and_edges(&first.text);
     let (last_core, (_, trailing_punct)) = split_core_and_edges(&last.text);
-    let add_possessive = last_core.ends_with("'s")
-        || last_core.ends_with("’s")
+    let add_possessive = has_possessive_suffix(last_core)
         || possessive == Possessive::RestoreApostropheS;
 
     let first_space = first.space_before;
@@ -979,7 +980,7 @@ fn replace_span(segment: &mut Segment, replacement: SpanReplacement<'_>) {
             }
             text.push_str(word_text);
             if offset + 1 == count {
-                if add_possessive && !word_text.ends_with("'s") && !word_text.ends_with("’s") {
+                if add_possessive && !has_possessive_suffix(word_text) {
                     text.push_str("'s");
                 }
                 text.push_str(trailing_punct);
@@ -1033,7 +1034,7 @@ pub(crate) fn phonetic_code(word: &str) -> String {
         out.push('A');
         1
     } else if bytes.len() >= 2
-        && matches!(&bytes[0..2], b"kn" | b"gn" | b"pn" | b"wr" | b"ps" | b"ae")
+        && matches!(&bytes[0..2], b"kn" | b"gn" | b"pn" | b"wr" | b"ps")
     {
         1
     } else {
@@ -1184,6 +1185,10 @@ fn encode_consonant(bytes: &[u8], i: usize, out: &mut String) -> usize {
             }
             1
         }
+        b'0'..=b'9' => {
+            out.push(cur as char);
+            1
+        }
         _ => 1,
     }
 }
@@ -1237,10 +1242,18 @@ fn split_core_and_edges(text: &str) -> (&str, (&str, &str)) {
     (&text[start..end], (&text[..start], &text[end..]))
 }
 
+fn has_possessive_suffix(word: &str) -> bool {
+    word.ends_with("'s")
+        || word.ends_with("’s")
+        || word.ends_with("'S")
+        || word.ends_with("’S")
+}
+
 fn strip_possessive(word: &str) -> &str {
     word.strip_suffix("'s")
         .or_else(|| word.strip_suffix("’s"))
         .or_else(|| word.strip_suffix("'S"))
+        .or_else(|| word.strip_suffix("’S"))
         .unwrap_or(word)
 }
 
@@ -1742,5 +1755,25 @@ mod tests {
             join_words(&transcript.segments[1].words),
             "clear fuck birds then fuck birds."
         );
+    }
+
+    #[test]
+    fn phonetic_code_distinguishes_version_digits_and_replace_span_keeps_all_caps_possessive() {
+        assert_ne!(phonetic_code("GPT4"), phonetic_code("GPT5"));
+        assert_ne!(phonetic_code("M3"), phonetic_code("M4"));
+
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(5),
+            segments: vec![segment_from(vec![
+                make_word("NVIDIA'S", 0, 400, Some(0.95)),
+                make_word("chips", 400, 800, Some(0.95)),
+            ])],
+        };
+        let hints = TranscriptionHints {
+            terms: vec!["Nvidia".into()],
+            phrases: Vec::new(),
+        };
+        let _ = refine(&mut transcript, &hints);
+        assert_eq!(join_words(&transcript.segments[0].words), "Nvidia's chips");
     }
 }
