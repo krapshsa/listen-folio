@@ -557,8 +557,10 @@ fn trim_rolling_duplicate(previous: Option<&SubtitleCue>, current: &str, start: 
             return String::new();
         }
         if let Some(rest) = current.strip_prefix(&prev.text) {
+            let at_boundary =
+                rest.starts_with(char::is_whitespace) || !needs_joining_space(&prev.text, rest);
             let trimmed = rest.trim();
-            if !trimmed.is_empty() {
+            if at_boundary && !trimmed.is_empty() {
                 return trimmed.to_owned();
             }
         }
@@ -690,5 +692,24 @@ mod tests {
         assert_eq!(matched.len(), 1_000);
         assert!(matched.iter().all(Option::is_none));
         assert!(last_idx.is_none());
+    }
+
+    #[test]
+    fn rolling_duplicate_trimming_preserves_word_boundaries_while_deduping_rolling_cues() {
+        let vtt = concat!(
+            "WEBVTT\n\n",
+            "00:00:01.000 --> 00:00:02.000\nNo\n\n",
+            "00:00:02.000 --> 00:00:04.000\nNothing happened\n\n",
+            "00:00:05.000 --> 00:00:06.000\nHello\n\n",
+            "00:00:06.000 --> 00:00:07.000\nHello world\n\n",
+            "00:00:08.000 --> 00:00:09.000\n你好\n\n",
+            "00:00:09.000 --> 00:00:10.000\n你好世界\n"
+        );
+        let cues = parse_subtitles(vtt);
+        let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["No", "Nothing happened", "Hello", "world", "你好", "世界"]
+        );
     }
 }
