@@ -512,6 +512,7 @@ pub struct Workspace {
     gpu: GpuState,
     terminal: bool,
     terminal_list: ListState,
+    terminal_revision: u64,
     error: Option<Text>,
     model_errors: [Option<Text>; ModelKind::ALL.len()],
     player: Option<Player>,
@@ -837,6 +838,7 @@ impl Workspace {
             gpu,
             terminal: false,
             terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
+            terminal_revision: 0,
             error: None,
             model_errors: [None; ModelKind::ALL.len()],
             player: None,
@@ -1825,14 +1827,19 @@ impl Workspace {
         })
     }
 
-    fn update_terminal(&self) -> bool {
+    fn update_terminal(&mut self) -> bool {
         let old_count = self.terminal_list.item_count();
-        let count = diagnostics::count();
-        if count == old_count {
+        let (count, revision) = diagnostics::snapshot();
+        if count == old_count && revision == self.terminal_revision {
             return false;
         }
-        self.terminal_list
-            .splice(old_count..old_count, count - old_count);
+        self.terminal_revision = revision;
+        if count > old_count {
+            self.terminal_list
+                .splice(old_count..old_count, count - old_count);
+        } else {
+            self.terminal_list.splice(0..old_count, count);
+        }
         true
     }
 

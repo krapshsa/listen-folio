@@ -14,6 +14,7 @@ const MAX_CHILD_LINE_BYTES: usize = 16 * 1024;
 
 static SESSION: Mutex<Session> = Mutex::new(Session {
     entries: VecDeque::new(),
+    revision: 0,
     file: None,
     path: None,
 });
@@ -21,6 +22,7 @@ static NOTIFIER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
 
 struct Session {
     entries: VecDeque<Entry>,
+    revision: u64,
     file: Option<File>,
     path: Option<PathBuf>,
 }
@@ -194,15 +196,20 @@ impl Session {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
-pub fn count() -> usize {
-    SESSION
+pub fn snapshot() -> (usize, u64) {
+    let session = SESSION
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .entries
-        .len()
+        .unwrap_or_else(|error| error.into_inner());
+    (session.entries.len(), session.revision)
+}
+
+#[cfg(test)]
+pub fn count() -> usize {
+    snapshot().0
 }
 
 pub fn entry(index: usize) -> Option<Entry> {
@@ -319,6 +326,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut session = Session {
             entries: VecDeque::new(),
+            revision: 0,
             file: Some(file.reopen().unwrap()),
             path: Some(file.path().to_owned()),
         };
@@ -363,11 +371,13 @@ mod tests {
     fn record_reports_whether_any_non_empty_entries_were_appended() {
         let mut session = Session {
             entries: VecDeque::new(),
+            revision: 0,
             file: None,
             path: None,
         };
         assert!(!session.record(Level::Info, "notifier-test", "   \r\n"));
         assert!(session.record(Level::Info, "notifier-test", "第一筆記錄"));
+        assert_eq!(session.revision, 1);
     }
 
     #[test]
@@ -391,6 +401,7 @@ mod tests {
 
         let mut session = Session {
             entries: VecDeque::new(),
+            revision: 0,
             file: None,
             path: None,
         };
@@ -398,6 +409,7 @@ mod tests {
             session.record(Level::Info, "cap", &format!("line-{i}"));
         }
         assert_eq!(session.entries.len(), MAX_SESSION_ENTRIES);
+        assert_eq!(session.revision, (MAX_SESSION_ENTRIES + 25) as u64);
         assert_eq!(
             session.entries.back().map(|e| e.text.as_str()),
             Some(format!("line-{}", MAX_SESSION_ENTRIES + 24).as_str())
