@@ -79,7 +79,9 @@ pub fn compile_arpa(mut reader: impl BufRead, output: &Path) -> Result<()> {
             continue;
         }
         if let Some(next_section) = parse_section_header(trimmed) {
-            if matches!(next_section, ArpaSection::Bigrams) && vocab_map.is_empty() {
+            if matches!(next_section, ArpaSection::Bigrams | ArpaSection::Trigrams)
+                && vocab_map.is_empty()
+            {
                 vocab_map = finalize_vocab(&mut raw_unigrams)?;
             }
             section = next_section;
@@ -128,9 +130,13 @@ fn parse_unigram_line(line: &str, out: &mut Vec<(String, f32, f32)>) {
     let Ok(prob) = prob_str.parse::<f32>() else {
         return;
     };
+    if !prob.is_finite() {
+        return;
+    }
     let bow = parts
         .next()
         .and_then(|raw| raw.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
         .unwrap_or(0.0);
     let lower = word.to_ascii_lowercase();
     if !lower.is_empty() && !lower.contains('\0') {
@@ -139,7 +145,11 @@ fn parse_unigram_line(line: &str, out: &mut Vec<(String, f32, f32)>) {
 }
 
 fn finalize_vocab(unigrams: &mut Vec<(String, f32, f32)>) -> Result<HashMap<String, u32>> {
-    unigrams.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    unigrams.sort_unstable_by(|a, b| {
+        a.0.as_bytes()
+            .cmp(b.0.as_bytes())
+            .then_with(|| b.1.total_cmp(&a.1))
+    });
     unigrams.dedup_by(|a, b| a.0 == b.0);
     ensure!(
         unigrams.len() <= MAX_VOCAB_SIZE,
@@ -161,9 +171,13 @@ fn parse_bigram_line(line: &str, vocab: &HashMap<String, u32>, out: &mut Vec<u64
     let Ok(prob) = prob_str.parse::<f32>() else {
         return;
     };
+    if !prob.is_finite() {
+        return;
+    }
     let bow = parts
         .next()
         .and_then(|raw| raw.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
         .unwrap_or(0.0);
     let mut words = ngram.split(' ');
     let (Some(w1), Some(w2), None) = (words.next(), words.next(), words.next()) else {
@@ -186,6 +200,9 @@ fn parse_trigram_line(line: &str, vocab: &HashMap<String, u32>, out: &mut Vec<u6
     let Ok(prob) = prob_str.parse::<f32>() else {
         return;
     };
+    if !prob.is_finite() {
+        return;
+    }
     let mut words = ngram.split(' ');
     let (Some(w1), Some(w2), Some(w3), None) =
         (words.next(), words.next(), words.next(), words.next())
@@ -217,14 +234,17 @@ fn write_binary_index(
 ) -> Result<()> {
     let vocab_bytes_len: usize = unigrams.iter().map(|(word, _, _)| word.len() + 1).sum();
     let vocab_byte_len = u32::try_from(vocab_bytes_len).context("詞彙表體積過大")?;
+    let vocab_count = u32::try_from(unigrams.len()).context("詞彙數量超出上限")?;
+    let bigram_count = u32::try_from(bigrams.len()).context("2-gram 數量超出上限")?;
+    let trigram_count = u32::try_from(trigrams.len()).context("3-gram 數量超出上限")?;
     let mut writer = BufWriter::new(
         File::create(output).with_context(|| format!("無法建立 {}", output.display()))?,
     );
     writer.write_all(&MAGIC)?;
     writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
-    writer.write_all(&(unigrams.len() as u32).to_le_bytes())?;
-    writer.write_all(&(bigrams.len() as u32).to_le_bytes())?;
-    writer.write_all(&(trigrams.len() as u32).to_le_bytes())?;
+    writer.write_all(&vocab_count.to_le_bytes())?;
+    writer.write_all(&bigram_count.to_le_bytes())?;
+    writer.write_all(&trigram_count.to_le_bytes())?;
     writer.write_all(&vocab_byte_len.to_le_bytes())?;
 
     for (word, _, _) in unigrams {
@@ -273,9 +293,29 @@ fn parse_header(header: &[u8; HEADER_BYTES as usize]) -> Result<IndexHeader> {
 impl NgramScorer {
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+        let file_len = file.metadata()?.len();
         let mut raw_header = [0u8; HEADER_BYTES as usize];
         file.read_exact(&mut raw_header)?;
         let header = parse_header(&raw_header)?;
+
+        let unigram_bytes = (header.vocab_count as u64)
+            .checked_mul(4)
+            .context("N-gram 索引標頭長度溢位")?;
+        let bigram_offset = HEADER_BYTES
+            .checked_add(header.vocab_byte_len as u64)
+            .and_then(|offset| offset.checked_add(unigram_bytes))
+            .context("N-gram 索引標頭長度溢位")?;
+        let trigram_offset = header
+            .bigram_count
+            .checked_mul(8)
+            .and_then(|bytes| bigram_offset.checked_add(bytes))
+            .context("N-gram 索引標頭長度溢位")?;
+        let expected_len = header
+            .trigram_count
+            .checked_mul(8)
+            .and_then(|bytes| trigram_offset.checked_add(bytes))
+            .context("N-gram 索引標頭長度溢位")?;
+        ensure!(file_len == expected_len, "N-gram 索引檔案大小不符");
 
         let mut vocab_bytes = vec![0u8; header.vocab_byte_len];
         file.read_exact(&mut vocab_bytes)?;
@@ -289,15 +329,6 @@ impl NgramScorer {
             .iter()
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
-
-        let bigram_offset =
-            HEADER_BYTES + header.vocab_byte_len as u64 + (header.vocab_count as u64 * 4);
-        let trigram_offset = bigram_offset + header.bigram_count * 8;
-        let expected_len = trigram_offset + header.trigram_count * 8;
-        ensure!(
-            file.metadata()?.len() == expected_len,
-            "N-gram 索引檔案大小不符"
-        );
 
         let mut scorer = Self {
             vocab_bytes,
@@ -726,41 +757,54 @@ pub(super) fn sentence_context_tokens(
     end_idx: usize,
 ) -> (Vec<String>, Vec<String>) {
     let mut left = Vec::new();
-    let mut cursor = start_idx;
-    while cursor > 0 && left.len() < 2 {
-        cursor -= 1;
-        let text = &words[cursor].text;
-        if ends_sentence(text) {
-            break;
+    let starts_turn = words
+        .get(start_idx)
+        .is_some_and(|word| starts_dialogue_turn(&word.text));
+    if !starts_turn {
+        let mut cursor = start_idx;
+        while cursor > 0 && left.len() < 2 {
+            cursor -= 1;
+            let text = &words[cursor].text;
+            if ends_sentence(text) {
+                break;
+            }
+            let token = ngram_token(text);
+            if !token.is_empty() {
+                left.push(token);
+            }
+            if starts_dialogue_turn(text) {
+                break;
+            }
         }
-        let token = ngram_token(text);
-        if !token.is_empty() {
-            left.push(token);
-        }
-        if starts_dialogue_turn(text) {
-            break;
-        }
+        left.reverse();
     }
-    left.reverse();
 
     let mut right = Vec::new();
-    let mut cursor = end_idx;
-    while cursor < words.len() && right.len() < 2 {
-        let text = &words[cursor].text;
-        if cursor > end_idx && starts_dialogue_turn(text) {
-            break;
-        }
-        let token = ngram_token(text);
-        if !token.is_empty() {
-            right.push(token);
-        }
-        if ends_sentence(text) {
-            if right.len() < 2 {
-                right.push("</s>".to_owned());
+    let span_ends_sentence = end_idx > start_idx
+        && words
+            .get(end_idx - 1)
+            .is_some_and(|word| ends_sentence(&word.text));
+    if span_ends_sentence {
+        right.push("</s>".to_owned());
+    } else {
+        let mut cursor = end_idx;
+        while cursor < words.len() && right.len() < 2 {
+            let text = &words[cursor].text;
+            if starts_dialogue_turn(text) {
+                break;
             }
-            break;
+            let token = ngram_token(text);
+            if !token.is_empty() {
+                right.push(token);
+            }
+            if ends_sentence(text) {
+                if right.len() < 2 {
+                    right.push("</s>".to_owned());
+                }
+                break;
+            }
+            cursor += 1;
         }
-        cursor += 1;
     }
 
     (left, right)
@@ -773,11 +817,11 @@ pub(super) fn ngram_token(text: &str) -> String {
 
 pub(super) fn split_word_affixes(text: &str) -> (&str, &str, &str) {
     let start = text
-        .find(|ch: char| ch.is_ascii_alphanumeric())
+        .find(|ch: char| ch.is_alphanumeric())
         .unwrap_or(text.len());
     let rest = &text[start..];
     let end_rel = rest
-        .rfind(|ch: char| ch.is_ascii_alphanumeric())
+        .rfind(|ch: char| ch.is_alphanumeric())
         .map_or(0, |idx| idx + rest[idx..].chars().next().map_or(0, char::len_utf8));
     let end = start + end_rel;
     (&text[..start], &text[start..end], &text[end..])
@@ -785,6 +829,7 @@ pub(super) fn split_word_affixes(text: &str) -> (&str, &str, &str) {
 
 pub(super) fn match_word_casing(original_core: &str, replacement: &str) -> String {
     if original_core.len() > 1
+        && original_core.chars().any(char::is_alphabetic)
         && original_core
             .chars()
             .all(|ch| !ch.is_alphabetic() || ch.is_uppercase())
@@ -823,6 +868,12 @@ fn is_mid_sentence_proper_noun(segment: &Segment, idx: usize, core: &str) -> boo
 
 fn ends_sentence(text: &str) -> bool {
     let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st."
+    ) {
+        return false;
+    }
     trimmed.ends_with(['.', '?', '!'])
 }
 
@@ -955,5 +1006,64 @@ ngram 3=2
         );
 
         let _ = std::fs::remove_file(&index);
+    }
+
+    #[test]
+    fn context_respects_sentence_dialogue_honorific_boundaries_and_preserves_accented_affixes() {
+        let mk = |text: &str| Word {
+            text: text.to_owned(),
+            space_before: true,
+            start: std::time::Duration::ZERO,
+            end: std::time::Duration::from_millis(100),
+            confidence: Some(0.6),
+            alternative: None,
+        };
+        let words = vec![
+            mk("like"),
+            mk("a"),
+            mk("viking."),
+            mk("Accident"),
+            mk("happened."),
+        ];
+        let (left, right) = sentence_context_tokens(&words, 2, 3);
+        assert_eq!(left, vec!["like", "a"]);
+        assert_eq!(right, vec!["</s>"]);
+
+        let dialogue = vec![mk("Hello"), mk("world"), mk("-Goodbye"), mk("friend")];
+        let (left_d, right_d) = sentence_context_tokens(&dialogue, 1, 2);
+        assert_eq!(left_d, vec!["hello"]);
+        assert!(right_d.is_empty());
+        let (left_turn, _) = sentence_context_tokens(&dialogue, 2, 3);
+        assert!(left_turn.is_empty());
+
+        let honorific = Segment {
+            start: std::time::Duration::ZERO,
+            end: std::time::Duration::from_millis(200),
+            words: vec![mk("Dr."), mk("Smith")],
+        };
+        assert!(is_mid_sentence_proper_noun(&honorific, 1, "Smith"));
+        assert_eq!(split_word_affixes("“passé,”"), ("“", "passé", ",”"));
+    }
+
+    #[test]
+    fn open_rejects_corrupt_oversized_header_before_allocating_vocab() {
+        let dir = std::env::temp_dir().join(format!(
+            "listenfolio-ngram-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("corrupt.bin");
+        let mut header = Vec::new();
+        header.extend_from_slice(&MAGIC);
+        header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        header.extend_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &header).unwrap();
+
+        let result = NgramScorer::open(&path);
+        assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

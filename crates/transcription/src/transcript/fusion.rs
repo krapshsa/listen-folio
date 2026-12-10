@@ -710,19 +710,63 @@ fn tens_value(token: &str) -> Option<u32> {
 
 fn collect_hint_terms(hints: &TranscriptionHints) -> HashSet<String> {
     let mut set = HashSet::new();
-    for term in hints.terms.iter().chain(hints.phrases.iter()) {
+    for term in &hints.terms {
         let normalized = normalize_phrase(term);
         if !normalized.is_empty() {
             set.insert(normalized);
         }
         for part in term.split_whitespace() {
             let norm_part = normalize_word(part);
-            if norm_part.len() >= 3 {
+            if norm_part.len() >= 3 && !is_hint_stop_word(&norm_part) {
                 set.insert(norm_part);
             }
         }
     }
+    for phrase in &hints.phrases {
+        let normalized = normalize_phrase(phrase);
+        if !normalized.is_empty() {
+            set.insert(normalized);
+        }
+    }
     set
+}
+
+fn is_hint_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "from"
+            | "with"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "not"
+            | "but"
+            | "are"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+            | "had"
+            | "you"
+            | "your"
+            | "our"
+            | "their"
+            | "its"
+            | "it's"
+            | "all"
+            | "can"
+            | "will"
+            | "just"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "before"
+    )
 }
 
 fn matches_hint(text: &str, hint_terms: &HashSet<String>) -> bool {
@@ -1516,9 +1560,8 @@ ngram 3=2
         assert_eq!(texts, vec!["early", "head", "first", "second", "target"]);
         assert!(words[2].alternative.is_none());
         assert!(words[3].alternative.is_none());
-        assert_eq!(
-            words[4].alternative.as_ref().map(|alt| alt.text.as_str()),
-            Some("corrected")
+        assert!(
+            words[4].alternative.as_ref().map(|alt| alt.text.as_str()) == Some("corrected")
         );
         assert!(transcript.segments[0].start <= transcript.segments[1].start);
         for pair in words.windows(2) {
@@ -1529,5 +1572,18 @@ ngram 3=2
                 pair[1].start
             );
         }
+    }
+
+    #[test]
+    fn collect_hint_terms_does_not_promote_phrase_stop_words_to_standalone_voters() {
+        let hints = TranscriptionHints {
+            terms: vec!["Saturday Night Live".into()],
+            phrases: vec!["Live from New York it's Saturday Night".into()],
+        };
+        let terms = collect_hint_terms(&hints);
+        assert!(terms.contains("saturday night live"));
+        assert!(terms.contains("live from new york it's saturday night"));
+        assert!(!terms.contains("from"));
+        assert!(!terms.contains("it's"));
     }
 }
