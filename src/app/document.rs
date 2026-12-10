@@ -48,6 +48,45 @@ pub(super) fn column_at(
         .map(|local| column_offset + local)
 }
 
+/// Splits a word or merged span into `(leading_punct, core, trailing_punct)`.
+///
+/// Inner marks (`don't`, `red-headed`, or punctuation between merged words) stay
+/// inside `core`. Pure-punctuation tokens keep the full text as `core`.
+pub(super) fn split_outer_punctuation(text: &str) -> (&str, &str, &str) {
+    let Some(first_alnum) = text.find(char::is_alphanumeric) else {
+        return ("", text, "");
+    };
+    let last_alnum = text
+        .rfind(char::is_alphanumeric)
+        .map_or(first_alnum, |idx| {
+            idx + text[idx..].chars().next().map_or(0, char::len_utf8)
+        });
+    (
+        &text[..first_alnum],
+        &text[first_alnum..last_alnum],
+        &text[last_alnum..],
+    )
+}
+
+/// Re-attaches preserved outer punctuation around `replacement` without
+/// duplicating punctuation the user explicitly typed at the corresponding edge.
+pub(super) fn apply_outer_punctuation(original: &str, replacement: &str) -> String {
+    if !replacement.chars().any(char::is_alphanumeric) {
+        return replacement.to_owned();
+    }
+    let (prefix, _, suffix) = split_outer_punctuation(original);
+    let (rep_prefix, _, rep_suffix) = split_outer_punctuation(replacement);
+    let mut out = String::with_capacity(prefix.len() + replacement.len() + suffix.len());
+    if rep_prefix.is_empty() {
+        out.push_str(prefix);
+    }
+    out.push_str(replacement);
+    if rep_suffix.is_empty() {
+        out.push_str(suffix);
+    }
+    out
+}
+
 impl Paragraph {
     fn new(segment: &Segment) -> Self {
         let mut text = String::new();
@@ -215,6 +254,11 @@ impl Document {
         Some(text)
     }
 
+    pub(super) fn editable_range_text(&self, span: WordSpan) -> Option<String> {
+        let raw = self.range_text(span)?;
+        Some(split_outer_punctuation(&raw).1.to_owned())
+    }
+
     pub(super) fn disagreement_span(&self, row: usize, column: usize) -> Option<WordSpan> {
         let segment = self.transcript.segments.get(row)?;
         let alt = segment.words.get(column)?.alternative.as_ref()?;
@@ -234,7 +278,7 @@ impl Document {
         let word = words.get(span.start_column)?;
         let alt = word.alternative.as_ref()?;
         let expected = self.disagreement_span(span.row, span.start_column)?;
-        (expected == span).then_some(alt.text.as_str())
+        (expected == span).then(|| split_outer_punctuation(alt.text.as_str()).1)
     }
 
     pub(super) fn replace_word_range(&mut self, span: WordSpan, replacement: String) -> bool {
@@ -509,5 +553,20 @@ mod tests {
         assert!(document.replace_word_range(WordSpan::single(0, 0), "isn't".to_owned()));
         assert_eq!(document.disagreement_span(0, 1), None);
         assert!(!document.transcript.segments[0].words[1].needs_review());
+    }
+
+    #[test]
+    fn splits_and_reattaches_outer_punctuation_without_duplicating_user_marks() {
+        assert_eq!(split_outer_punctuation("birds."), ("", "birds", "."));
+        assert_eq!(split_outer_punctuation("-You"), ("-", "You", ""));
+        assert_eq!(split_outer_punctuation("\"don't!\""), ("\"", "don't", "!\""));
+        assert_eq!(split_outer_punctuation("測試。"), ("", "測試", "。"));
+        assert_eq!(split_outer_punctuation("..."), ("", "...", ""));
+
+        assert_eq!(apply_outer_punctuation("birds.", "brothers"), "brothers.");
+        assert_eq!(apply_outer_punctuation("birds.", "brothers?"), "brothers?");
+        assert_eq!(apply_outer_punctuation("-You", "We"), "-We");
+        assert_eq!(apply_outer_punctuation("\"don't!\"", "won't"), "\"won't!\"");
+        assert_eq!(apply_outer_punctuation("birds.", "."), ".");
     }
 }

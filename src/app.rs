@@ -2558,7 +2558,7 @@ impl Workspace {
         {
             word.span = disagreement;
         }
-        let Some(text) = document.range_text(word.span) else {
+        let Some(text) = document.editable_range_text(word.span) else {
             return;
         };
         self.word_input.update(cx, |input, cx| {
@@ -2607,8 +2607,8 @@ impl Workspace {
                 edit.span.end_column += 1;
             }
         }
-        let previous_original = document.range_text(previous_span);
-        let next_original = document.range_text(edit.span);
+        let previous_original = document.editable_range_text(previous_span);
+        let next_original = document.editable_range_text(edit.span);
         self.editing_word = Some(edit);
         self.error = None;
         let should_sync_text = previous_original
@@ -2646,17 +2646,18 @@ impl Workspace {
         if !self.can_edit_document() {
             return;
         };
-        if document.range_text(word.span).is_none() {
+        let Some(original_text) = document.range_text(word.span) else {
             self.editing_word = None;
             cx.notify();
             return;
-        }
-        let replacement = self.word_input.read(cx).text().trim().to_owned();
-        if replacement.is_empty() {
+        };
+        let trimmed = self.word_input.read(cx).text().trim().to_owned();
+        if trimmed.is_empty() {
             self.error = Some(Text::EmptyCorrection);
             cx.notify();
             return;
         }
+        let replacement = document::apply_outer_punctuation(&original_text, &trimmed);
         self.saving_document = true;
         self.word_input
             .update(cx, |input, _| input.set_read_only(true));

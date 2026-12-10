@@ -210,7 +210,7 @@ impl InteractiveWordText {
         let edit_range = editing.and_then(|edit| {
             let start = self.range_for_column(edit.span.start_column)?.start;
             let end = self.range_for_column(edit.span.end_column)?.end;
-            (start < end).then_some(start..end)
+            (start < end).then(|| core_byte_range(&self.text, start..end))
         });
         let mut highlights = Vec::new();
         if let Some(range) = edit_range {
@@ -235,7 +235,9 @@ impl InteractiveWordText {
             })
         });
         if !active_in_edit
-            && let Some(range) = active_column.and_then(|column| self.range_for_column(column))
+            && let Some(range) = active_column
+                .and_then(|column| self.range_for_column(column))
+                .map(|range| core_byte_range(&self.text, range))
         {
             highlights.push((
                 range,
@@ -251,7 +253,11 @@ impl InteractiveWordText {
         let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
-        let marks = self.marks;
+        let marks: Vec<(Range<usize>, usize)> = self
+            .marks
+            .into_iter()
+            .map(|(range, number)| (core_byte_range(&self.text, range), number))
+            .collect();
         let style = self.style;
         let target = WordTarget {
             document: self.document,
@@ -313,7 +319,7 @@ impl InteractiveWordText {
             .iter()
             .zip(words)
             .filter(|(_, word)| word.needs_review())
-            .map(|(range, _)| range.clone())
+            .map(|(range, _)| core_byte_range(&self.text, range.clone()))
             .collect()
     }
 }
@@ -372,7 +378,10 @@ impl WordTarget {
     }
 
     fn word_anchor(&self, column: usize, fallback: Point<Pixels>) -> Point<Pixels> {
-        let Some(range) = self.range_for_column(column) else {
+        let Some(range) = self
+            .range_for_column(column)
+            .map(|range| core_byte_range(self.text.as_ref(), range))
+        else {
             return fallback;
         };
         let Some(first) = first_visual_segment(&self.layout, self.text.as_ref(), range) else {
@@ -626,9 +635,27 @@ fn vocabulary_marks(
     .size_full()
 }
 
+fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let Some(slice) = text.get(range.clone()) else {
+        return range;
+    };
+    let (prefix, core, _) = crate::app::document::split_outer_punctuation(slice);
+    let start = range.start + prefix.len();
+    let end = start + core.len();
+    if start < end { start..end } else { range }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{trim_range_whitespace, wrapped_line_intervals};
+    use super::{core_byte_range, trim_range_whitespace, wrapped_line_intervals};
+
+    #[test]
+    fn core_byte_range_excludes_outer_punctuation_and_keeps_inner_marks() {
+        let text = "-You don't kill birds.";
+        assert_eq!(&text[core_byte_range(text, 0..4)], "You");
+        assert_eq!(&text[core_byte_range(text, 5..10)], "don't");
+        assert_eq!(&text[core_byte_range(text, 16..22)], "birds");
+    }
 
     #[test]
     fn trim_range_whitespace_excludes_leading_and_trailing_spaces() {
