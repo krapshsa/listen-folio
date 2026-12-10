@@ -498,15 +498,12 @@ pub(super) fn export_apkg(request: ExportRequest) -> Result<ExportSummary> {
             );
             continue;
         }
-        let lookups = entry
-            .load_vocabulary()
-            .with_context(|| format!("無法讀取「{}」的單字卡", entry.title()))?;
-        if lookups.is_empty() {
+        let (lookups, document) = entry
+            .load_document_and_vocabulary()
+            .with_context(|| format!("無法讀取「{}」的逐字稿與單字卡", entry.title()))?;
+        let Some(document) = document else {
             continue;
-        }
-        let document = entry
-            .load_document()
-            .with_context(|| format!("無法讀取「{}」的逐字稿", entry.title()))?;
+        };
         collector.collect(
             DocumentCardsSource {
                 document: &document,
@@ -1158,6 +1155,82 @@ mod tests {
         assert_ne!(
             word_models[word_mid.to_string()]["name"],
             cloze_models[cloze_mid.to_string()]["name"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_apkg_loads_history_entry_under_lock_and_rejects_empty_selection() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let audio = sandbox.path().join("sample.mp3");
+        fs::write(&audio, b"mp3")?;
+        let transcript = Transcript {
+            duration: Duration::from_secs(4),
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(4),
+                words: vec![
+                    Word {
+                        text: "Hello".into(),
+                        space_before: false,
+                        start: Duration::ZERO,
+                        end: Duration::from_secs(2),
+                        confidence: None,
+                        alternative: None,
+                    },
+                    Word {
+                        text: "world.".into(),
+                        space_before: true,
+                        start: Duration::from_secs(2),
+                        end: Duration::from_secs(4),
+                        confidence: None,
+                        alternative: None,
+                    },
+                ],
+            }],
+        };
+        let entry = crate::app::history::store(
+            sandbox.path(),
+            &crate::import::Source::Local {
+                path: audio.clone(),
+                title: None,
+            },
+            &crate::import::Audio::from_path(audio),
+            &transcript,
+        )?;
+        let lookup: Lookup = serde_json::from_value(serde_json::json!({
+            "row": 0,
+            "column": 1,
+            "text": "world"
+        }))?;
+        entry.update_vocabulary(std::iter::once(&lookup), None)?;
+
+        let out = sandbox.path().join("locked.apkg");
+        let summary = export_apkg(ExportRequest {
+            path: out.clone(),
+            replace_existing: true,
+            settings: AnkiSettings::default(),
+            language: DictionaryLanguage::TraditionalChinese,
+            loaded_indices: [None, None, None],
+            current: None,
+            history_entries: vec![entry],
+        })?;
+        assert_eq!(summary.card_count, 1);
+        assert!(out.is_file());
+
+        let empty_err = export_apkg(ExportRequest {
+            path: sandbox.path().join("empty.apkg"),
+            replace_existing: true,
+            settings: AnkiSettings::default(),
+            language: DictionaryLanguage::TraditionalChinese,
+            loaded_indices: [None, None, None],
+            current: None,
+            history_entries: Vec::new(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            empty_err.downcast_ref::<crate::i18n::Text>(),
+            Some(&crate::i18n::Text::AnkiNoCardsSelected)
         );
         Ok(())
     }

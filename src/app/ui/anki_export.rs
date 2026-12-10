@@ -6,6 +6,7 @@ use crate::{
     app::{
         Workspace,
         anki::{BatchTranscriptSummary, ExportSummary},
+        history::Entry,
     },
     i18n::Text,
 };
@@ -59,6 +60,16 @@ impl AnkiExportModal {
             .map(|item| item.entry.folder.clone())
             .collect();
         self.summaries = summaries;
+    }
+
+    pub(in crate::app) fn reconcile_stored_current(&mut self, entry: Entry, card_count: usize) {
+        reconcile_stored_summary(
+            &mut self.summaries,
+            &mut self.selected_folders,
+            &mut self.include_unsaved_current,
+            entry,
+            card_count,
+        );
     }
 
     pub(in crate::app) fn selected_batch_count(&self, unsaved_current_cards: usize) -> (usize, usize) {
@@ -860,4 +871,80 @@ fn batch_transcript_row(
                 .text_color(rgb(palette.muted))
                 .child(count_label),
         )
+}
+
+fn reconcile_stored_summary(
+    summaries: &mut Vec<BatchTranscriptSummary>,
+    selected_folders: &mut HashSet<PathBuf>,
+    include_unsaved_current: &mut bool,
+    entry: Entry,
+    card_count: usize,
+) {
+    let was_included = *include_unsaved_current;
+    *include_unsaved_current = false;
+    if card_count == 0 {
+        return;
+    }
+    if let Some(existing) = summaries
+        .iter_mut()
+        .find(|item| item.entry.folder == entry.folder)
+    {
+        existing.card_count = card_count;
+    } else {
+        summaries.insert(
+            0,
+            BatchTranscriptSummary {
+                entry: entry.clone(),
+                card_count,
+            },
+        );
+    }
+    if was_included {
+        selected_folders.insert(entry.folder);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconcile_stored_summary;
+    use crate::{
+        app::history,
+        import::{Audio, Source},
+    };
+    use listenfolio_transcription::transcript::Transcript;
+    use std::{collections::HashSet, time::Duration};
+
+    #[test]
+    fn reconcile_stored_summary_promotes_unsaved_current_without_duplicating() -> anyhow::Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let audio = sandbox.path().join("clip.mp3");
+        std::fs::write(&audio, b"mp3")?;
+        let entry = history::store(
+            sandbox.path(),
+            &Source::Local {
+                path: audio.clone(),
+                title: None,
+            },
+            &Audio::from_path(audio),
+            &Transcript {
+                duration: Duration::from_secs(2),
+                segments: Vec::new(),
+            },
+        )?;
+
+        let mut summaries = Vec::new();
+        let mut selected = HashSet::new();
+        let mut include_unsaved = true;
+
+        reconcile_stored_summary(&mut summaries, &mut selected, &mut include_unsaved, entry.clone(), 3);
+        assert!(!include_unsaved);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].card_count, 3);
+        assert!(selected.contains(&entry.folder));
+
+        reconcile_stored_summary(&mut summaries, &mut selected, &mut include_unsaved, entry.clone(), 4);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].card_count, 4);
+        Ok(())
+    }
 }

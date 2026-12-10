@@ -105,6 +105,17 @@ impl Entry {
         read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
     }
 
+    pub(super) fn load_document_and_vocabulary(&self) -> Result<(Vec<Lookup>, Option<Document>)> {
+        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let _lock = lock_history(root)?;
+        let lookups = self.load_vocabulary()?;
+        if lookups.is_empty() {
+            return Ok((lookups, None));
+        }
+        let document = self.load_document()?;
+        Ok((lookups, Some(document)))
+    }
+
     pub(super) fn save_edits(
         &self,
         transcript: &Transcript,
@@ -350,7 +361,12 @@ fn scan(root: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn store(root: &Path, source: &Source, audio: &Audio, transcript: &Transcript) -> Result<Entry> {
+pub(in crate::app) fn store(
+    root: &Path,
+    source: &Source,
+    audio: &Audio,
+    transcript: &Transcript,
+) -> Result<Entry> {
     fs::create_dir_all(root).context("無法建立逐字稿資料目錄")?;
     let folder = tempfile::Builder::new()
         .prefix("transcript-")

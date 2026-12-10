@@ -212,7 +212,7 @@ enum Message {
     EditStored(anyhow::Result<StoredEdit>),
     Exported(anyhow::Result<Option<SavedExport>>),
     AnkiBatchScanned(u64, Vec<anki::BatchTranscriptSummary>),
-    AnkiExported(anyhow::Result<Option<anki::ExportSummary>>),
+    AnkiExported(u64, anyhow::Result<Option<anki::ExportSummary>>),
     AppUpdateChecked(
         u64,
         UpdateCheckTrigger,
@@ -473,6 +473,7 @@ pub struct Workspace {
     anki_preview_dark: Option<bool>,
     anki_export_modal: Option<ui::AnkiExportModal>,
     anki_scan_request: u64,
+    anki_export_request: u64,
     dictionary_language: dictionary::DictionaryLanguage,
     dictionary_language_save_failed: bool,
     dictionary_packs: [dictionary::PackStatus; dictionary::DictionaryPack::ALL.len()],
@@ -795,6 +796,7 @@ impl Workspace {
             anki_preview_dark: None,
             anki_export_modal: None,
             anki_scan_request: 0,
+            anki_export_request: 0,
             dictionary_language,
             dictionary_language_save_failed: false,
             dictionary_packs: [dictionary::PackStatus::Checking;
@@ -980,6 +982,10 @@ impl Workspace {
             && !self.picker_open
             && !self.exporting
             && !self.saving_document
+            && !self
+                .anki_export_modal
+                .as_ref()
+                .is_some_and(|modal| modal.exporting)
     }
 
     fn can_import(&self) -> bool {
@@ -990,10 +996,6 @@ impl Workspace {
         self.can_switch_history()
             && self.opening_history.is_none()
             && !self.vocabulary_sync.in_flight
-            && !self
-                .anki_export_modal
-                .as_ref()
-                .is_some_and(|modal| modal.exporting)
             && !self
                 .models
                 .iter()
@@ -2278,6 +2280,9 @@ impl Workspace {
                             self.sync_activity_timer(cx);
                         }
                         self.save_vocabulary(cx);
+                        if let Some(modal) = &mut self.anki_export_modal {
+                            modal.reconcile_stored_current(entry.clone(), self.vocabulary.len());
+                        }
                         self.update_history(vec![entry]);
                     }
                     Err(error) => {
@@ -2333,11 +2338,18 @@ impl Workspace {
                 if request_id == self.anki_scan_request
                     && let Some(modal) = &mut self.anki_export_modal
                 {
+                    let was_included = modal.include_unsaved_current;
                     modal.apply_summaries(summaries);
+                    if let Some(active) = self.active_entry.clone() {
+                        modal.include_unsaved_current = was_included;
+                        modal.reconcile_stored_current(active, self.vocabulary.len());
+                    }
                 }
             }
-            Message::AnkiExported(result) => {
-                if let Some(modal) = &mut self.anki_export_modal {
+            Message::AnkiExported(request_id, result) => {
+                if request_id == self.anki_export_request
+                    && let Some(modal) = &mut self.anki_export_modal
+                {
                     modal.exporting = false;
                     match result {
                         Ok(Some(summary)) => {
@@ -2846,6 +2858,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .anki_export_modal
+            .as_ref()
+            .is_some_and(|modal| modal.exporting)
+        {
+            return;
+        }
         self.ensure_dictionaries_loaded(cx);
         let has_current = self.transcript.is_some() && !self.shows_import_page();
         let default_scope = if has_current && !self.vocabulary.is_empty() {
@@ -2950,11 +2969,11 @@ impl Workspace {
 
         let (export_current, history_entries, suggested_stem) = match scope {
             ui::AnkiExportScope::Current => {
-                let history_entries = self
-                    .active_entry
-                    .clone()
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                let history_entries = if current_snapshot.is_some() {
+                    self.active_entry.clone().into_iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 (current_snapshot, history_entries, self.document_title().to_owned())
             }
             ui::AnkiExportScope::Batch => {
@@ -2992,6 +3011,8 @@ impl Workspace {
             modal.completed = None;
         }
 
+        self.anki_export_request = self.anki_export_request.wrapping_add(1);
+        let export_request_id = self.anki_export_request;
         let filename = format!("{}.apkg", sanitize_filename(&suggested_stem));
         let directory = crate::app_dirs::downloads_dir()
             .filter(|path| path.is_dir())
@@ -3035,7 +3056,7 @@ impl Workspace {
                     .map(Some)
                 }
                 .await;
-                let _ = sender.try_send(Message::AnkiExported(result));
+                let _ = sender.try_send(Message::AnkiExported(export_request_id, result));
             })
             .detach();
         cx.notify();
