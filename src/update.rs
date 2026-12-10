@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -38,7 +39,9 @@ const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 600;
 const MAX_NOTES_LINES: usize = 8;
 const AUTO_CHECK_CONFIG: &str = "auto-update-check";
+const ACTIVE_PID_MARKER: &str = ".active-pid";
 const APPLY_UPDATE_FLAG: &str = "--apply-update";
+const MAX_UPDATE_REDIRECTS: usize = 5;
 const WAIT_PARENT_TIMEOUT_MS: u32 = 15_000;
 const FILE_RETRY_ATTEMPTS: usize = 20;
 const FILE_RETRY_DELAY: Duration = Duration::from_millis(150);
@@ -109,6 +112,7 @@ pub(crate) struct StagedUpdate {
     pub version: String,
     pub html_url: String,
     pub staged_dir: PathBuf,
+    pub file_hashes: [String; PACKAGE_FILES.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +196,7 @@ pub(crate) fn check_for_updates() -> std::result::Result<CheckOutcome, UpdateErr
             anyhow!("目前版本號格式無效：{CURRENT_VERSION}"),
         )
     })?;
-    let agent = mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12));
+    let agent = updater_http_agent(Duration::from_secs(8), Duration::from_secs(12));
     let Some(body) = fetch_latest_release_json(&agent)? else {
         log::info!(target: "更新", "GitHub 尚未發佈正式版本。");
         return Ok(CheckOutcome::UpToDate);
@@ -248,8 +252,9 @@ pub(crate) fn download_and_stage(
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     on_progress(UpdateProgress::Extracting);
 
-    futures_lite::future::block_on(extract_verified_package(archive, staging_dir.path()))
-        .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
+    let file_hashes =
+        futures_lite::future::block_on(extract_verified_package(archive, staging_dir.path()))
+            .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
 
     let staged_path = staging_dir.keep();
     log::info!(
@@ -262,6 +267,7 @@ pub(crate) fn download_and_stage(
         version: release.version.clone(),
         html_url: release.html_url.clone(),
         staged_dir: staged_path,
+        file_hashes,
     })
 }
 
@@ -278,11 +284,14 @@ fn prepare_staging_dir() -> std::result::Result<tempfile::TempDir, UpdateError> 
         .with_context(|| format!("無法建立 {}", updates_dir.display()))
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
 
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix("staged-")
         .tempdir_in(&updates_dir)
         .context("無法建立更新暫存目錄")
-        .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))
+        .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
+    write_active_pid_marker(dir.path())
+        .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
+    Ok(dir)
 }
 
 /// Spawns the staged `listenfolio.exe` in `--apply-update` mode so it waits for
@@ -291,6 +300,8 @@ pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), U
     let target_dir = app_dirs::executable_dir()
         .context("無法取得應用程式資料夾")
         .map_err(|err| UpdateError::new(UpdateFailure::ApplyFailed, err))?;
+    verify_staged_file_hashes(&staged.staged_dir, &staged.file_hashes)
+        .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
     let helper_exe = staged.staged_dir.join("listenfolio.exe");
     if !helper_exe.is_file() {
         return Err(UpdateError::new(
@@ -334,16 +345,25 @@ pub(crate) fn cleanup_stale_updates() {
     let Ok(updates_dir) = app_dirs::updates_dir() else {
         return;
     };
+    cleanup_stale_updates_in(&updates_dir, process_is_alive);
+}
+
+fn cleanup_stale_updates_in(updates_dir: &Path, is_pid_alive: impl Fn(u32) -> bool) {
     if !updates_dir.is_dir() {
         return;
     }
     for attempt in 0..6 {
-        let Ok(entries) = fs::read_dir(&updates_dir) else {
+        let Ok(entries) = fs::read_dir(updates_dir) else {
             return;
         };
         let mut remaining = false;
+        let mut skipped_active = false;
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_dir() && dir_owned_by_live_process(&path, &is_pid_alive) {
+                skipped_active = true;
+                continue;
+            }
             let removed = if path.is_dir() {
                 fs::remove_dir_all(&path)
             } else {
@@ -354,13 +374,31 @@ pub(crate) fn cleanup_stale_updates() {
             }
         }
         if !remaining {
-            let _ = fs::remove_dir(&updates_dir);
+            if !skipped_active {
+                let _ = fs::remove_dir(updates_dir);
+            }
             return;
         }
         if attempt < 5 {
             thread::sleep(Duration::from_millis(250));
         }
     }
+}
+
+fn write_active_pid_marker(dir: &Path) -> Result<()> {
+    let marker = dir.join(ACTIVE_PID_MARKER);
+    fs::write(&marker, std::process::id().to_string())
+        .with_context(|| format!("無法建立更新鎖定標記 {}", marker.display()))
+}
+
+fn dir_owned_by_live_process(dir: &Path, is_pid_alive: &impl Fn(u32) -> bool) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join(ACTIVE_PID_MARKER)) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    pid != 0 && is_pid_alive(pid)
 }
 
 /// Runs before GPUI initializes. Returns `Some(exit_code)` if invoked in
@@ -418,44 +456,45 @@ fn parse_updater_args(args: &[OsString]) -> Result<UpdaterArgs> {
 }
 
 fn execute_updater_mode(args: &UpdaterArgs) -> i32 {
-    if validate_updater_dirs(&args.target_dir, &args.staged_dir).is_err() {
+    let Ok((target_dir, staged_dir)) = validate_updater_dirs(&args.target_dir, &args.staged_dir)
+    else {
         return 1;
-    }
+    };
 
     if !wait_for_process_exit(args.pid, WAIT_PARENT_TIMEOUT_MS) {
         append_updater_log(
-            &args.target_dir,
-            "等候原 ListenFolio 程序結束逾時，已取消本次替換以避免雙重執行。",
+            &target_dir,
+            "等候原 ListenFolio 程序結束逾時或權限不足，已取消本次替換以避免雙重執行。",
         );
         return 1;
     }
     // Allow Windows image sections and antivirus scanners a brief moment to release locks.
     thread::sleep(Duration::from_millis(200));
 
-    let updates_dir = args.target_dir.join("data").join("updates");
+    let updates_dir = target_dir.join("data").join("updates");
     let backup_dir = updates_dir.join(format!("backup-{}", args.pid));
-    let exit_code = match apply_staged_files(&args.staged_dir, &args.target_dir, &backup_dir) {
+    let exit_code = match apply_staged_files(&staged_dir, &target_dir, &backup_dir) {
         Ok(()) => {
             append_updater_log(
-                &args.target_dir,
+                &target_dir,
                 "更新檔案替換完成，正在重新啟動 ListenFolio。",
             );
             0
         }
         Err(error) => {
             append_updater_log(
-                &args.target_dir,
+                &target_dir,
                 &format!("更新檔案替換失敗，已還原原版本：{error:#}"),
             );
             1
         }
     };
 
-    relaunch_app(&args.target_dir);
+    relaunch_app(&target_dir);
     exit_code
 }
 
-fn validate_updater_dirs(target_dir: &Path, staged_dir: &Path) -> Result<()> {
+fn validate_updater_dirs(target_dir: &Path, staged_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(target_dir.is_dir(), "目標資料夾不存在");
     ensure!(staged_dir.is_dir(), "暫存資料夾不存在");
     let updates_root = target_dir.join("data").join("updates");
@@ -463,19 +502,22 @@ fn validate_updater_dirs(target_dir: &Path, staged_dir: &Path) -> Result<()> {
     let canonical_staged = fs::canonicalize(staged_dir).context("無法解析更新暫存目錄")?;
     let canonical_target = fs::canonicalize(target_dir).context("無法解析目標目錄")?;
     ensure!(
-        canonical_staged != canonical_target && canonical_staged.starts_with(&canonical_updates),
+        canonical_staged != canonical_target
+            && canonical_staged != canonical_updates
+            && canonical_staged.starts_with(&canonical_updates),
         "暫存資料夾不在應用程式的更新目錄內"
     );
     for name in PACKAGE_FILES {
-        let path = staged_dir.join(name);
+        let path = canonical_staged.join(name);
         ensure!(path.is_file(), "暫存更新缺少必要檔案：{name}");
         verify_pe_header(&path).with_context(|| format!("暫存檔案標頭無效：{name}"))?;
     }
-    Ok(())
+    Ok((canonical_target, canonical_staged))
 }
 
 fn apply_staged_files(staged_dir: &Path, target_dir: &Path, backup_dir: &Path) -> Result<()> {
     fs::create_dir_all(backup_dir).context("無法建立還原備份資料夾")?;
+    let _ = write_active_pid_marker(backup_dir);
     let mut backed_up: Vec<&'static str> = Vec::with_capacity(PACKAGE_FILES.len());
     let mut copied: Vec<&'static str> = Vec::with_capacity(PACKAGE_FILES.len());
 
@@ -564,14 +606,15 @@ fn append_updater_log(target_dir: &Path, message: &str) {
 #[cfg(windows)]
 fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> bool {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
     // SAFETY: `OpenProcess` returns either NULL or a valid process handle owned by this function.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
-        return true;
+        // SAFETY: `GetLastError` reads the calling thread's last-error value.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
     }
     // SAFETY: `handle` is valid and waited on once before being closed immediately below.
     let status = unsafe {
@@ -587,6 +630,95 @@ fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    // SAFETY: `OpenProcess` returns NULL or a valid handle closed before returning.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `handle` is valid and `exit_code` points to writable stack storage.
+    unsafe {
+        let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        let _ = CloseHandle(handle);
+        ok && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(_pid: u32) -> bool {
+    false
+}
+
+fn updater_http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(concat!("ListenFolio/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
+        .redirects(0)
+        .build()
+}
+
+fn resolve_https_redirect(current: &str, location: &str) -> Result<String> {
+    let base = url::Url::parse(current).context("更新請求網址格式無效")?;
+    let next = base.join(location).context("更新重導向網址格式無效")?;
+    ensure!(
+        next.scheme() == "https" && next.username().is_empty() && next.password().is_none(),
+        "拒絕降級或無效的更新重導向目標"
+    );
+    Ok(next.into())
+}
+
+fn get_https_following_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    headers: &[(&str, &str)],
+) -> std::result::Result<ureq::Response, UpdateError> {
+    let mut current = initial_url.to_owned();
+    for _ in 0..=MAX_UPDATE_REDIRECTS {
+        let mut request = agent.get(&current);
+        for &(name, value) in headers {
+            request = request.set(name, value);
+        }
+        let response = request.call().map_err(|error| match error {
+            ureq::Error::Status(status @ (403 | 429), _) => UpdateError::new(
+                UpdateFailure::RateLimited,
+                anyhow!("GitHub 回傳速率限制狀態碼 {status}"),
+            ),
+            ureq::Error::Status(status, _) => UpdateError::new(
+                UpdateFailure::Generic,
+                anyhow!("GitHub 回傳狀態碼 {status}"),
+            ),
+            ureq::Error::Transport(transport) => UpdateError::new(
+                UpdateFailure::Network,
+                anyhow!("連線失敗：{transport}"),
+            ),
+        })?;
+        if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
+            let location = response
+                .header("location")
+                .context("更新伺服器重導向缺少 Location 標頭")
+                .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
+            current = resolve_https_redirect(&current, location)
+                .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
+            continue;
+        }
+        return Ok(response);
+    }
+    Err(UpdateError::new(
+        UpdateFailure::Network,
+        anyhow!("更新請求重導向次數過多"),
+    ))
+}
+
 fn ensure_dir_writable(dir: &Path) -> std::result::Result<(), UpdateError> {
     tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("無法寫入應用程式資料夾 {}", dir.display()))
@@ -597,32 +729,17 @@ fn ensure_dir_writable(dir: &Path) -> std::result::Result<(), UpdateError> {
 fn fetch_latest_release_json(
     agent: &ureq::Agent,
 ) -> std::result::Result<Option<String>, UpdateError> {
-    let response = match agent
-        .get(LATEST_RELEASE_API)
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-    {
+    let response = match get_https_following_redirects(
+        agent,
+        LATEST_RELEASE_API,
+        &[
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ],
+    ) {
         Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(ureq::Error::Status(status @ (403 | 429), _)) => {
-            return Err(UpdateError::new(
-                UpdateFailure::RateLimited,
-                anyhow!("GitHub Releases API 回傳狀態碼 {status}"),
-            ));
-        }
-        Err(ureq::Error::Status(status, _)) => {
-            return Err(UpdateError::new(
-                UpdateFailure::Generic,
-                anyhow!("GitHub Releases API 回傳狀態碼 {status}"),
-            ));
-        }
-        Err(ureq::Error::Transport(transport)) => {
-            return Err(UpdateError::new(
-                UpdateFailure::Network,
-                anyhow!("連線至 GitHub Releases API 失敗：{transport}"),
-            ));
-        }
+        Err(err) if err.detail.to_string().contains("狀態碼 404") => return Ok(None),
+        Err(err) => return Err(err),
     };
     let mut body = String::new();
     response
@@ -638,20 +755,7 @@ fn fetch_checksum_text(
     agent: &ureq::Agent,
     url: &str,
 ) -> std::result::Result<String, UpdateError> {
-    let response = agent.get(url).call().map_err(|error| match error {
-        ureq::Error::Status(403 | 429, _) => UpdateError::new(
-            UpdateFailure::RateLimited,
-            anyhow!("下載校驗檔時觸發 GitHub 速率限制"),
-        ),
-        ureq::Error::Transport(transport) => UpdateError::new(
-            UpdateFailure::Network,
-            anyhow!("下載校驗檔時連線失敗：{transport}"),
-        ),
-        other => UpdateError::new(
-            UpdateFailure::Integrity,
-            anyhow!("無法取得更新檔校驗資訊：{other}"),
-        ),
-    })?;
+    let response = get_https_following_redirects(agent, url, &[])?;
     let mut text = String::new();
     response
         .into_reader()
@@ -690,14 +794,14 @@ fn parse_release_check(
         .filter(|url| is_trusted_release_url(url, RELEASE_PAGE_PREFIX))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
 
-    let checksum_url = release
+    let checksum_asset = release
         .assets
         .iter()
         .find(|asset| {
             CHECKSUM_ASSET_NAMES.contains(&asset.name.as_str())
                 && is_trusted_release_url(&asset.browser_download_url, DOWNLOAD_URL_PREFIX)
         })
-        .map(|asset| asset.browser_download_url.clone());
+        .map(|asset| (asset.name.clone(), asset.browser_download_url.clone()));
 
     let asset = release
         .assets
@@ -712,7 +816,13 @@ fn parse_release_check(
         ));
     }
 
-    let sha256 = resolve_asset_sha256(&asset, checksum_url.as_deref(), fetch_checksum)?;
+    let sha256 = resolve_asset_sha256(
+        &asset,
+        checksum_asset
+            .as_ref()
+            .map(|(name, url)| (name.as_str(), url.as_str())),
+        fetch_checksum,
+    )?;
     let notes = release.body.as_deref().and_then(format_release_notes);
 
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
@@ -737,7 +847,7 @@ fn is_trusted_release_url(raw: &str, prefix: &str) -> bool {
 
 fn resolve_asset_sha256(
     asset: &GitHubAsset,
-    checksum_url: Option<&str>,
+    checksum_asset: Option<(&str, &str)>,
     fetch_checksum: impl FnOnce(&str) -> std::result::Result<String, UpdateError>,
 ) -> std::result::Result<String, UpdateError> {
     if let Some(digest) = asset
@@ -748,14 +858,15 @@ fn resolve_asset_sha256(
     {
         return Ok(digest.to_ascii_lowercase());
     }
-    let Some(url) = checksum_url else {
+    let Some((checksum_name, url)) = checksum_asset else {
         return Err(UpdateError::new(
             UpdateFailure::Integrity,
             anyhow!("GitHub Release 缺少 {WINDOWS_ASSET_NAME} 的 SHA-256 校驗值"),
         ));
     };
     let text = fetch_checksum(url)?;
-    parse_sha256_checksum(&text, WINDOWS_ASSET_NAME)
+    let allow_bare_hash = checksum_name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAMES[0]);
+    parse_sha256_checksum(&text, WINDOWS_ASSET_NAME, allow_bare_hash)
         .map(|sha| sha.to_ascii_lowercase())
         .ok_or_else(|| {
             UpdateError::new(
@@ -765,7 +876,11 @@ fn resolve_asset_sha256(
         })
 }
 
-fn parse_sha256_checksum<'a>(content: &'a str, target_name: &str) -> Option<&'a str> {
+fn parse_sha256_checksum<'a>(
+    content: &'a str,
+    target_name: &str,
+    allow_bare_hash: bool,
+) -> Option<&'a str> {
     let non_empty: Vec<&str> = content
         .lines()
         .map(str::trim)
@@ -787,7 +902,7 @@ fn parse_sha256_checksum<'a>(content: &'a str, target_name: &str) -> Option<&'a 
                     return Some(first);
                 }
             }
-            None if single_line => return Some(first),
+            None if single_line && allow_bare_hash => return Some(first),
             None => {}
         }
     }
@@ -856,7 +971,10 @@ struct ZipEntryMeta {
     declared_size: u64,
 }
 
-async fn extract_verified_package(archive: File, destination_dir: &Path) -> Result<()> {
+async fn extract_verified_package(
+    archive: File,
+    destination_dir: &Path,
+) -> Result<[String; PACKAGE_FILES.len()]> {
     let reader = AsyncBufReader::new(SyncFile(archive));
     let mut zip = ZipFileReader::new(reader)
         .await
@@ -880,24 +998,30 @@ async fn extract_verified_package(archive: File, destination_dir: &Path) -> Resu
         entries.len()
     );
 
-    let mut seen = [false; PACKAGE_FILES.len()];
+    let mut hashes: [Option<String>; PACKAGE_FILES.len()] = Default::default();
     for entry in entries {
-        validate_zip_entry(&entry, &mut seen)?;
+        let slot = validate_zip_entry(&entry, &hashes)?;
         let dest_path = destination_dir.join(&entry.name);
-        extract_single_entry(&mut zip, entry.index, &dest_path, MAX_ENTRY_BYTES)
+        let sha = extract_single_entry(&mut zip, entry.index, &dest_path, MAX_ENTRY_BYTES)
             .await
             .with_context(|| format!("解壓 {} 失敗", entry.name))?;
         verify_pe_header(&dest_path)
             .with_context(|| format!("{} 不是有效的 Windows 執行檔", entry.name))?;
+        hashes[slot] = Some(sha);
     }
 
-    for (index, &present) in seen.iter().enumerate() {
-        ensure!(present, "更新壓縮檔缺少必要檔案：{}", PACKAGE_FILES[index]);
+    let mut finalized: [String; PACKAGE_FILES.len()] = Default::default();
+    for (index, slot) in hashes.into_iter().enumerate() {
+        finalized[index] =
+            slot.with_context(|| format!("更新壓縮檔缺少必要檔案：{}", PACKAGE_FILES[index]))?;
     }
-    Ok(())
+    Ok(finalized)
 }
 
-fn validate_zip_entry(entry: &ZipEntryMeta, seen: &mut [bool; PACKAGE_FILES.len()]) -> Result<()> {
+fn validate_zip_entry(
+    entry: &ZipEntryMeta,
+    seen: &[Option<String>; PACKAGE_FILES.len()],
+) -> Result<usize> {
     ensure!(!entry.is_dir, "更新壓縮檔不應包含資料夾：{}", entry.name);
     ensure!(
         !entry.name.contains('/') && !entry.name.contains('\\') && !entry.name.contains(".."),
@@ -908,14 +1032,13 @@ fn validate_zip_entry(entry: &ZipEntryMeta, seen: &mut [bool; PACKAGE_FILES.len(
         .iter()
         .position(|&expected| expected == entry.name)
         .with_context(|| format!("更新壓縮檔包含未預期的檔案：{}", entry.name))?;
-    ensure!(!seen[slot], "更新壓縮檔包含重複項目：{}", entry.name);
-    seen[slot] = true;
+    ensure!(seen[slot].is_none(), "更新壓縮檔包含重複項目：{}", entry.name);
     ensure!(
         entry.declared_size > 2 && entry.declared_size <= MAX_ENTRY_BYTES,
         "更新壓縮檔項目大小異常：{}",
         entry.name
     );
-    Ok(())
+    Ok(slot)
 }
 
 async fn extract_single_entry(
@@ -923,13 +1046,14 @@ async fn extract_single_entry(
     entry_index: usize,
     destination: &Path,
     byte_limit: u64,
-) -> Result<()> {
+) -> Result<String> {
     let mut entry_reader = zip.reader_with_entry(entry_index).await?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
     let mut buffer = vec![0u8; 256 * 1024];
+    let mut hasher = Sha256::new();
     let mut total = 0u64;
     loop {
         let count = entry_reader.read(&mut buffer).await?;
@@ -940,10 +1064,29 @@ async fn extract_single_entry(
             .checked_add(count as u64)
             .context("解壓檔案大小超出上限")?;
         ensure!(total <= byte_limit, "解壓檔案大小超出上限");
+        hasher.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
     }
     ensure!(total > 2, "解壓檔案過小");
     output.sync_all()?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_staged_file_hashes(
+    staged_dir: &Path,
+    expected: &[String; PACKAGE_FILES.len()],
+) -> Result<()> {
+    for (name, expected_sha) in PACKAGE_FILES.iter().zip(expected.iter()) {
+        let path = staged_dir.join(name);
+        let file = File::open(&path)
+            .with_context(|| format!("找不到已解壓的更新檔案：{}", path.display()))?;
+        let actual_sha = mirror::sha256_reader(file)
+            .with_context(|| format!("讀取已解壓的更新檔案失敗：{}", path.display()))?;
+        ensure!(
+            actual_sha.eq_ignore_ascii_case(expected_sha),
+            "暫存更新檔案 {name} 的 SHA-256 驗證失敗"
+        );
+    }
     Ok(())
 }
 
@@ -1231,5 +1374,94 @@ mod tests {
         save_auto_check_to(dir.path(), true)?;
         assert!(load_auto_check_from(dir.path())?);
         Ok(())
+    }
+
+    #[test]
+    fn https_redirect_rejects_http_downgrade_and_allows_https_targets() {
+        assert!(
+            resolve_https_redirect(
+                "https://github.com/krapshsa/listen-folio/releases/download/v0.2.2/SHA256SUMS",
+                "http://evil.example/SHA256SUMS"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_https_redirect(
+                "https://github.com/a",
+                "https://user:pass@objects.githubusercontent.com/file"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_https_redirect(
+                "https://github.com/a",
+                "https://objects.githubusercontent.com/file"
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/file"
+        );
+    }
+
+    #[test]
+    fn parse_sha256_checksum_requires_filename_for_sha256sums_manifest() {
+        let sha = "a1b2c3d4".repeat(8);
+        assert_eq!(
+            parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, true),
+            Some(sha.as_str())
+        );
+        assert_eq!(
+            parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, false),
+            None
+        );
+        let named = format!("{sha}  {WINDOWS_ASSET_NAME}\n");
+        assert_eq!(
+            parse_sha256_checksum(&named, WINDOWS_ASSET_NAME, false),
+            Some(sha.as_str())
+        );
+    }
+
+    #[test]
+    fn validate_updater_dirs_rejects_updates_root_and_staged_hashes_detect_tampering() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let target = sandbox.path().join("app");
+        let updates = target.join("data").join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        for name in PACKAGE_FILES {
+            fs::write(updates.join(name), b"MZ-fake").unwrap();
+        }
+        assert!(validate_updater_dirs(&target, &updates).is_err());
+
+        let zip = build_zip(&[
+            ("listenfolio.exe", b"MZ-app"),
+            ("listenfolio-vulkan.exe", b"MZ-vk"),
+            ("msvcp140.dll", b"MZ-cpp"),
+            ("vcruntime140.dll", b"MZ-vc"),
+            ("vcruntime140_1.dll", b"MZ-vc1"),
+        ]);
+        let staged = updates.join("staged-hash");
+        fs::create_dir_all(&staged).unwrap();
+        let hashes =
+            futures_lite::future::block_on(extract_verified_package(zip, &staged)).unwrap();
+        verify_staged_file_hashes(&staged, &hashes).unwrap();
+
+        fs::write(staged.join("listenfolio.exe"), b"MZ-tampered").unwrap();
+        assert!(verify_staged_file_hashes(&staged, &hashes).is_err());
+    }
+
+    #[test]
+    fn cleanup_stale_updates_skips_active_pid_and_removes_stale_entries() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let updates = sandbox.path().join("updates");
+        let active = updates.join("staged-live");
+        let stale = updates.join("staged-dead");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(active.join(ACTIVE_PID_MARKER), "4242").unwrap();
+        fs::write(stale.join(ACTIVE_PID_MARKER), "9999").unwrap();
+
+        cleanup_stale_updates_in(&updates, |pid| pid == 4242);
+
+        assert!(active.is_dir());
+        assert!(!stale.exists());
     }
 }
