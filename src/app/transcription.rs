@@ -81,10 +81,15 @@ impl TranscriptionRequest {
                     }
                 }
                 Ok(_) => {}
+                Err(_) if self.control.cancelled() => return transcript,
                 Err(error) => {
                     log::warn!(target: "轉錄", "Parakeet 英文複檢失敗，保留 Whisper 主稿：{error:#}");
                 }
             }
+        }
+
+        if self.control.cancelled() {
+            return transcript;
         }
 
         if let Some(scorer) = &ngram {

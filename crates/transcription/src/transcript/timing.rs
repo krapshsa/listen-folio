@@ -13,6 +13,7 @@ pub(super) struct DtwToken {
 pub(super) fn dtw_intervals(
     text: &str,
     tokens: &[DtwToken],
+    chunk_offset: u64,
     earliest: u64,
     duration: u64,
 ) -> Option<Vec<TimedToken>> {
@@ -23,7 +24,7 @@ pub(super) fn dtw_intervals(
         start.filter(|start| *start >= previous && *start <= duration)
     })?;
     let last = tokens.last()?.start?;
-    if first >= duration || last < earliest || (first == 0 && last == 0) {
+    if first >= duration || last < earliest || (first == chunk_offset && last == chunk_offset) {
         return None;
     }
 
@@ -85,10 +86,16 @@ pub(super) fn boundary_time(
 }
 
 fn interpolate(offset: usize, left: usize, right: usize, start: u64, end: u64) -> u64 {
-    if left == right {
+    if right <= left || offset <= left {
         return start;
     }
-    start + (end - start) * (offset - left) as u64 / (right - left) as u64
+    if offset >= right {
+        return end;
+    }
+    let span = u128::from(end.saturating_sub(start));
+    let numerator = span * (offset - left) as u128;
+    let delta = (numerator / (right - left) as u128) as u64;
+    start.saturating_add(delta)
 }
 
 #[cfg(test)]
@@ -120,7 +127,7 @@ mod tests {
                 estimated_duration: 420,
             },
         ];
-        let tokens = dtw_intervals(text, &anchors, 6500, 20000).unwrap();
+        let tokens = dtw_intervals(text, &anchors, 0, 6500, 20000).unwrap();
         let words = super::super::split_words(text, &tokens, 6960, 14040, &[]);
         assert_eq!(words[0].end.as_millis(), 7380);
         assert_eq!(words[1].start.as_millis(), 13400);
@@ -143,8 +150,23 @@ mod tests {
                     estimated_duration: 80,
                 },
             ];
-            assert!(dtw_intervals("ab", &anchors, 0, 300).is_none());
+            assert!(dtw_intervals("ab", &anchors, 0, 0, 300).is_none());
         }
+
+        // All-zero raw DTW points on a non-zero VAD chunk arrive shifted by chunk_offset.
+        let shifted_zero = [
+            DtwToken {
+                bytes: 0..1,
+                start: Some(30_000),
+                estimated_duration: 80,
+            },
+            DtwToken {
+                bytes: 1..2,
+                start: Some(30_000),
+                estimated_duration: 80,
+            },
+        ];
+        assert!(dtw_intervals("ab", &shifted_zero, 30_000, 30_000, 40_000).is_none());
     }
 
     #[test]
@@ -209,5 +231,9 @@ mod tests {
         assert_eq!(boundary_time(0, false, 10, &[], 100, 1_100), 100);
         assert_eq!(boundary_time(5, false, 10, &[], 100, 1_100), 600);
         assert_eq!(boundary_time(10, true, 10, &[], 100, 1_100), 1_100);
+        let words = super::super::split_words("final word", &[], 5_000, 5_000, &[]);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "final");
+        assert_eq!(words[1].text, "word");
     }
 }

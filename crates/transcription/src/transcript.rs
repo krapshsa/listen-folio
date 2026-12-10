@@ -304,7 +304,12 @@ fn plan_audio_chunks(
 }
 
 impl ChunkDecoder<'_> {
-    fn build_params(&self, progress: &ProgressSlice<'_>) -> FullParams<'static, 'static> {
+    fn transcribe_chunk(
+        &mut self,
+        chunk_samples: &[f32],
+        offset_ms: u64,
+        progress: &ProgressSlice<'_>,
+    ) -> Result<()> {
         let strategy = match self.decoding {
             DecodingMode::Greedy => SamplingStrategy::Greedy { best_of: 1 },
             DecodingMode::BeamSearch { beam_size } => SamplingStrategy::BeamSearch {
@@ -328,23 +333,14 @@ impl ChunkDecoder<'_> {
         let abort_ptr = (self.control as *const TranscriptionControl)
             .cast_mut()
             .cast::<c_void>();
-        // The synchronous call below owns the callbacks, and both callbacks only touch atomics.
+        // SAFETY: `self.state.full` consumes `params` synchronously before `progress` or
+        // `self.control` can be dropped, and both callbacks only read/write atomics.
         unsafe {
             params.set_progress_callback(Some(progress_callback));
             params.set_progress_callback_user_data(progress_ptr);
             params.set_abort_callback(Some(abort_callback));
             params.set_abort_callback_user_data(abort_ptr);
         }
-        params
-    }
-
-    fn transcribe_chunk(
-        &mut self,
-        chunk_samples: &[f32],
-        offset_ms: u64,
-        progress: &ProgressSlice<'_>,
-    ) -> Result<()> {
-        let params = self.build_params(progress);
         ensure!(!self.control.cancelled(), "轉錄已停止");
         let result = self.state.full(params, chunk_samples);
         ensure!(!self.control.cancelled(), "轉錄已停止");
@@ -416,14 +412,13 @@ impl ChunkDecoder<'_> {
 
             // Whisper may split a Unicode character across multiple tokens.
             let words = match std::str::from_utf8(&bytes) {
-                Ok(text) => match dtw_intervals(text, &dtw, self.last_end, duration_ms) {
+                Ok(text) => match dtw_intervals(text, &dtw, offset, self.last_end, duration_ms) {
                     Some(aligned) => {
                         let aligned_start = aligned.first().map_or(start, |token| token.start);
                         let aligned_end = aligned.last().map_or(end, |token| token.end);
                         split_words(text, &aligned, aligned_start, aligned_end, &probabilities)
                     }
-                    None if end > start => split_words(text, &tokens, start, end, &probabilities),
-                    None => Vec::new(),
+                    None => split_words(text, &tokens, start, end, &probabilities),
                 },
                 Err(_) => split_words(&segment.to_str_lossy()?, &[], start, end, &[]),
             };
