@@ -28,18 +28,18 @@ pub(in crate::app) struct PackIndex {
 
 impl PackIndex {
     pub(super) fn load(pack: DictionaryPack) -> Result<Self> {
-        let dir = app_dirs::dictionaries_dir().context("無法取得字典資料夾路徑")?;
+        let dir = app_dirs::dictionaries_dir().context("Failed to locate dictionaries directory")?;
         Self::load_from_dir(pack, &dir)
     }
 
     pub(super) fn load_from_dir(pack: DictionaryPack, dir: &Path) -> Result<Self> {
-        ensure!(is_installed_in(pack, dir), "詞庫尚未安裝");
+        ensure!(is_installed_in(pack, dir), "Dictionary pack is not installed");
         let entries_blob = fs::read_to_string(data_path(pack, dir))
-            .with_context(|| format!("無法讀取 {} 詞庫檔", pack.id()))?;
+            .with_context(|| format!("Failed to read {} dictionary file", pack.id()))?;
         let rows = parse_tsv_spans(&entries_blob)?;
         let forms_blob = if pack.has_forms_file() {
             fs::read_to_string(forms_path(pack, dir))
-                .with_context(|| format!("無法讀取 {} 詞形表", pack.id()))?
+                .with_context(|| format!("Failed to read {} forms file", pack.id()))?
         } else {
             String::new()
         };
@@ -90,7 +90,7 @@ fn is_installed_in(pack: DictionaryPack, dir: &Path) -> bool {
 }
 
 pub(super) fn remove(pack: DictionaryPack) -> Result<()> {
-    let dir = app_dirs::dictionaries_dir().context("無法取得字典資料夾路徑")?;
+    let dir = app_dirs::dictionaries_dir().context("Failed to locate dictionaries directory")?;
     remove_from_dir(pack, &dir)
 }
 
@@ -109,7 +109,7 @@ pub(super) fn write_pack(
     entries: &BTreeMap<String, Vec<String>>,
     forms: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<()> {
-    let dir = app_dirs::dictionaries_dir().context("無法取得字典資料夾路徑")?;
+    let dir = app_dirs::dictionaries_dir().context("Failed to locate dictionaries directory")?;
     write_pack_to_dir(pack, &dir, entries, forms)
 }
 
@@ -119,8 +119,8 @@ pub(super) fn write_pack_to_dir(
     entries: &BTreeMap<String, Vec<String>>,
     forms: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("無法建立 {}", dir.display()))?;
-    ensure!(!entries.is_empty(), "詞庫索引為空");
+    fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    ensure!(!entries.is_empty(), "Dictionary index is empty");
 
     // Invalidate any previous marker before replacing files so partial writes never look ready.
     remove_if_exists(&meta_path(pack, dir))?;
@@ -130,18 +130,22 @@ pub(super) fn write_pack_to_dir(
         write_tsv_atomically(&forms_path(pack, dir), forms.unwrap_or(&empty))?;
     }
 
-    let mut meta = NamedTempFile::new_in(dir).context("無法建立詞庫版本暫存檔")?;
-    writeln!(meta, "{INDEX_VERSION}").context("無法寫入詞庫版本標記")?;
-    meta.as_file().sync_all().context("無法同步詞庫版本標記")?;
+    let mut meta =
+        NamedTempFile::new_in(dir).context("Failed to create temporary dictionary version file")?;
+    writeln!(meta, "{INDEX_VERSION}").context("Failed to write dictionary version marker")?;
+    meta.as_file()
+        .sync_all()
+        .context("Failed to sync dictionary version marker")?;
     meta.persist(meta_path(pack, dir))
         .map_err(|error| error.error)
-        .context("無法儲存詞庫版本標記")?;
+        .context("Failed to save dictionary version marker")?;
     Ok(())
 }
 
 fn write_tsv_atomically(path: &Path, rows: &BTreeMap<String, Vec<String>>) -> Result<()> {
-    let dir = path.parent().context("找不到目標資料夾")?;
-    let mut staging_file = NamedTempFile::new_in(dir).context("無法建立詞庫暫存檔")?;
+    let dir = path.parent().context("Destination directory not found")?;
+    let mut staging_file =
+        NamedTempFile::new_in(dir).context("Failed to create temporary dictionary file")?;
     {
         let mut writer = BufWriter::new(staging_file.as_file_mut());
         for (word, values) in rows {
@@ -160,18 +164,18 @@ fn write_tsv_atomically(path: &Path, rows: &BTreeMap<String, Vec<String>>) -> Re
     staging_file
         .as_file()
         .sync_all()
-        .context("無法同步詞庫索引檔")?;
+        .context("Failed to sync dictionary index file")?;
     staging_file
         .persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("無法儲存 {}", path.display()))?;
+        .with_context(|| format!("Failed to save {}", path.display()))?;
     Ok(())
 }
 
 fn parse_tsv_spans(data: &str) -> Result<Vec<RowSpan>> {
     ensure!(
         u32::try_from(data.len()).is_ok(),
-        "詞庫檔案過大，超出索引範圍"
+        "Dictionary file exceeds index size limit"
     );
     let mut rows = Vec::new();
     let mut offset = 0usize;
@@ -184,7 +188,7 @@ fn parse_tsv_spans(data: &str) -> Result<Vec<RowSpan>> {
         {
             let key = &line[..tab];
             if let Some(prev) = previous_key {
-                ensure!(prev <= key, "詞庫索引鍵值順序異常");
+                ensure!(prev <= key, "Dictionary index keys are out of order");
             }
             previous_key = Some(key);
             let key_start = offset as u32;
@@ -220,7 +224,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("無法刪除 {}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("Failed to remove {}", path.display())),
     }
 }
 

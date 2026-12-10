@@ -47,22 +47,22 @@ pub enum Preparation {
 impl Preparation {
     pub fn log_message(self) -> &'static str {
         match self {
-            Self::Downloading { .. } => "正在下載網址中的音訊。",
-            Self::ResolvingVideo => "正在解析影片資訊。",
+            Self::Downloading { .. } => "Downloading audio from URL.",
+            Self::ResolvingVideo => "Resolving video metadata.",
             Self::DownloadingMedia {
                 stream: RemoteStream::Video,
                 ..
-            } => "正在下載影片畫面。",
+            } => "Downloading video stream.",
             Self::DownloadingMedia {
                 stream: RemoteStream::Audio,
                 ..
-            } => "正在下載音訊軌。",
+            } => "Downloading audio track.",
             Self::DownloadingMedia {
                 stream: RemoteStream::Media,
                 ..
-            } => "正在下載影片。",
-            Self::MergingVideo => "正在合併影片與音訊。",
-            Self::Extracting { .. } => "正在擷取媒體檔案的音訊軌。",
+            } => "Downloading video.",
+            Self::MergingVideo => "Merging video and audio.",
+            Self::Extracting { .. } => "Extracting audio track from media file.",
         }
     }
 }
@@ -180,8 +180,8 @@ pub fn prepare(
             return Ok(audio);
         }
     };
-    ensure!(!control.cancelled(), "轉錄已停止");
-    match Format::from_path(path).context("僅支援 MP3、MP4 和 M4A")? {
+    ensure!(!control.cancelled(), "Transcription stopped");
+    match Format::from_path(path).context("Only MP3, MP4, and M4A are supported")? {
         Format::Mp3 => Ok(Audio {
             hints: source_hints,
             ..Audio::from_path(path.into())
@@ -191,7 +191,7 @@ pub fn prepare(
                 processed: Duration::ZERO,
                 total: None,
             });
-            let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
+            let directory = tempfile::tempdir().context("Failed to create temporary audio directory")?;
             let video = matches!(format, Format::Mp4).then(|| path.clone());
             let mut audio = extract_audio(
                 AudioInput {
@@ -223,7 +223,7 @@ fn prepare_remote_video(
     download: impl FnOnce(&Path) -> Result<remote::DownloadedMedia>,
 ) -> Result<Audio> {
     on_stage(Preparation::ResolvingVideo);
-    let directory = tempfile::tempdir().context("無法建立媒體暫存目錄")?;
+    let directory = tempfile::tempdir().context("Failed to create temporary media directory")?;
     let media = download(directory.path())?;
     on_stage(Preparation::Extracting {
         processed: Duration::ZERO,
@@ -312,7 +312,7 @@ fn extract_audio(
         if video.is_some() && details.contains("matches no streams") {
             write_silent_track(path, directory.path(), control)?;
         } else {
-            bail!("無法擷取音訊軌：{details}");
+            bail!("Failed to extract audio track: {details}");
         }
     }
     let hints = TranscriptionHints::from_metadata(&MediaMetadata {
@@ -374,7 +374,7 @@ fn downloaded_media_has_video(
     if details.contains("matches no streams") {
         return Ok(false);
     }
-    bail!("無法檢查媒體的影片軌：{details}")
+    bail!("Failed to inspect media video track: {details}")
 }
 
 fn write_silent_track(path: &Path, directory: &Path, control: &TranscriptionControl) -> Result<()> {
@@ -400,7 +400,7 @@ fn write_silent_track(path: &Path, directory: &Path, control: &TranscriptionCont
         "[select=a:f=mp3]audio.mp3|[select=v:f=null]-",
     ]);
     if !run_ffmpeg(&mut command, control, &mut output_log, |_| true)?.success() {
-        bail!("無法準備無音軌影片：{}", output_log.tail()?);
+        bail!("Failed to prepare video without audio track: {}", output_log.tail()?);
     }
     Ok(())
 }
@@ -415,7 +415,7 @@ fn run_ffmpeg(
         .stdout(output_log.writer()?)
         .stderr(output_log.writer()?)
         .spawn()
-        .context("無法啟動 FFmpeg")?;
+        .context("Failed to start FFmpeg")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     wait_for_audio_tool(&mut child, control, output_log, on_line)
 }
@@ -436,7 +436,7 @@ fn wait_for_audio_tool(
     on_line: impl FnMut(&str) -> bool,
 ) -> Result<ExitStatus> {
     crate::child_process::wait_with_log(child, output, || control.cancelled(), on_line)?
-        .context("轉錄已停止")
+        .context("Transcription stopped")
 }
 
 fn parse_ffmpeg_metadata(line: &str, key: &str) -> Option<String> {
@@ -550,7 +550,7 @@ pub fn pick_media(owner: usize, locale: crate::i18n::Locale) -> Result<Option<Pa
     // The owner came from GPUI, and all buffers remain valid while the modal picker runs.
     if unsafe { GetOpenFileNameW(&mut options) } == 0 {
         let error = unsafe { CommDlgExtendedError() };
-        ensure!(error == 0, "Windows 檔案選擇器錯誤 0x{error:X}");
+        ensure!(error == 0, "Windows file picker error 0x{error:X}");
         return Ok(None);
     }
     let end = file

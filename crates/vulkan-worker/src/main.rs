@@ -36,11 +36,12 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let gpu = select_best_gpu().context("找不到可用的 Vulkan GPU，請檢查顯示卡驅動程式")?;
+    let gpu = select_best_gpu()
+        .context("No usable Vulkan GPU found. Check your graphics driver.")?;
     if args.len() == 1 && args[0] == PROBE_ARGUMENT {
         // GGML supplies the device pointer and retains it for the process lifetime.
         let backend = unsafe { ggml_backend_dev_init(gpu.device, std::ptr::null()) };
-        ensure!(!backend.is_null(), "Vulkan GPU 初始化失敗");
+        ensure!(!backend.is_null(), "Failed to initialize Vulkan GPU");
         // The probe owns the backend instance it just created.
         unsafe { ggml_backend_free(backend) };
         println!("{WORKER_VERSION}");
@@ -72,7 +73,8 @@ fn run() -> Result<()> {
         },
     )?;
 
-    let mut writer = BufWriter::new(File::create(&job.output).context("無法建立逐字稿")?);
+    let mut writer =
+        BufWriter::new(File::create(&job.output).context("Failed to create transcript file")?);
     serde_json::to_writer(&mut writer, &transcript)?;
     writer.flush()?;
     Ok(())
@@ -80,14 +82,16 @@ fn run() -> Result<()> {
 
 fn parse_worker_job(args: &[std::ffi::OsString]) -> Result<WorkerJob> {
     let [flag, job_path] = args else {
-        anyhow::bail!("用法：listenfolio-vulkan {JOB_ARGUMENT} <工作 JSON>");
+        anyhow::bail!("Usage: listenfolio-vulkan {JOB_ARGUMENT} <job.json>");
     };
     ensure!(
         flag == JOB_ARGUMENT,
-        "用法：listenfolio-vulkan {JOB_ARGUMENT} <工作 JSON>"
+        "Usage: listenfolio-vulkan {JOB_ARGUMENT} <job.json>"
     );
-    let file = File::open(Path::new(job_path)).context("無法讀取 Vulkan 工作設定檔")?;
-    serde_json::from_reader(BufReader::new(file)).context("無法解析 Vulkan 工作設定檔")
+    let file =
+        File::open(Path::new(job_path)).context("Failed to read Vulkan worker job config")?;
+    serde_json::from_reader(BufReader::new(file))
+        .context("Failed to parse Vulkan worker job config")
 }
 
 fn select_best_gpu() -> Option<SelectedGpu> {

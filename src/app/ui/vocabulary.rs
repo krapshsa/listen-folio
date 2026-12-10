@@ -393,7 +393,7 @@ impl Workspace {
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.ink))
-                    .child(dict.badge),
+                    .child(dict.badge(self.locale)),
             )
             .child(
                 div()

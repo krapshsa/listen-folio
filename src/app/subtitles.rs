@@ -70,7 +70,7 @@ pub(super) fn save(
         ExportFormat::Txt => document.plain_text(),
         ExportFormat::Srt => srt(&document.transcript),
     };
-    let parent = path.parent().context("找不到儲存目錄")?;
+    let parent = path.parent().context("Missing destination directory")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(content.as_bytes())?;
     temporary.as_file().sync_all()?;
@@ -181,10 +181,10 @@ mod tests {
         assert!(!document.transcript.segments[0].words[0].needs_review());
         assert_eq!(document.transcript.active_word(start), Some((0, 0)));
 
-        std::fs::write(&path, "外部改動").unwrap();
+        std::fs::write(&path, "external edit").unwrap();
         document.replace_word_range(WordSpan::single(0, 0), "This".into());
         assert!(saved.rewrite_subtitle(&document).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部改動");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external edit");
         assert_eq!(document.plain_text(), "This\n");
     }
 }

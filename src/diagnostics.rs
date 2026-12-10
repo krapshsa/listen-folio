@@ -87,7 +87,11 @@ pub fn init() {
             session.file = Some(file);
             session.path = Some(path);
         }
-        Err(error) => write(Level::Error, "App", &format!("無法建立診斷記錄檔：{error}")),
+        Err(error) => write(
+            Level::Error,
+            "App",
+            &format!("Failed to create diagnostic log file: {error}"),
+        ),
     }
 
     if log::set_logger(&LOGGER).is_ok() {
@@ -178,7 +182,7 @@ impl Session {
                 self.push_entry(Entry {
                     level: Level::Error,
                     prefix: format!("{timestamp}  [ERROR]  App"),
-                    text: format!("無法繼續寫入診斷記錄檔：{error}"),
+                    text: format!("Failed to continue writing diagnostic log file: {error}"),
                 });
             }
             self.push_entry(Entry {
@@ -261,7 +265,7 @@ impl ChildLog {
             write(
                 Level::Warn,
                 self.source,
-                &format!("無法讀取工具輸出：{error}"),
+                &format!("Failed to read tool output: {error}"),
             );
         }
     }
@@ -330,8 +334,8 @@ mod tests {
             file: Some(file.reopen().unwrap()),
             path: Some(file.path().to_owned()),
         };
-        session.record(Level::Info, "App", "程式啟動");
-        session.record(Level::Warn, "Vulkan", "第一行\r\n第二行");
+        session.record(Level::Info, "App", "Application started");
+        session.record(Level::Warn, "Vulkan", "first line\r\nsecond line");
         let saved = fs::read_to_string(file.path()).unwrap();
         let expected: Vec<_> = session
             .entries
@@ -349,14 +353,14 @@ mod tests {
         let source = "diagnostics-test";
         let mut output = ChildLog::new(source, directory.path()).unwrap();
         let mut writer = output.writer().unwrap();
-        let message = "第一行\n最後一行".as_bytes();
+        let message = "—first line\nlast line".as_bytes();
 
         writer.write_all(&message[..2]).unwrap();
         output.poll();
         writer.write_all(&message[2..]).unwrap();
         output.poll();
         drop(writer);
-        assert_eq!(output.tail().unwrap(), "第一行\n最後一行");
+        assert_eq!(output.tail().unwrap(), "—first line\nlast line");
         drop(output);
 
         let lines: Vec<_> = (start..count())
@@ -364,7 +368,7 @@ mod tests {
             .filter(|entry| entry.prefix.ends_with(source))
             .map(|entry| entry.text)
             .collect();
-        assert_eq!(lines, ["第一行", "最後一行"]);
+        assert_eq!(lines, ["—first line", "last line"]);
     }
 
     #[test]
@@ -376,7 +380,7 @@ mod tests {
             path: None,
         };
         assert!(!session.record(Level::Info, "notifier-test", "   \r\n"));
-        assert!(session.record(Level::Info, "notifier-test", "第一筆記錄"));
+        assert!(session.record(Level::Info, "notifier-test", "first entry"));
         assert_eq!(session.revision, 1);
     }
 
@@ -384,12 +388,12 @@ mod tests {
     fn notifies_listener_while_registered_and_stops_when_cleared() {
         let (tx, rx) = async_channel::bounded(1);
         set_notifier(Some(tx));
-        write(Level::Info, "notifier-test", "第一筆記錄");
+        write(Level::Info, "notifier-test", "first entry");
         assert!(rx.try_recv().is_ok());
 
         set_notifier(None);
         while rx.try_recv().is_ok() {}
-        write(Level::Info, "notifier-test", "關閉後不再通知");
+        write(Level::Info, "notifier-test", "no notification after clearing");
         assert!(rx.try_recv().is_err());
     }
 

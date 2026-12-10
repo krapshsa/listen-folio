@@ -56,14 +56,14 @@ pub(super) fn has_update(tool: Tool, installed: &Path) -> Result<bool> {
         }
         Tool::QuickJs => {
             let body = fetch_github_json(&agent, QUICKJS_RELEASE_API)
-                .context("無法取得 QuickJS 最新版本資訊")?;
+                .context("Failed to fetch latest QuickJS release info")?;
             let (_, remote_sha) = parse_quickjs_release(&body)?;
             let local_sha = mirror::sha256_file(installed)?;
             Ok(!local_sha.eq_ignore_ascii_case(&remote_sha))
         }
         Tool::Ffmpeg => {
             let body = fetch_github_json(&agent, FFMPEG_RELEASE_API)
-                .context("無法取得 FFmpeg 最新版本資訊")?;
+                .context("Failed to fetch latest FFmpeg release info")?;
             let remote = parse_ffmpeg_release_version(&body)?;
             let Some(local) = super::ffmpeg_release_version(installed)? else {
                 return Ok(false);
@@ -76,13 +76,14 @@ pub(super) fn has_update(tool: Tool, installed: &Path) -> Result<bool> {
 pub(super) fn install(tool: Tool, mut progress: impl FnMut(ToolProgress)) -> Result<()> {
     ensure!(
         cfg!(target_arch = "x86_64"),
-        "此平台尚未支援自動下載 {}",
+        "Automatic download of {} is not supported on this platform",
         tool.label()
     );
     let tools_dir = app_dirs::tools_dir()?;
     fs::create_dir_all(&tools_dir)
-        .with_context(|| format!("無法建立 {}", tools_dir.display()))?;
-    let staging = tempfile::tempdir_in(&tools_dir).context("無法建立工具暫存目錄")?;
+        .with_context(|| format!("Failed to create {}", tools_dir.display()))?;
+    let staging =
+        tempfile::tempdir_in(&tools_dir).context("Failed to create temporary tools staging directory")?;
     let staged_exe = staging.path().join(tool.executable());
 
     match tool {
@@ -92,19 +93,19 @@ pub(super) fn install(tool: Tool, mut progress: impl FnMut(ToolProgress)) -> Res
     }
 
     tool.probe(&staged_exe)
-        .with_context(|| format!("下載的 {} 無法正常執行", tool.label()))?;
+        .with_context(|| format!("Downloaded {} failed verification", tool.label()))?;
 
     let target = tools_dir.join(tool.executable());
     fs::rename(&staged_exe, &target)
-        .with_context(|| format!("無法安裝至 {}", target.display()))?;
+        .with_context(|| format!("Failed to install to {}", target.display()))?;
     Ok(())
 }
 
 fn fetch_yt_dlp_sha256(agent: &ureq::Agent) -> Result<String> {
     let checksums = fetch_text_with(agent, &format!("{YT_DLP_BASE_URL}/SHA2-256SUMS"))
-        .context("無法取得 yt-dlp SHA-256 校驗資訊")?;
+        .context("Failed to fetch yt-dlp SHA-256 checksums")?;
     parse_sha256_for_file(&checksums, "yt-dlp.exe")
-        .context("SHA2-256SUMS 缺少 yt-dlp.exe 的校驗值")
+        .context("SHA2-256SUMS is missing checksum for yt-dlp.exe")
         .map(str::to_owned)
 }
 
@@ -112,37 +113,37 @@ fn download_yt_dlp(destination: &Path, progress: &mut impl FnMut(ToolProgress)) 
     let expected_sha = fetch_yt_dlp_sha256(&http_agent())?;
 
     let url = format!("{YT_DLP_BASE_URL}/yt-dlp.exe");
-    log::info!(target: "匯入檢查", "正在下載 yt-dlp：{url}");
+    log::info!(target: "Tools", "Downloading yt-dlp: {url}");
     download_binary(
         VerifiedBoundedDownload {
             url: &url,
             byte_limit: MAX_YT_DLP_BYTES,
             expected_sha256: &expected_sha,
-            log_target: "匯入檢查",
+            log_target: "Tools",
         },
         destination,
         progress,
     )
-    .context("下載 yt-dlp 失敗")
+    .context("Failed to download yt-dlp")
 }
 
 fn download_quickjs(destination: &Path, progress: &mut impl FnMut(ToolProgress)) -> Result<()> {
     let body = fetch_github_json(&http_agent(), QUICKJS_RELEASE_API)
-        .context("無法取得 QuickJS 最新版本資訊")?;
+        .context("Failed to fetch latest QuickJS release info")?;
     let (url, expected_sha) = parse_quickjs_release(&body)?;
 
-    log::info!(target: "匯入檢查", "正在下載 QuickJS：{url}");
+    log::info!(target: "Tools", "Downloading QuickJS: {url}");
     download_binary(
         VerifiedBoundedDownload {
             url: &url,
             byte_limit: MAX_QUICKJS_BYTES,
             expected_sha256: &expected_sha,
-            log_target: "匯入檢查",
+            log_target: "Tools",
         },
         destination,
         progress,
     )
-    .context("下載 QuickJS 失敗")
+    .context("Failed to download QuickJS")
 }
 
 fn download_binary(
@@ -150,11 +151,11 @@ fn download_binary(
     destination: &Path,
     progress: &mut impl FnMut(ToolProgress),
 ) -> Result<()> {
-    let mut output = File::create(destination).context("無法建立工具暫存檔")?;
+    let mut output = File::create(destination).context("Failed to create temporary tool file")?;
     mirror::download_verified_bounded(spec, &mut output, &mut |downloaded, total| {
         progress(ToolProgress::Downloading { downloaded, total });
     })?;
-    output.sync_all().context("無法寫入工具暫存檔")?;
+    output.sync_all().context("Failed to sync temporary tool file")?;
     progress(ToolProgress::Installing);
     Ok(())
 }
@@ -165,28 +166,29 @@ fn download_ffmpeg(
     progress: &mut impl FnMut(ToolProgress),
 ) -> Result<()> {
     let body = fetch_github_json(&http_agent(), FFMPEG_RELEASE_API)
-        .context("無法取得 FFmpeg 最新版本資訊")?;
+        .context("Failed to fetch latest FFmpeg release info")?;
     let (url, expected_sha) = parse_ffmpeg_release(&body)?;
 
-    log::info!(target: "匯入檢查", "正在下載 FFmpeg：{url}");
-    let mut archive = tempfile::tempfile_in(staging_dir).context("無法建立 FFmpeg 暫存壓縮檔")?;
+    log::info!(target: "Tools", "Downloading FFmpeg: {url}");
+    let mut archive =
+        tempfile::tempfile_in(staging_dir).context("Failed to create temporary FFmpeg archive")?;
     mirror::download_verified_bounded(
         VerifiedBoundedDownload {
             url: &url,
             byte_limit: MAX_FFMPEG_BYTES,
             expected_sha256: &expected_sha,
-            log_target: "匯入檢查",
+            log_target: "Tools",
         },
         &mut archive,
         &mut |downloaded, total| {
             progress(ToolProgress::Downloading { downloaded, total });
         },
     )
-    .context("下載 FFmpeg 失敗")?;
+    .context("Failed to download FFmpeg")?;
     archive.rewind()?;
 
     progress(ToolProgress::Installing);
-    extract_ffmpeg_binary(archive, destination).context("解壓縮 FFmpeg 失敗")
+    extract_ffmpeg_binary(archive, destination).context("Failed to extract FFmpeg")
 }
 
 fn http_agent() -> ureq::Agent {
@@ -256,7 +258,7 @@ fn extract_ffmpeg_binary(archive: File, destination: &Path) -> Result<()> {
     if let Some(error) = extract_error {
         return Err(error);
     }
-    ensure!(extracted, "FFmpeg 壓縮檔中找不到 bin/ffmpeg.exe");
+    ensure!(extracted, "bin/ffmpeg.exe not found in FFmpeg archive");
     Ok(())
 }
 
@@ -269,10 +271,10 @@ fn find_ffmpeg_archive_entry(archive: &Archive) -> Result<(usize, u64)> {
             (!entry.is_directory() && is_ffmpeg_archive_entry(entry.name()))
                 .then_some((index, entry.size()))
         })
-        .context("FFmpeg 壓縮檔中找不到 bin/ffmpeg.exe")?;
+        .context("bin/ffmpeg.exe not found in FFmpeg archive")?;
     ensure!(
         expected_size > 0 && expected_size <= MAX_FFMPEG_BYTES,
-        "FFmpeg 執行檔大小異常"
+        "Unexpected FFmpeg binary size"
     );
     let block_index = archive
         .stream_map
@@ -280,7 +282,7 @@ fn find_ffmpeg_archive_entry(archive: &Archive) -> Result<(usize, u64)> {
         .get(file_index)
         .copied()
         .flatten()
-        .context("FFmpeg 壓縮檔缺少 bin/ffmpeg.exe 資料區塊")?;
+        .context("FFmpeg archive is missing data block for bin/ffmpeg.exe")?;
     Ok((block_index, expected_size))
 }
 
@@ -294,7 +296,7 @@ fn write_extracted_ffmpeg(
         .create_new(true)
         .open(destination)?;
     let written = io::copy(&mut stream.take(expected_size + 1), &mut output)?;
-    ensure!(written == expected_size, "FFmpeg 解壓後大小不符");
+    ensure!(written == expected_size, "Extracted FFmpeg size mismatch");
     output.sync_all()?;
     Ok(())
 }
@@ -316,34 +318,34 @@ fn is_ffmpeg_archive_asset(name: &str) -> bool {
 
 fn parse_ffmpeg_release_version(json: &str) -> Result<String> {
     let release: GitHubRelease =
-        serde_json::from_str(json).context("FFmpeg 版本資訊 JSON 格式無效")?;
+        serde_json::from_str(json).context("Invalid FFmpeg release JSON")?;
     release
         .tag_name
         .as_deref()
         .and_then(parse_remote_release_version)
         .map(str::to_owned)
-        .context("FFmpeg 版本資訊格式無效")
+        .context("Invalid FFmpeg release version format")
 }
 
 fn parse_ffmpeg_release(json: &str) -> Result<(String, String)> {
     let release: GitHubRelease =
-        serde_json::from_str(json).context("FFmpeg 版本資訊 JSON 格式無效")?;
+        serde_json::from_str(json).context("Invalid FFmpeg release JSON")?;
     let asset = release
         .assets
         .into_iter()
         .find(|asset| is_ffmpeg_archive_asset(&asset.name))
-        .context("FFmpeg 最新版本缺少 Windows essentials 7z 封裝檔")?;
+        .context("Latest FFmpeg release is missing the Windows essentials 7z archive")?;
     verify_github_asset(asset, FFMPEG_DOWNLOAD_PREFIX, "FFmpeg")
 }
 
 fn parse_quickjs_release(json: &str) -> Result<(String, String)> {
     let release: GitHubRelease =
-        serde_json::from_str(json).context("QuickJS 版本資訊 JSON 格式無效")?;
+        serde_json::from_str(json).context("Invalid QuickJS release JSON")?;
     let asset = release
         .assets
         .into_iter()
         .find(|asset| asset.name == QUICKJS_ASSET_NAME)
-        .context("QuickJS 最新版本缺少 Windows x64 執行檔")?;
+        .context("Latest QuickJS release is missing the Windows x64 executable")?;
     verify_github_asset(asset, QUICKJS_DOWNLOAD_PREFIX, "QuickJS")
 }
 
@@ -354,14 +356,14 @@ fn verify_github_asset(
 ) -> Result<(String, String)> {
     ensure!(
         asset.browser_download_url.starts_with(download_prefix),
-        "{label} 下載網址不在預期的官方來源"
+        "{label} download URL is not from the expected official source"
     );
     let digest = asset
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
         .filter(|sha| is_sha256_hex(sha))
-        .with_context(|| format!("{label} 最新版本缺少有效的 SHA-256 校驗值"))?
+        .with_context(|| format!("Latest {label} release is missing a valid SHA-256 digest"))?
         .to_owned();
     Ok((asset.browser_download_url, digest))
 }

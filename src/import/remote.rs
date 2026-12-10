@@ -412,17 +412,17 @@ pub(super) fn download_mp3(
     control: &TranscriptionControl,
     on_stage: &impl Fn(Preparation),
 ) -> Result<Audio> {
-    ensure!(!control.cancelled(), "轉錄已停止");
-    let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
+    ensure!(!control.cancelled(), "Transcription stopped");
+    let directory = tempfile::tempdir().context("Failed to create temporary audio directory")?;
     let path = directory.path().join("audio.mp3");
     let response = crate::mirror::http_agent(Duration::from_secs(10), Duration::from_secs(10))
         .get(url.as_str())
         .set("Accept-Encoding", "identity")
         .call()
         .map_err(|error| match error {
-            ureq::Error::Status(status, _) => anyhow::anyhow!("MP3 伺服器回傳 HTTP {status}"),
+            ureq::Error::Status(status, _) => anyhow::anyhow!("MP3 server returned HTTP {status}"),
             ureq::Error::Transport(transport) => {
-                anyhow::anyhow!("無法連線下載 MP3（{:?}）", transport.kind())
+                anyhow::anyhow!("Failed to connect for MP3 download ({:?})", transport.kind())
             }
         })?;
     let compressed = response.header("Content-Encoding").is_some_and(|value| {
@@ -438,39 +438,42 @@ pub(super) fn download_mp3(
             .filter(|&bytes| bytes > 0)
     };
     if let Some(expected) = total {
-        ensure!(expected <= MAX_MP3_DOWNLOAD_BYTES, "MP3 檔案超出下載大小上限");
+        ensure!(
+            expected <= MAX_MP3_DOWNLOAD_BYTES,
+            "MP3 file exceeds download size limit"
+        );
     }
     on_stage(Preparation::Downloading {
         downloaded: 0,
         total,
     });
     let mut body = response.into_reader();
-    let mut file = File::create(&path).context("無法建立 MP3 暫存檔")?;
+    let mut file = File::create(&path).context("Failed to create temporary MP3 file")?;
     let mut buffer = [0; 64 * 1024];
     let mut downloaded = 0u64;
     let mut last_report = Instant::now();
     loop {
-        ensure!(!control.cancelled(), "轉錄已停止");
-        let bytes = body.read(&mut buffer).context("MP3 下載中斷")?;
+        ensure!(!control.cancelled(), "Transcription stopped");
+        let bytes = body.read(&mut buffer).context("MP3 download interrupted")?;
         if bytes == 0 {
             break;
         }
         downloaded = downloaded.saturating_add(bytes as u64);
         ensure!(
             downloaded <= MAX_MP3_DOWNLOAD_BYTES,
-            "MP3 檔案超出下載大小上限"
+            "MP3 file exceeds download size limit"
         );
         file.write_all(&buffer[..bytes])
-            .context("無法寫入 MP3 暫存檔")?;
+            .context("Failed to write temporary MP3 file")?;
         if last_report.elapsed() >= Duration::from_millis(120) {
             last_report = Instant::now();
             on_stage(Preparation::Downloading { downloaded, total });
         }
     }
     on_stage(Preparation::Downloading { downloaded, total });
-    ensure!(downloaded > 0, "MP3 網址回傳空檔案");
+    ensure!(downloaded > 0, "MP3 URL returned an empty file");
     if let Some(expected) = total {
-        ensure!(downloaded == expected, "MP3 下載不完整");
+        ensure!(downloaded == expected, "MP3 download incomplete");
     }
     Ok(Audio {
         path,
@@ -516,7 +519,7 @@ pub(super) fn download_youtube(
         platform: SourcePlatform::YouTube,
     };
     if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
-        bail!("無法下載 YouTube 媒體：{details}");
+        bail!("Failed to download YouTube media: {details}");
     }
     // Separate video and audio are merged to MKV, while the pre-muxed fallback is MP4.
     let (path, has_video) = find_downloaded_media(
@@ -528,7 +531,7 @@ pub(super) fn download_youtube(
             ("source.webm", false),
         ],
     )
-    .context("YouTube 未回傳支援的媒體格式")?;
+    .context("YouTube did not return a supported media format")?;
     let subtitles = load_downloaded_subtitles(directory, request.subtitle_lang);
     Ok(DownloadedMedia {
         path,
@@ -556,9 +559,9 @@ pub(super) fn download_x(
     };
     if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
         if let Some(reason) = classify_x_download_error(&details) {
-            return Err(anyhow::anyhow!("無法下載 X 媒體：{details}").context(reason));
+            return Err(anyhow::anyhow!("Failed to download X media: {details}").context(reason));
         }
-        bail!("無法下載 X 媒體：{details}");
+        bail!("Failed to download X media: {details}");
     }
     let (path, has_video) = find_downloaded_media(
         directory,
@@ -569,7 +572,9 @@ pub(super) fn download_x(
             ("source.m4a", false),
         ],
     )
-    .ok_or_else(|| anyhow::anyhow!("X 未回傳支援的媒體格式").context(Text::XNoVideo))?;
+    .ok_or_else(|| {
+        anyhow::anyhow!("X did not return a supported media format").context(Text::XNoVideo)
+    })?;
     let subtitles = load_downloaded_subtitles(directory, request.subtitle_lang);
     Ok(DownloadedMedia {
         path,
@@ -585,7 +590,7 @@ impl WebSource {
         control: &TranscriptionControl,
         on_stage: &impl Fn(Preparation),
     ) -> Result<DownloadedMedia> {
-        let selection = self.selection.as_ref().context("尚未選擇要匯入的媒體")?;
+        let selection = self.selection.as_ref().context("No media item selected for import")?;
         let request = YtDlpRequest {
             url: self.url.as_str(),
             format: "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b/ba/best*",
@@ -594,7 +599,7 @@ impl WebSource {
             platform: SourcePlatform::Web,
         };
         if let YtDlpOutcome::Failed(details) = run_yt_dlp(&request, directory, control, on_stage)? {
-            return Err(anyhow::anyhow!("無法下載網路媒體：{details}")
+            return Err(anyhow::anyhow!("Failed to download web media: {details}")
                 .context(classify_web_error(&details).unwrap_or(Text::MediaPreparationFailed)));
         }
         let path = directory.join("source.mkv");
@@ -614,9 +619,9 @@ impl WebSelection {
             return Ok(());
         };
         let raw = fs::read_to_string(directory.join(DOWNLOAD_ID_FILE))
-            .context("無法確認下載的媒體項目")?;
+            .context("Failed to verify downloaded media item")?;
         let id: Option<String> =
-            serde_json::from_str(raw.trim()).context("無法解析下載的媒體項目")?;
+            serde_json::from_str(raw.trim()).context("Failed to parse downloaded media item")?;
         ensure!(id.as_deref() == Some(expected.as_str()), Text::WebSelectionChanged);
         Ok(())
     }
@@ -628,10 +633,10 @@ fn run_yt_dlp(
     control: &TranscriptionControl,
     on_stage: &impl Fn(Preparation),
 ) -> Result<YtDlpOutcome> {
-    ensure!(!control.cancelled(), "轉錄已停止");
+    ensure!(!control.cancelled(), "Transcription stopped");
     let mut output_log = ChildLog::new("yt-dlp", directory)?;
     let mut command = build_yt_dlp_command(request, directory, &output_log)?;
-    let mut child = command.spawn().context("無法啟動 yt-dlp")?;
+    let mut child = command.spawn().context("Failed to start yt-dlp")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let status = wait_for_audio_tool(&mut child, control, &mut output_log, |line| {
         if let Some(stage) = parse_yt_dlp_progress(line) {
@@ -718,27 +723,27 @@ fn load_downloaded_subtitles(
         .collect();
     subtitle_files.sort();
     let Some(path) = subtitle_files.into_iter().next() else {
-        log::warn!(target: "匯入", "未下載到語系 {lang} 的來源字幕，將直接使用 Whisper 辨識。");
+        log::warn!(target: "Import", "Source subtitles for language {lang} were not downloaded; falling back to Whisper.");
         return None;
     };
     let mut bytes = Vec::new();
     let read_result = File::open(&path)
         .and_then(|file| file.take(MAX_SUBTITLE_FILE_BYTES + 1).read_to_end(&mut bytes));
     if let Err(error) = read_result {
-        log::warn!(target: "匯入", "無法讀取來源字幕檔：{error}");
+        log::warn!(target: "Import", "Failed to read source subtitle file: {error}");
         return None;
     }
     if bytes.len() as u64 > MAX_SUBTITLE_FILE_BYTES {
-        log::warn!(target: "匯入", "來源字幕檔超出大小上限，將直接使用 Whisper 辨識。");
+        log::warn!(target: "Import", "Source subtitle file exceeds size limit; falling back to Whisper.");
         return None;
     }
     let content = String::from_utf8_lossy(&bytes);
     let cues = parse_subtitles(&content);
     if cues.is_empty() {
-        log::warn!(target: "匯入", "來源字幕檔（{lang}）沒有可用文字，將直接使用 Whisper 辨識。");
+        log::warn!(target: "Import", "Source subtitle file ({lang}) contains no usable text; falling back to Whisper.");
         return None;
     }
-    log::info!(target: "匯入", "已下載來源字幕（{lang}，共 {} 句）。", cues.len());
+    log::info!(target: "Import", "Downloaded source subtitles ({lang}, {} cues).", cues.len());
     Some(cues)
 }
 

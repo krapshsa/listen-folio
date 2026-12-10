@@ -122,15 +122,15 @@ impl Tool {
             .and_then(|path| path.map(|path| self.probe(&path)).transpose())
         {
             Ok(Some(details)) => {
-                log::info!(target: "匯入檢查", "{label} 已就緒：{details}");
+                log::info!(target: "Tools", "{label} ready: {details}");
                 ToolStatus::Ready
             }
             Ok(None) => {
-                log::info!(target: "匯入檢查", "工具目錄未找到 {label}。");
+                log::info!(target: "Tools", "{label} not found in tools directory.");
                 ToolStatus::Missing
             }
             Err(error) => {
-                log::warn!(target: "匯入檢查", "{label} 無法使用：{error:#}");
+                log::warn!(target: "Tools", "{label} unusable: {error:#}");
                 ToolStatus::Unusable
             }
         }
@@ -142,21 +142,21 @@ impl Tool {
             Ok(Some(path)) => path,
             Ok(None) => return false,
             Err(error) => {
-                log::warn!(target: "匯入檢查", "無法定位 {label} 以檢查更新：{error}");
+                log::warn!(target: "Tools", "Failed to locate {label} for update check: {error}");
                 return false;
             }
         };
         match download::has_update(self, &path) {
             Ok(true) => {
-                log::info!(target: "匯入檢查", "{label} 有可更新的版本。");
+                log::info!(target: "Tools", "Update available for {label}.");
                 true
             }
             Ok(false) => {
-                log::info!(target: "匯入檢查", "{label} 已是最新版本。");
+                log::info!(target: "Tools", "{label} is up to date.");
                 false
             }
             Err(error) => {
-                log::warn!(target: "匯入檢查", "檢查 {label} 更新失敗：{error:#}");
+                log::warn!(target: "Tools", "Failed to check updates for {label}: {error:#}");
                 false
             }
         }
@@ -211,9 +211,9 @@ fn probe_ffmpeg(path: &Path) -> Result<String> {
         output
             .lines()
             .any(|line| line.starts_with("Encoder libmp3lame [")),
-        "FFmpeg 缺少 libmp3lame 編碼器"
+        "FFmpeg is missing the libmp3lame encoder"
     );
-    Ok("支援 libmp3lame".into())
+    Ok("libmp3lame supported".into())
 }
 
 fn probe_yt_dlp(path: &Path) -> Result<String> {
@@ -234,16 +234,16 @@ fn probe_yt_dlp(path: &Path) -> Result<String> {
             })
         })
         .map(str::to_owned)
-        .context("yt-dlp 未回傳版本資訊")
+        .context("yt-dlp did not return a version")
 }
 
 fn probe_quickjs(path: &Path) -> Result<String> {
     let output = probe_output(Tool::command_at(path)?.args(["-e", "print('ok')"]))?;
     ensure!(
         output.lines().any(|line| line.trim() == "ok"),
-        "QuickJS 未回傳預期輸出"
+        "QuickJS did not return expected output"
     );
-    Ok("可正常執行 JavaScript".into())
+    Ok("JavaScript execution ok".into())
 }
 
 fn probe_output(command: &mut Command) -> Result<String> {
@@ -252,7 +252,7 @@ fn probe_output(command: &mut Command) -> Result<String> {
         .stdout(output.try_clone()?)
         .stderr(output.try_clone()?)
         .spawn()
-        .context("無法啟動檢查指令")?;
+        .context("Failed to start probe command")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let started = Instant::now();
     let status = loop {
@@ -265,11 +265,11 @@ fn probe_output(command: &mut Command) -> Result<String> {
                 let _ = child.kill();
                 let _ = child.wait();
                 outcome?;
-                bail!("檢查指令逾時");
+                bail!("Probe command timed out");
             }
         }
     };
-    ensure!(status.success(), "檢查指令執行失敗（{status}）");
+    ensure!(status.success(), "Probe command failed ({status})");
     output.rewind()?;
     let mut bytes = Vec::new();
     output.take(64 * 1024).read_to_end(&mut bytes)?;

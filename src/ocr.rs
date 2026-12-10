@@ -44,7 +44,7 @@ fn extract_video_text_with(
     duration: Duration,
     control: &TranscriptionControl,
 ) -> Result<Vec<String>> {
-    ensure!(!control.cancelled(), "轉錄已停止");
+    ensure!(!control.cancelled(), "Transcription cancelled");
     let _winrt = WinRtGuard::init()?;
     let engine = create_ocr_engine()?;
 
@@ -53,14 +53,22 @@ fn extract_video_text_with(
         "fps=1/{interval:.2},scale={FRAME_WIDTH}:{FRAME_HEIGHT}:force_original_aspect_ratio=decrease,pad={FRAME_WIDTH}:{FRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     );
 
-    let workspace = tempfile::tempdir().context("無法建立 OCR 暫存目錄")?;
+    let workspace = tempfile::tempdir().context("Failed to create OCR temporary directory")?;
     let logs = ChildLog::new("OCR", workspace.path())?;
     configure_ffmpeg_ocr_command(&mut command, video, &filter)?;
     command.stdout(Stdio::piped()).stderr(logs.writer()?);
 
-    let mut child = ChildGuard(command.spawn().context("無法啟動 FFmpeg 擷取影片畫面")?);
+    let mut child = ChildGuard(
+        command
+            .spawn()
+            .context("Failed to start FFmpeg for video frame extraction")?,
+    );
     let _job = child_process::bind_child_to_parent(&mut child.0)?;
-    let mut stdout = child.0.stdout.take().context("無法讀取 FFmpeg 畫面輸出")?;
+    let mut stdout = child
+        .0
+        .stdout
+        .take()
+        .context("Failed to capture FFmpeg frame output")?;
 
     let mut frame = vec![0u8; FRAME_BYTES];
     let mut lines = Vec::new();
@@ -73,7 +81,7 @@ fn extract_video_text_with(
                 match recognize_bgra_frame(&engine, &frame) {
                     Ok(recognized) => lines.extend(recognized),
                     Err(error) => {
-                        log::debug!(target: "OCR", "單一影格辨識略過：{error:#}");
+                        log::debug!(target: "OCR", "Skipped frame OCR: {error:#}");
                     }
                 }
             }
@@ -87,7 +95,7 @@ fn extract_video_text_with(
 }
 
 fn configure_ffmpeg_ocr_command(command: &mut Command, video: &Path, filter: &str) -> Result<()> {
-    let absolute_video = std::path::absolute(video).context("無法解析影片路徑")?;
+    let absolute_video = std::path::absolute(video).context("Failed to resolve video path")?;
     command.args([
         "-nostdin",
         "-hide_banner",
@@ -152,26 +160,27 @@ fn create_ocr_engine() -> Result<OcrEngine> {
     {
         return Ok(engine);
     }
-    OcrEngine::TryCreateFromUserProfileLanguages().context("系統未安裝可用的 Windows OCR 語言包")
+    OcrEngine::TryCreateFromUserProfileLanguages()
+        .context("No compatible Windows OCR language pack installed")
 }
 
 fn recognize_bgra_frame(engine: &OcrEngine, bgra: &[u8]) -> Result<Vec<String>> {
-    let writer = DataWriter::new().context("無法建立 OCR 緩衝區")?;
-    writer.WriteBytes(bgra).context("無法寫入畫面資料")?;
-    let buffer = writer.DetachBuffer().context("無法取得畫面緩衝區")?;
+    let writer = DataWriter::new().context("Failed to create OCR buffer")?;
+    writer.WriteBytes(bgra).context("Failed to write frame data")?;
+    let buffer = writer.DetachBuffer().context("Failed to detach frame buffer")?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         FRAME_WIDTH as i32,
         FRAME_HEIGHT as i32,
     )
-    .context("無法建立 OCR 點陣圖")?;
+    .context("Failed to create OCR bitmap")?;
     let result = engine
         .RecognizeAsync(&bitmap)
-        .context("無法啟動 Windows OCR")?
+        .context("Failed to start Windows OCR")?
         .get()
-        .context("Windows OCR 辨識失敗")?;
-    let ocr_lines = result.Lines().context("無法讀取 OCR 文字行")?;
+        .context("Windows OCR recognition failed")?;
+    let ocr_lines = result.Lines().context("Failed to read OCR text lines")?;
     let mut out = Vec::with_capacity(ocr_lines.Size().unwrap_or(0) as usize);
     for line in ocr_lines {
         let text = line.Text()?.to_string();
@@ -190,7 +199,7 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
             Ok(0) => return Ok(false),
             Ok(count) => offset += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("讀取影片影格失敗"),
+            Err(error) => return Err(error).context("Failed to read video frame"),
         }
     }
     Ok(true)
@@ -214,7 +223,7 @@ impl WinRtGuard {
                 uninit: false,
                 _not_send_sync: PhantomData,
             }),
-            Err(error) => Err(error).context("無法初始化 Windows Runtime"),
+            Err(error) => Err(error).context("Failed to initialize Windows Runtime"),
         }
     }
 }

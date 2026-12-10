@@ -33,8 +33,8 @@ impl TranscriptionRequest {
         {
             Some(cues) => {
                 log::info!(
-                    target: "轉錄",
-                    "已將來源字幕對齊至語音單字時間軸（{} 句）。",
+                    target: "Transcription",
+                    "Aligned source subtitles to speech word timestamps ({} cues).",
                     cues.len()
                 );
                 import::subtitles::align_with_transcript(cues, &transcript)
@@ -62,7 +62,10 @@ impl TranscriptionRequest {
             && is_english
         {
             let _ = sender.try_send(Message::AuditStarted);
-            log::info!(target: "轉錄", "偵測為英文內容，啟動 Parakeet 聲學複檢。");
+            log::info!(
+                target: "Transcription",
+                "Detected English audio; starting Parakeet acoustic audit."
+            );
             match parakeet::transcribe(paths, &self.audio.path, &self.control, || {}) {
                 Ok(secondary) if !self.control.cancelled() => {
                     let report = transcript::fuse_secondary(
@@ -73,8 +76,8 @@ impl TranscriptionRequest {
                     );
                     if !report.auto_resolved.is_empty() || report.alternatives_marked > 0 {
                         log::info!(
-                            target: "轉錄",
-                            "Parakeet 英文複檢完成：自動修補 {} 處、標記 {} 處分歧詞。",
+                            target: "Transcription",
+                            "Parakeet English audit completed: auto-resolved {} items, marked {} disagreements.",
                             report.auto_resolved.len(),
                             report.alternatives_marked
                         );
@@ -83,7 +86,10 @@ impl TranscriptionRequest {
                 Ok(_) => {}
                 Err(_) if self.control.cancelled() => return transcript,
                 Err(error) => {
-                    log::warn!(target: "轉錄", "Parakeet 英文複檢失敗，保留 Whisper 主稿：{error:#}");
+                    log::warn!(
+                        target: "Transcription",
+                        "Parakeet English audit failed; keeping Whisper transcript: {error:#}"
+                    );
                 }
             }
         }
@@ -102,9 +108,9 @@ impl TranscriptionRequest {
                     .collect();
                 log::info!(
                     target: "N-gram",
-                    "已依英文 3-gram 語境修正 {} 處混淆音單字（{}）。",
+                    "Refined {} confusable words using English 3-gram context ({}).",
                     ngram_changes.len(),
-                    preview.join("、")
+                    preview.join(", ")
                 );
             }
         }
@@ -123,10 +129,10 @@ impl TranscriptionRequest {
                 })
                 .collect();
             log::info!(
-                target: "轉錄",
-                "已自動修正 {} 處專有名詞或短語（{}）。",
+                target: "Transcription",
+                "Auto-corrected {} proper nouns or phrases ({}).",
                 report.changes.len(),
-                preview.join("、")
+                preview.join(", ")
             );
         }
         transcript
@@ -150,15 +156,15 @@ impl TranscriptionRequest {
                     let preview: Vec<&str> = added.iter().take(6).map(String::as_str).collect();
                     log::info!(
                         target: "OCR",
-                        "從影片畫面擷取到 {} 個新關鍵詞（{}）。",
+                        "Extracted {} new keywords from video frames ({}).",
                         added.len(),
-                        preview.join("、")
+                        preview.join(", ")
                     );
                 }
             }
             Ok(_) => {}
             Err(error) => {
-                log::warn!(target: "OCR", "影片畫面 OCR 略過：{error:#}");
+                log::warn!(target: "OCR", "Skipped video frame OCR: {error:#}");
             }
         }
     }

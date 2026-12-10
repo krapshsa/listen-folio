@@ -86,7 +86,7 @@ impl Workspace {
         button(
             palette,
             "new-task",
-            format!("＋  {}", self.locale.text(Text::NewTranscript)),
+            format!("+  {}", self.locale.text(Text::NewTranscript)),
             false,
         )
         .w_full()

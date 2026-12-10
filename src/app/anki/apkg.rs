@@ -35,9 +35,10 @@ pub(super) fn write_apkg(
         .collect::<std::collections::BTreeSet<_>>()
         .len();
 
-    let db_temp = tempfile::NamedTempFile::new().context("無法建立 Anki 暫存資料庫")?;
+    let db_temp =
+        tempfile::NamedTempFile::new().context("Failed to create temporary Anki database")?;
     build_sqlite_collection(db_temp.path(), settings, &deck_ids, cards)?;
-    let db_bytes = fs::read(db_temp.path()).context("無法讀取 Anki 暫存資料庫")?;
+    let db_bytes = fs::read(db_temp.path()).context("Failed to read temporary Anki database")?;
 
     let archive_bytes = package_zip(&db_bytes)?;
     write_atomic(destination, &archive_bytes, replace_existing)?;
@@ -52,7 +53,7 @@ fn build_sqlite_collection(
 ) -> Result<()> {
     let now_secs = unix_seconds();
     let now_millis = now_secs * 1000;
-    let mut conn = Connection::open(db_path).context("無法開啟 SQLite 資料庫")?;
+    let mut conn = Connection::open(db_path).context("Failed to open SQLite database")?;
     create_schema(&conn)?;
 
     let (front, back, css) = render_templates(settings);
@@ -192,7 +193,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX ix_notes_csum ON notes (csum);
         ",
     )
-    .context("無法建立 Anki 資料表結構")
+    .context("Failed to create Anki database schema")
 }
 
 fn collect_deck_ids(cards: &[ExportCard]) -> BTreeMap<String, i64> {
@@ -302,7 +303,7 @@ fn build_models_json(
 
     let mut map = Map::new();
     map.insert(model_id.to_string(), model);
-    serde_json::to_string(&map).context("無法序列化 Anki 卡片模型")
+    serde_json::to_string(&map).context("Failed to serialize Anki card model")
 }
 
 fn build_decks_json(now_secs: i64, deck_ids: &BTreeMap<String, i64>) -> Result<String> {
@@ -313,7 +314,7 @@ fn build_decks_json(now_secs: i64, deck_ids: &BTreeMap<String, i64>) -> Result<S
             map.insert(id.to_string(), deck_entry(id, name, now_secs));
         }
     }
-    serde_json::to_string(&map).context("無法序列化 Anki 牌組設定")
+    serde_json::to_string(&map).context("Failed to serialize Anki deck configuration")
 }
 
 fn deck_entry(id: i64, name: &str, now_secs: i64) -> Value {
@@ -351,7 +352,7 @@ fn build_conf_json(model_id: i64) -> Result<String> {
         "sortBackwards": false,
         "addToCur": true
     }))
-    .context("無法序列化 Anki 集合設定")
+    .context("Failed to serialize Anki collection configuration")
 }
 
 fn build_dconf_json(now_secs: i64) -> Result<String> {
@@ -390,7 +391,7 @@ fn build_dconf_json(now_secs: i64) -> Result<String> {
             }
         }
     }))
-    .context("無法序列化 Anki 牌組選項")
+    .context("Failed to serialize Anki deck options")
 }
 
 fn format_note_fields(card: &ExportCard, settings: &AnkiSettings) -> String {
@@ -512,13 +513,16 @@ fn package_zip(collection_db: &[u8]) -> Result<Vec<u8>> {
         writer
             .write_entry_whole(db_entry, collection_db)
             .await
-            .context("無法壓縮 Anki 資料庫")?;
+            .context("Failed to compress Anki database")?;
         let media_entry = ZipEntryBuilder::new("media".into(), Compression::Deflate);
         writer
             .write_entry_whole(media_entry, b"{}")
             .await
-            .context("無法寫入 Anki 媒體索引")?;
-        let bytes = writer.close().await.context("無法封裝 .apkg 檔案")?;
+            .context("Failed to write Anki media index")?;
+        let bytes = writer
+            .close()
+            .await
+            .context("Failed to finalize .apkg archive")?;
         Ok(bytes)
     })
 }
@@ -529,7 +533,7 @@ fn write_atomic(path: &Path, bytes: &[u8], replace_existing: bool) -> Result<()>
     } else {
         crate::app_dirs::write_atomic_noclobber(path, bytes)
     };
-    result.with_context(|| format!("無法儲存 {}", path.display()))
+    result.with_context(|| format!("Failed to save {}", path.display()))
 }
 
 fn unix_seconds() -> i64 {

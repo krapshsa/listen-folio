@@ -16,7 +16,7 @@ pub use playback::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, 
 pub(crate) const WHISPER_RATE: usize = 16_000;
 
 fn open(path: &Path) -> Result<Decoder<BufReader<File>>> {
-    let file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
     let length = file.metadata()?.len();
     Decoder::builder()
         .with_data(BufReader::new(file))
@@ -24,7 +24,7 @@ fn open(path: &Path) -> Result<Decoder<BufReader<File>>> {
         .with_hint("mp3")
         .with_gapless(true)
         .build()
-        .context("無法解碼 MP3")
+        .context("Failed to decode MP3")
 }
 
 pub fn duration(path: &Path) -> Result<Option<Duration>> {
@@ -35,7 +35,7 @@ pub(crate) fn read_for_whisper(path: &Path, cancelled: impl Fn() -> bool) -> Res
     let mut decoder = open(path)?;
     let channels = usize::from(decoder.channels());
     let rate = decoder.sample_rate() as usize;
-    ensure!(channels > 0 && rate > 0, "MP3 的取樣格式無效");
+    ensure!(channels > 0 && rate > 0, "Invalid MP3 sample format");
 
     let mut frames = 0usize;
     let mono = std::iter::from_fn(|| {
@@ -53,8 +53,8 @@ pub(crate) fn read_for_whisper(path: &Path, cancelled: impl Fn() -> bool) -> Res
     } else {
         resample(mono, rate)?
     };
-    ensure!(!cancelled(), "轉錄已停止");
-    ensure!(!samples.is_empty(), "MP3 沒有可用音訊");
+    ensure!(!cancelled(), "Transcription stopped");
+    ensure!(!samples.is_empty(), "MP3 contains no usable audio");
     Ok(samples)
 }
 
@@ -64,22 +64,22 @@ pub fn write_pcm16_wav(
     cancelled: impl Fn() -> bool,
 ) -> Result<Duration> {
     let samples = read_for_whisper(input, &cancelled)?;
-    ensure!(!cancelled(), "轉錄已停止");
+    ensure!(!cancelled(), "Transcription stopped");
     let duration = Duration::from_secs_f64(samples.len() as f64 / WHISPER_RATE as f64);
-    let file =
-        File::create(output).with_context(|| format!("無法建立音訊暫存檔 {}", output.display()))?;
+    let file = File::create(output)
+        .with_context(|| format!("Failed to create temporary audio file {}", output.display()))?;
     let mut writer = BufWriter::new(file);
     write_pcm16_wav_samples(&mut writer, &samples)?;
-    writer.flush().context("無法寫入音訊暫存檔")?;
+    writer.flush().context("Failed to write temporary audio file")?;
     Ok(duration)
 }
 
 fn write_pcm16_wav_samples(writer: &mut impl Write, samples: &[f32]) -> Result<()> {
     let data_bytes = u32::try_from(samples.len().saturating_mul(2))
-        .context("音訊長度超過 WAV 格式上限")?;
+        .context("Audio length exceeds WAV format limit")?;
     let riff_size = data_bytes
         .checked_add(36)
-        .context("音訊長度超過 WAV 格式上限")?;
+        .context("Audio length exceeds WAV format limit")?;
     let sample_rate = WHISPER_RATE as u32;
     let byte_rate = sample_rate * 2;
 

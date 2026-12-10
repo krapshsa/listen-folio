@@ -61,9 +61,10 @@ pub(super) fn install(
     pack: DictionaryPack,
     mut progress: impl FnMut(PackProgress),
 ) -> Result<()> {
-    let dir = app_dirs::dictionaries_dir().context("無法取得字典資料夾路徑")?;
-    fs::create_dir_all(&dir).with_context(|| format!("無法建立 {}", dir.display()))?;
-    let staging = tempfile::tempdir_in(&dir).context("無法建立詞庫暫存資料夾")?;
+    let dir = app_dirs::dictionaries_dir().context("Failed to locate dictionaries directory")?;
+    fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    let staging =
+        tempfile::tempdir_in(&dir).context("Failed to create temporary dictionary staging directory")?;
 
     match pack {
         DictionaryPack::WordNet => install_wordnet(staging.path(), &mut progress),
@@ -73,14 +74,15 @@ pub(super) fn install(
 }
 
 fn install_wordnet(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
-    log::info!(target: "字典", "正在下載 Open English WordNet：{WORDNET_URL}");
-    let mut archive = tempfile::tempfile_in(staging).context("無法建立 WordNet 暫存壓縮檔")?;
+    log::info!(target: "Dictionary", "Downloading Open English WordNet: {WORDNET_URL}");
+    let mut archive =
+        tempfile::tempfile_in(staging).context("Failed to create temporary WordNet archive file")?;
     mirror::download_verified_file(
         VerifiedDownload {
             url: WORDNET_URL,
             expected_len: WORDNET_BYTES,
             expected_sha256: WORDNET_SHA256,
-            log_target: "字典",
+            log_target: "Dictionary",
         },
         &mut archive,
         &mut |downloaded| {
@@ -90,18 +92,19 @@ fn install_wordnet(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> R
             });
         },
     )
-    .context("下載 Open English WordNet 失敗")?;
+    .context("Failed to download Open English WordNet")?;
     archive.rewind()?;
 
     progress(PackProgress::Indexing);
     let indexed = futures_lite::future::block_on(index_wordnet_zip(archive))
-        .context("解析 Open English WordNet 失敗")?;
+        .context("Failed to parse Open English WordNet")?;
     store::write_pack(DictionaryPack::WordNet, &indexed.entries, Some(&indexed.forms))
 }
 
 fn install_ecdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
-    log::info!(target: "字典", "正在下載 ECDICT：{ECDICT_URL}");
-    let mut csv_file = tempfile::tempfile_in(staging).context("無法建立 ECDICT 暫存檔")?;
+    log::info!(target: "Dictionary", "Downloading ECDICT: {ECDICT_URL}");
+    let mut csv_file =
+        tempfile::tempfile_in(staging).context("Failed to create temporary ECDICT file")?;
     // ECDICT CSV is served gzipped; pass known decompressed length for accurate progress.
     mirror::download_stream(
         StreamDownload {
@@ -114,17 +117,19 @@ fn install_ecdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Re
         &mut csv_file,
         &mut |downloaded, total| progress(PackProgress::Downloading { downloaded, total }),
     )
-    .context("下載 ECDICT 失敗")?;
+    .context("Failed to download ECDICT")?;
     csv_file.rewind()?;
 
     progress(PackProgress::Indexing);
-    let indexed = parse_ecdict_csv(BufReader::new(csv_file)).context("解析 ECDICT 失敗")?;
+    let indexed =
+        parse_ecdict_csv(BufReader::new(csv_file)).context("Failed to parse ECDICT")?;
     store::write_pack(DictionaryPack::Ecdict, &indexed.entries, Some(&indexed.forms))
 }
 
 fn install_ejdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Result<()> {
-    log::info!(target: "字典", "正在下載 EJDict-hand：{EJDICT_URL}");
-    let mut archive = tempfile::tempfile_in(staging).context("無法建立 EJDict 暫存壓縮檔")?;
+    log::info!(target: "Dictionary", "Downloading EJDict-hand: {EJDICT_URL}");
+    let mut archive =
+        tempfile::tempfile_in(staging).context("Failed to create temporary EJDict archive file")?;
     mirror::download_stream(
         StreamDownload {
             url: EJDICT_URL,
@@ -136,12 +141,12 @@ fn install_ejdict(staging: &Path, progress: &mut impl FnMut(PackProgress)) -> Re
         &mut archive,
         &mut |downloaded, total| progress(PackProgress::Downloading { downloaded, total }),
     )
-    .context("下載 EJDict-hand 失敗")?;
+    .context("Failed to download EJDict-hand")?;
     archive.rewind()?;
 
     progress(PackProgress::Indexing);
     let entries = futures_lite::future::block_on(index_ejdict_zip(archive))
-        .context("解析 EJDict-hand 失敗")?;
+        .context("Failed to parse EJDict-hand")?;
     store::write_pack(DictionaryPack::Ejdict, &entries, None)
 }
 
@@ -231,7 +236,7 @@ async fn index_wordnet_zip(archive: File) -> Result<IndexedPack> {
     let zip_entries = collect_wordnet_zip_entries(&zip);
     ensure!(
         !zip_entries.synsets.is_empty() && !zip_entries.entries.is_empty(),
-        "壓縮檔中找不到 WordNet JSON 檔案"
+        "WordNet JSON files not found in archive"
     );
 
     let mut builder = WordNetBuilder::default();
@@ -302,7 +307,7 @@ fn parse_ecdict_csv(reader: impl BufRead) -> Result<IndexedPack> {
     let mut fields = Vec::with_capacity(13);
 
     for (line_index, line) in reader.lines().enumerate() {
-        let line = line.context("讀取 ECDICT CSV 失敗")?;
+        let line = line.context("Failed to read ECDICT CSV")?;
         if line_index == 0 && line.starts_with("word,") {
             continue;
         }
@@ -322,7 +327,7 @@ fn parse_ecdict_csv(reader: impl BufRead) -> Result<IndexedPack> {
             parse_ecdict_exchange(&word, exchange, &mut forms);
         }
     }
-    ensure!(!entries.is_empty(), "ECDICT 解析後未找到有效詞條");
+    ensure!(!entries.is_empty(), "No valid entries found in ECDICT");
     Ok(IndexedPack { entries, forms })
 }
 
@@ -419,7 +424,10 @@ async fn index_ejdict_zip(archive: File) -> Result<BTreeMap<String, Vec<String>>
             Some((name.to_owned(), index, entry.uncompressed_size()))
         })
         .collect();
-    ensure!(txt_entries.len() == 26, "EJDict 壓縮檔缺少詞庫文字檔");
+    ensure!(
+        txt_entries.len() == 26,
+        "EJDict archive is missing dictionary text files"
+    );
     txt_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hash = Sha256::new();
@@ -429,16 +437,16 @@ async fn index_ejdict_zip(archive: File) -> Result<BTreeMap<String, Vec<String>>
         hash.update(name.as_bytes());
         hash.update(b"\n");
         hash.update(&bytes);
-        let text = String::from_utf8(bytes).context("EJDict 檔案編碼非 UTF-8")?;
+        let text = String::from_utf8(bytes).context("EJDict file is not valid UTF-8")?;
         parse_ejdict_text(&text, &mut entries);
     }
 
     let digest = format!("{:x}", hash.finalize());
     ensure!(
         digest.eq_ignore_ascii_case(EJDICT_CONTENT_SHA256),
-        "EJDict-hand 內容 SHA-256 校驗失敗"
+        "EJDict-hand content SHA-256 verification failed"
     );
-    ensure!(!entries.is_empty(), "EJDict-hand 解析後未找到有效詞條");
+    ensure!(!entries.is_empty(), "No valid entries found in EJDict-hand");
     Ok(entries)
 }
 
@@ -480,12 +488,15 @@ async fn read_zip_entry(
 ) -> Result<Vec<u8>> {
     ensure!(
         uncompressed_size <= max_bytes,
-        "壓縮檔內容超出預期大小上限"
+        "Archive entry exceeds maximum allowed size"
     );
     let mut bytes = Vec::with_capacity(uncompressed_size as usize);
     let stream = zip.reader_without_entry(index).await?;
     stream.take(max_bytes + 1).read_to_end(&mut bytes).await?;
-    ensure!(bytes.len() as u64 <= max_bytes, "解壓內容超出預期大小上限");
+    ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "Extracted entry exceeds maximum allowed size"
+    );
     Ok(bytes)
 }
 

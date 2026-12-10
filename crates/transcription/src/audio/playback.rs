@@ -17,8 +17,8 @@ pub struct Player {
 
 impl Player {
     pub fn new(path: &Path) -> Result<Self> {
-        let mut stream =
-            OutputStreamBuilder::open_default_stream().context("無法開啟音訊輸出裝置")?;
+        let mut stream = OutputStreamBuilder::open_default_stream()
+            .context("Failed to open audio output device")?;
         stream.log_on_drop(false);
         let mut player = Self {
             sink: Sink::connect_new(stream.mixer()),
@@ -36,7 +36,7 @@ impl Player {
         if !start.is_zero() {
             source
                 .try_seek(start)
-                .map_err(|error| anyhow!("無法跳轉到指定時間：{error}"))?;
+                .map_err(|error| anyhow!("Failed to seek to target position: {error}"))?;
         }
         let control = Arc::new(StretchControl::new(self.speed, source.sample_rate()));
         let stretched = TimeStretch::new(source, Arc::clone(&control));

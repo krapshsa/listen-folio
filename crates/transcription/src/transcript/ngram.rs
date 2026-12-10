@@ -98,7 +98,7 @@ pub fn compile_arpa(mut reader: impl BufRead, output: &Path) -> Result<()> {
     if vocab_map.is_empty() {
         finalize_vocab(&mut raw_unigrams)?;
     }
-    ensure!(!raw_unigrams.is_empty(), "ARPA 檔案缺少 1-grams 資料");
+    ensure!(!raw_unigrams.is_empty(), "ARPA file is missing 1-grams data");
 
     bigrams.sort_unstable();
     bigrams.dedup_by_key(|entry| *entry >> BIGRAM_KEY_SHIFT);
@@ -153,7 +153,7 @@ fn finalize_vocab(unigrams: &mut Vec<(String, f32, f32)>) -> Result<HashMap<Stri
     unigrams.dedup_by(|a, b| a.0 == b.0);
     ensure!(
         unigrams.len() <= MAX_VOCAB_SIZE,
-        "ARPA 詞彙量 {} 超出 17-bit 上限",
+        "ARPA vocabulary size {} exceeds 17-bit limit",
         unigrams.len()
     );
     let mut map = HashMap::with_capacity(unigrams.len());
@@ -233,12 +233,12 @@ fn write_binary_index(
     trigrams: &[u64],
 ) -> Result<()> {
     let vocab_bytes_len: usize = unigrams.iter().map(|(word, _, _)| word.len() + 1).sum();
-    let vocab_byte_len = u32::try_from(vocab_bytes_len).context("詞彙表體積過大")?;
-    let vocab_count = u32::try_from(unigrams.len()).context("詞彙數量超出上限")?;
-    let bigram_count = u32::try_from(bigrams.len()).context("2-gram 數量超出上限")?;
-    let trigram_count = u32::try_from(trigrams.len()).context("3-gram 數量超出上限")?;
+    let vocab_byte_len = u32::try_from(vocab_bytes_len).context("Vocabulary table is too large")?;
+    let vocab_count = u32::try_from(unigrams.len()).context("Vocabulary count exceeds limit")?;
+    let bigram_count = u32::try_from(bigrams.len()).context("2-gram count exceeds limit")?;
+    let trigram_count = u32::try_from(trigrams.len()).context("3-gram count exceeds limit")?;
     let mut writer = BufWriter::new(
-        File::create(output).with_context(|| format!("無法建立 {}", output.display()))?,
+        File::create(output).with_context(|| format!("Failed to create {}", output.display()))?,
     );
     writer.write_all(&MAGIC)?;
     writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
@@ -273,15 +273,21 @@ struct IndexHeader {
 
 fn parse_header(header: &[u8; HEADER_BYTES as usize]) -> Result<IndexHeader> {
     if header[0..4] != MAGIC {
-        bail!("N-gram 索引檔頭格式無效");
+        bail!("Invalid N-gram index header");
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    ensure!(version == FORMAT_VERSION, "不支援的 N-gram 索引版本：{version}");
+    ensure!(
+        version == FORMAT_VERSION,
+        "Unsupported N-gram index version: {version}"
+    );
     let vocab_count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     let bigram_count = u64::from(u32::from_le_bytes(header[12..16].try_into().unwrap()));
     let trigram_count = u64::from(u32::from_le_bytes(header[16..20].try_into().unwrap()));
     let vocab_byte_len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
-    ensure!(vocab_count > 0 && vocab_count <= MAX_VOCAB_SIZE, "N-gram 詞彙數量異常");
+    ensure!(
+        vocab_count > 0 && vocab_count <= MAX_VOCAB_SIZE,
+        "Invalid N-gram vocabulary count"
+    );
     Ok(IndexHeader {
         vocab_count,
         bigram_count,
@@ -292,7 +298,8 @@ fn parse_header(header: &[u8; HEADER_BYTES as usize]) -> Result<IndexHeader> {
 
 impl NgramScorer {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+        let mut file =
+            File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
         let file_len = file.metadata()?.len();
         let mut raw_header = [0u8; HEADER_BYTES as usize];
         file.read_exact(&mut raw_header)?;
@@ -300,22 +307,22 @@ impl NgramScorer {
 
         let unigram_bytes = (header.vocab_count as u64)
             .checked_mul(4)
-            .context("N-gram 索引標頭長度溢位")?;
+            .context("N-gram index header length overflow")?;
         let bigram_offset = HEADER_BYTES
             .checked_add(header.vocab_byte_len as u64)
             .and_then(|offset| offset.checked_add(unigram_bytes))
-            .context("N-gram 索引標頭長度溢位")?;
+            .context("N-gram index header length overflow")?;
         let trigram_offset = header
             .bigram_count
             .checked_mul(8)
             .and_then(|bytes| bigram_offset.checked_add(bytes))
-            .context("N-gram 索引標頭長度溢位")?;
+            .context("N-gram index header length overflow")?;
         let expected_len = header
             .trigram_count
             .checked_mul(8)
             .and_then(|bytes| trigram_offset.checked_add(bytes))
-            .context("N-gram 索引標頭長度溢位")?;
-        ensure!(file_len == expected_len, "N-gram 索引檔案大小不符");
+            .context("N-gram index header length overflow")?;
+        ensure!(file_len == expected_len, "N-gram index file size mismatch");
 
         let mut vocab_bytes = vec![0u8; header.vocab_byte_len];
         file.read_exact(&mut vocab_bytes)?;
@@ -554,7 +561,7 @@ fn index_vocab_offsets(vocab_bytes: &[u8], expected_count: usize) -> Result<Vec<
     }
     ensure!(
         offsets.len() == expected_count + 1,
-        "N-gram 詞彙表結構損毀"
+        "Corrupted N-gram vocabulary table"
     );
     Ok(offsets)
 }

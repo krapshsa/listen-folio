@@ -75,7 +75,7 @@ impl Decoder {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("無法啟動影片解碼器")?;
+            .context("Failed to start video decoder")?;
         let job = match crate::child_process::bind_child_to_parent(&mut child) {
             Ok(job) => job,
             Err(error) => {
@@ -94,7 +94,7 @@ impl Decoder {
             next_frame: 0,
             quality,
         };
-        let mut stdout = stdout.context("無法取得影片畫面")?;
+        let mut stdout = stdout.context("Failed to capture video frame stream")?;
         let frame_bytes = (width * height * 4) as usize;
         thread::Builder::new()
             .name("video-frames".into())
@@ -121,7 +121,7 @@ impl Decoder {
                     }
                 }
             })
-            .context("無法啟動影片畫面讀取程序")?;
+            .context("Failed to spawn video frame reader thread")?;
         Ok(decoder)
     }
 
@@ -149,7 +149,7 @@ impl Decoder {
                 Err(TryRecvError::Disconnected) => {
                     if let Some(status) = self.child.try_wait()? {
                         if !status.success() || self.next_frame == 0 {
-                            bail!("無法解碼影片畫面");
+                            bail!("Failed to decode video frames");
                         }
                         return Ok(PlaybackFrame::Finished(frame));
                     }

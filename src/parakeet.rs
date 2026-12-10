@@ -132,7 +132,7 @@ pub fn remove() -> Result<()> {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error).with_context(|| format!("無法刪除 {}", path.display()));
+                return Err(error).with_context(|| format!("Failed to delete {}", path.display()));
             }
         }
     }
@@ -144,7 +144,7 @@ pub fn remove() -> Result<()> {
 
 pub fn download(mut progress: impl FnMut(u64)) -> Result<PathBuf> {
     let dir = bundle_dir()?;
-    fs::create_dir_all(&dir).with_context(|| format!("無法建立 {}", dir.display()))?;
+    fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     let paths = ParakeetPaths::from_dir(&dir);
     let mut completed = 0u64;
 
@@ -188,14 +188,14 @@ pub fn transcribe(
     control: &TranscriptionControl,
     on_ready: impl FnOnce(),
 ) -> Result<Transcript> {
-    ensure!(!control.cancelled(), "轉錄已停止");
-    let workspace = tempfile::tempdir().context("無法建立 Parakeet 暫存目錄")?;
+    ensure!(!control.cancelled(), "Transcription cancelled");
+    let workspace = tempfile::tempdir().context("Failed to create Parakeet temporary directory")?;
     let wav_path = workspace.path().join("input.wav");
     let duration = audio::write_pcm16_wav(input_audio, &wav_path, || control.cancelled())?;
-    ensure!(!control.cancelled(), "轉錄已停止");
+    ensure!(!control.cancelled(), "Transcription cancelled");
 
     let output_path = workspace.path().join("parakeet.json");
-    let output_file = File::create(&output_path).context("無法建立 Parakeet 輸出檔")?;
+    let output_file = File::create(&output_path).context("Failed to create Parakeet output file")?;
     let mut logs = ChildLog::new("Parakeet", workspace.path())?;
 
     let mut command = Command::new(&paths.cli);
@@ -221,7 +221,7 @@ pub fn transcribe(
         .stderr(logs.writer()?);
 
     on_ready();
-    let mut child = command.spawn().context("無法啟動 Parakeet 引擎")?;
+    let mut child = command.spawn().context("Failed to start Parakeet engine")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let status = crate::child_process::wait_with_log(
         &mut child,
@@ -229,12 +229,12 @@ pub fn transcribe(
         || control.cancelled(),
         |_| true,
     )?
-    .context("Parakeet 轉錄已中止")?;
+    .context("Parakeet transcription aborted")?;
     check_exit(status, &logs)?;
 
-    let file = File::open(&output_path).context("找不到 Parakeet 輸出結果")?;
+    let file = File::open(&output_path).context("Parakeet output file not found")?;
     let parsed: ParakeetOutput =
-        serde_json::from_reader(BufReader::new(file)).context("無法解析 Parakeet 輸出格式")?;
+        serde_json::from_reader(BufReader::new(file)).context("Failed to parse Parakeet output")?;
     let transcript = build_transcript(parsed, duration);
     control.set_progress(100);
     Ok(transcript)
@@ -246,9 +246,9 @@ fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
     }
     let detail = output.tail()?;
     if detail.is_empty() {
-        bail!("Parakeet 執行失敗 ({status})。");
+        bail!("Parakeet execution failed ({status}).");
     }
-    bail!("Parakeet 執行失敗 ({status})：{detail}")
+    bail!("Parakeet execution failed ({status}): {detail}")
 }
 
 #[derive(Deserialize)]
@@ -331,7 +331,7 @@ fn check_file(path: &Path, expected_len: u64, expected_sha256: &str) -> Result<F
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(FileCheck::Missing),
-        Err(error) => return Err(error).with_context(|| format!("無法開啟 {}", path.display())),
+        Err(error) => return Err(error).with_context(|| format!("Failed to open {}", path.display())),
     };
     if file.metadata()?.len() != expected_len {
         return Ok(FileCheck::Invalid);
@@ -347,8 +347,8 @@ fn download_and_extract_cli(
     destination: &Path,
     mut progress: impl FnMut(u64),
 ) -> Result<()> {
-    let mut zip_temp = NamedTempFile::new_in(dir).context("無法建立 Parakeet 暫存檔")?;
-    log::info!(target: "Parakeet", "正在下載 Parakeet 引擎：{CLI_ZIP_URL}");
+    let mut zip_temp = NamedTempFile::new_in(dir).context("Failed to create Parakeet temporary file")?;
+    log::info!(target: "Parakeet", "Downloading Parakeet engine: {CLI_ZIP_URL}");
     let spec = VerifiedDownload {
         url: CLI_ZIP_URL,
         expected_len: CLI_ZIP_BYTES,
@@ -356,19 +356,26 @@ fn download_and_extract_cli(
         log_target: "Parakeet",
     };
     mirror::download_verified_file(spec, zip_temp.as_file_mut(), &mut progress)
-        .context("無法下載 Parakeet 引擎")?;
+        .context("Failed to download Parakeet engine")?;
     zip_temp.as_file_mut().rewind()?;
 
-    let mut extracted_temp = NamedTempFile::new_in(dir).context("無法建立 Parakeet 執行檔暫存")?;
+    let mut extracted_temp =
+        NamedTempFile::new_in(dir).context("Failed to create temporary file for Parakeet executable")?;
     futures_lite::future::block_on(extract_cli_from_zip(
         zip_temp.as_file().try_clone()?,
         extracted_temp.as_file_mut(),
     ))?;
     extracted_temp.as_file_mut().rewind()?;
     let actual_len = extracted_temp.as_file().metadata()?.len();
-    ensure!(actual_len == CLI_BYTES, "Parakeet 執行檔大小驗證失敗");
+    ensure!(
+        actual_len == CLI_BYTES,
+        "Parakeet executable size verification failed"
+    );
     let actual_sha = mirror::sha256_reader(extracted_temp.as_file().try_clone()?)?;
-    ensure!(actual_sha == CLI_SHA256, "Parakeet 執行檔雜湊驗證失敗");
+    ensure!(
+        actual_sha == CLI_SHA256,
+        "Parakeet executable hash verification failed"
+    );
     extracted_temp.as_file().sync_all()?;
     persist(extracted_temp, destination)?;
     Ok(())
@@ -378,7 +385,7 @@ async fn extract_cli_from_zip(archive: File, output: &mut File) -> Result<()> {
     let reader = AsyncBufReader::new(SyncFile(archive));
     let mut zip = ZipFileReader::new(reader)
         .await
-        .context("無法開啟 Parakeet 壓縮檔")?;
+        .context("Failed to open Parakeet archive")?;
     let entry_index = zip
         .file()
         .entries()
@@ -389,7 +396,7 @@ async fn extract_cli_from_zip(archive: File, output: &mut File) -> Result<()> {
             let leaf = name.rsplit(['/', '\\']).next()?;
             leaf.eq_ignore_ascii_case(CLI_FILE_NAME).then_some(index)
         })
-        .context("Parakeet 壓縮檔中找不到 parakeet-cli.exe")?;
+        .context("parakeet-cli.exe not found in Parakeet archive")?;
 
     let mut entry_reader = zip.reader_with_entry(entry_index).await?;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -400,7 +407,10 @@ async fn extract_cli_from_zip(archive: File, output: &mut File) -> Result<()> {
             break;
         }
         written = written.saturating_add(count as u64);
-        ensure!(written <= CLI_BYTES, "Parakeet 執行檔超出預期大小");
+        ensure!(
+            written <= CLI_BYTES,
+            "Parakeet executable exceeds expected size"
+        );
         output.write_all(&buffer[..count])?;
     }
     Ok(())
@@ -412,7 +422,7 @@ fn download_hf_file(
     asset: &HfAsset,
     mut progress: impl FnMut(u64),
 ) -> Result<()> {
-    let mut temporary = NamedTempFile::new_in(dir).context("無法建立模型暫存檔")?;
+    let mut temporary = NamedTempFile::new_in(dir).context("Failed to create temporary model file")?;
     let urls: Vec<String> = HF_MIRRORS
         .iter()
         .map(|(_, base)| format!("{base}/{}", asset.file_name))
@@ -429,9 +439,9 @@ fn download_hf_file(
         let candidate = candidates[index];
         log::info!(
             target: "Parakeet",
-            "正在從 {} 下載 {}：{}",
-            candidate.label,
+            "Downloading {} from {}: {}",
             asset.file_name,
+            candidate.label,
             candidate.url
         );
         let spec = VerifiedDownload {
@@ -442,16 +452,16 @@ fn download_hf_file(
         };
         match mirror::download_verified_file(spec, temporary.as_file_mut(), &mut progress) {
             Ok(_) => {
-                temporary.as_file().sync_all().context("無法儲存模型")?;
+                temporary.as_file().sync_all().context("Failed to save model")?;
                 persist(temporary, destination)?;
                 return Ok(());
             }
             Err(error) => {
                 log::warn!(
                     target: "Parakeet",
-                    "從 {} 下載 {} 失敗：{error:#}",
-                    candidate.label,
-                    asset.file_name
+                    "Failed to download {} from {}: {error:#}",
+                    asset.file_name,
+                    candidate.label
                 );
                 last_error = Some(error);
             }
@@ -459,8 +469,8 @@ fn download_hf_file(
     }
 
     match last_error {
-        Some(error) => Err(error).with_context(|| format!("無法下載 {}", asset.file_name)),
-        None => bail!("找不到可用的 Parakeet 下載來源"),
+        Some(error) => Err(error).with_context(|| format!("Failed to download {}", asset.file_name)),
+        None => bail!("No available Parakeet download mirrors"),
     }
 }
 
@@ -468,7 +478,7 @@ fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {
     temporary
         .persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("無法儲存 {}", path.display()))?;
+        .with_context(|| format!("Failed to save {}", path.display()))?;
     Ok(())
 }
 

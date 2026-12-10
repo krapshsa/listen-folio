@@ -129,11 +129,24 @@ pub(crate) enum UpdateFailure {
 pub(crate) struct UpdateError {
     pub kind: UpdateFailure,
     pub detail: anyhow::Error,
+    http_status: Option<u16>,
 }
 
 impl UpdateError {
     fn new(kind: UpdateFailure, detail: anyhow::Error) -> Self {
-        Self { kind, detail }
+        Self {
+            kind,
+            detail,
+            http_status: None,
+        }
+    }
+
+    fn with_status(kind: UpdateFailure, status: u16, detail: anyhow::Error) -> Self {
+        Self {
+            kind,
+            detail,
+            http_status: Some(status),
+        }
     }
 }
 
@@ -162,7 +175,7 @@ pub(crate) fn load_auto_check() -> bool {
     match app_dirs::config_dir().and_then(|dir| load_auto_check_from(&dir)) {
         Ok(enabled) => enabled,
         Err(error) => {
-            log::warn!(target: "更新", "無法讀取自動檢查更新設定：{error}");
+            log::warn!(target: "Update", "Failed to read auto-update setting: {error}");
             true
         }
     }
@@ -193,12 +206,12 @@ pub(crate) fn check_for_updates() -> std::result::Result<CheckOutcome, UpdateErr
     let current = SemVer::parse(CURRENT_VERSION).ok_or_else(|| {
         UpdateError::new(
             UpdateFailure::Generic,
-            anyhow!("目前版本號格式無效：{CURRENT_VERSION}"),
+            anyhow!("Invalid current version format: {CURRENT_VERSION}"),
         )
     })?;
     let agent = updater_http_agent(Duration::from_secs(8), Duration::from_secs(12));
     let Some(body) = fetch_latest_release_json(&agent)? else {
-        log::info!(target: "更新", "GitHub 尚未發佈正式版本。");
+        log::info!(target: "Update", "No stable release published on GitHub yet.");
         return Ok(CheckOutcome::UpToDate);
     };
     parse_release_check(&body, current, |checksum_url| {
@@ -215,26 +228,26 @@ pub(crate) fn download_and_stage(
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(UpdateError::new(
             UpdateFailure::Generic,
-            anyhow!("此平台尚未支援自動下載更新"),
+            anyhow!("Automatic update downloads are not supported on this platform"),
         ));
     }
     let staging_dir = prepare_staging_dir()?;
 
     log::info!(
-        target: "更新",
-        "開始下載 ListenFolio v{}：{}",
+        target: "Update",
+        "Downloading ListenFolio v{}: {}",
         release.version,
         release.download_url
     );
     let mut archive = tempfile::tempfile_in(staging_dir.path())
-        .context("無法建立更新暫存壓縮檔")
+        .context("Failed to create temporary update archive")
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
     mirror::download_verified_bounded(
         VerifiedBoundedDownload {
             url: &release.download_url,
             byte_limit: MAX_PACKAGE_BYTES,
             expected_sha256: &release.sha256,
-            log_target: "更新",
+            log_target: "Update",
         },
         &mut archive,
         &mut |downloaded, total| {
@@ -248,7 +261,7 @@ pub(crate) fn download_and_stage(
 
     archive
         .rewind()
-        .context("無法重設更新壓縮檔讀取位置")
+        .context("Failed to rewind update archive")
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     on_progress(UpdateProgress::Extracting);
 
@@ -258,8 +271,8 @@ pub(crate) fn download_and_stage(
 
     let staged_path = staging_dir.keep();
     log::info!(
-        target: "更新",
-        "已下載並驗證 ListenFolio v{}（暫存於 {}）。",
+        target: "Update",
+        "Downloaded and verified ListenFolio v{} (staged at {}).",
         release.version,
         staged_path.display()
     );
@@ -273,21 +286,21 @@ pub(crate) fn download_and_stage(
 
 fn prepare_staging_dir() -> std::result::Result<tempfile::TempDir, UpdateError> {
     let install_dir = app_dirs::executable_dir()
-        .context("無法取得執行檔所在資料夾")
+        .context("Failed to resolve executable directory")
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
     ensure_dir_writable(&install_dir)?;
 
     let updates_dir = app_dirs::updates_dir()
-        .context("無法取得更新暫存資料夾路徑")
+        .context("Failed to resolve updates staging directory")
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
     fs::create_dir_all(&updates_dir)
-        .with_context(|| format!("無法建立 {}", updates_dir.display()))
+        .with_context(|| format!("Failed to create {}", updates_dir.display()))
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
 
     let dir = tempfile::Builder::new()
         .prefix("staged-")
         .tempdir_in(&updates_dir)
-        .context("無法建立更新暫存目錄")
+        .context("Failed to create update staging directory")
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
     write_active_pid_marker(dir.path())
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))?;
@@ -298,7 +311,7 @@ fn prepare_staging_dir() -> std::result::Result<tempfile::TempDir, UpdateError> 
 /// this process to exit, swaps the binaries, and relaunches the updated app.
 pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), UpdateError> {
     let target_dir = app_dirs::executable_dir()
-        .context("無法取得應用程式資料夾")
+        .context("Failed to resolve application directory")
         .map_err(|err| UpdateError::new(UpdateFailure::ApplyFailed, err))?;
     verify_staged_file_hashes(&staged.staged_dir, &staged.file_hashes)
         .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
@@ -306,7 +319,7 @@ pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), U
     if !helper_exe.is_file() {
         return Err(UpdateError::new(
             UpdateFailure::ApplyFailed,
-            anyhow!("找不到已解壓的更新主程式：{}", helper_exe.display()),
+            anyhow!("Extracted updater executable not found: {}", helper_exe.display()),
         ));
     }
     let pid = std::process::id().to_string();
@@ -330,11 +343,11 @@ pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), U
     }
     command
         .spawn()
-        .with_context(|| format!("無法啟動更新程序 {}", helper_exe.display()))
+        .with_context(|| format!("Failed to launch updater {}", helper_exe.display()))
         .map_err(|err| UpdateError::new(UpdateFailure::ApplyFailed, err))?;
     log::info!(
-        target: "更新",
-        "已啟動更新程序以套用 v{}，主程式即將關閉並重啟。",
+        target: "Update",
+        "Launched updater to apply v{}; restarting application.",
         staged.version
     );
     Ok(())
@@ -388,7 +401,7 @@ fn cleanup_stale_updates_in(updates_dir: &Path, is_pid_alive: impl Fn(u32) -> bo
 fn write_active_pid_marker(dir: &Path) -> Result<()> {
     let marker = dir.join(ACTIVE_PID_MARKER);
     fs::write(&marker, std::process::id().to_string())
-        .with_context(|| format!("無法建立更新鎖定標記 {}", marker.display()))
+        .with_context(|| format!("Failed to create update lock marker {}", marker.display()))
 }
 
 fn dir_owned_by_live_process(dir: &Path, is_pid_alive: &impl Fn(u32) -> bool) -> bool {
@@ -433,25 +446,25 @@ fn parse_updater_args(args: &[OsString]) -> Result<UpdaterArgs> {
         if arg == APPLY_UPDATE_FLAG {
             continue;
         } else if arg == "--pid" {
-            let value = iter.next().context("缺少 --pid 參數")?;
+            let value = iter.next().context("Missing --pid argument")?;
             let parsed = value
                 .to_str()
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&id| id > 0)
-                .context("--pid 參數無效")?;
+                .context("Invalid --pid argument")?;
             pid = Some(parsed);
         } else if arg == "--target-dir" {
-            let value = iter.next().context("缺少 --target-dir 參數")?;
+            let value = iter.next().context("Missing --target-dir argument")?;
             target_dir = Some(PathBuf::from(value));
         } else if arg == "--staged-dir" {
-            let value = iter.next().context("缺少 --staged-dir 參數")?;
+            let value = iter.next().context("Missing --staged-dir argument")?;
             staged_dir = Some(PathBuf::from(value));
         }
     }
     Ok(UpdaterArgs {
-        pid: pid.context("未提供 --pid")?,
-        target_dir: target_dir.context("未提供 --target-dir")?,
-        staged_dir: staged_dir.context("未提供 --staged-dir")?,
+        pid: pid.context("--pid not provided")?,
+        target_dir: target_dir.context("--target-dir not provided")?,
+        staged_dir: staged_dir.context("--staged-dir not provided")?,
     })
 }
 
@@ -464,7 +477,7 @@ fn execute_updater_mode(args: &UpdaterArgs) -> i32 {
     if !wait_for_process_exit(args.pid, WAIT_PARENT_TIMEOUT_MS) {
         append_updater_log(
             &target_dir,
-            "等候原 ListenFolio 程序結束逾時或權限不足，已取消本次替換以避免雙重執行。",
+            "Timed out or lacked permissions waiting for ListenFolio to exit; aborted update replacement to avoid duplicate instances.",
         );
         return 1;
     }
@@ -477,14 +490,14 @@ fn execute_updater_mode(args: &UpdaterArgs) -> i32 {
         Ok(()) => {
             append_updater_log(
                 &target_dir,
-                "更新檔案替換完成，正在重新啟動 ListenFolio。",
+                "Update files replaced; relaunching ListenFolio.",
             );
             0
         }
         Err(error) => {
             append_updater_log(
                 &target_dir,
-                &format!("更新檔案替換失敗，已還原原版本：{error:#}"),
+                &format!("Failed to replace update files; restored previous version: {error:#}"),
             );
             1
         }
@@ -495,28 +508,31 @@ fn execute_updater_mode(args: &UpdaterArgs) -> i32 {
 }
 
 fn validate_updater_dirs(target_dir: &Path, staged_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    ensure!(target_dir.is_dir(), "目標資料夾不存在");
-    ensure!(staged_dir.is_dir(), "暫存資料夾不存在");
+    ensure!(target_dir.is_dir(), "Target directory does not exist");
+    ensure!(staged_dir.is_dir(), "Staging directory does not exist");
     let updates_root = target_dir.join("data").join("updates");
-    let canonical_updates = fs::canonicalize(&updates_root).context("無法解析更新暫存根目錄")?;
-    let canonical_staged = fs::canonicalize(staged_dir).context("無法解析更新暫存目錄")?;
-    let canonical_target = fs::canonicalize(target_dir).context("無法解析目標目錄")?;
+    let canonical_updates =
+        fs::canonicalize(&updates_root).context("Failed to canonicalize updates root directory")?;
+    let canonical_staged =
+        fs::canonicalize(staged_dir).context("Failed to canonicalize staging directory")?;
+    let canonical_target =
+        fs::canonicalize(target_dir).context("Failed to canonicalize target directory")?;
     ensure!(
         canonical_staged != canonical_target
             && canonical_staged != canonical_updates
             && canonical_staged.starts_with(&canonical_updates),
-        "暫存資料夾不在應用程式的更新目錄內"
+        "Staging directory is outside the application's updates directory"
     );
     for name in PACKAGE_FILES {
         let path = canonical_staged.join(name);
-        ensure!(path.is_file(), "暫存更新缺少必要檔案：{name}");
-        verify_pe_header(&path).with_context(|| format!("暫存檔案標頭無效：{name}"))?;
+        ensure!(path.is_file(), "Staged update is missing required file: {name}");
+        verify_pe_header(&path).with_context(|| format!("Invalid PE header in staged file: {name}"))?;
     }
     Ok((canonical_target, canonical_staged))
 }
 
 fn apply_staged_files(staged_dir: &Path, target_dir: &Path, backup_dir: &Path) -> Result<()> {
-    fs::create_dir_all(backup_dir).context("無法建立還原備份資料夾")?;
+    fs::create_dir_all(backup_dir).context("Failed to create rollback backup directory")?;
     let _ = write_active_pid_marker(backup_dir);
     let mut backed_up: Vec<&'static str> = Vec::with_capacity(PACKAGE_FILES.len());
     let mut copied: Vec<&'static str> = Vec::with_capacity(PACKAGE_FILES.len());
@@ -527,7 +543,7 @@ fn apply_staged_files(staged_dir: &Path, target_dir: &Path, backup_dir: &Path) -
             if current.exists() {
                 let backup = backup_dir.join(name);
                 retry_io(|| fs::rename(&current, &backup))
-                    .with_context(|| format!("無法備份原檔案 {name}"))?;
+                    .with_context(|| format!("Failed to back up existing file {name}"))?;
                 backed_up.push(name);
             }
         }
@@ -536,7 +552,7 @@ fn apply_staged_files(staged_dir: &Path, target_dir: &Path, backup_dir: &Path) -
             let destination = target_dir.join(name);
             copied.push(name);
             retry_io(|| copy_and_sync(&source, &destination))
-                .with_context(|| format!("無法寫入新檔案 {name}"))?;
+                .with_context(|| format!("Failed to write updated file {name}"))?;
         }
         Ok(())
     })();
@@ -575,7 +591,7 @@ fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| io::Error::other("檔案操作重試失敗")))
+    Err(last_error.unwrap_or_else(|| io::Error::other("File operation retries exhausted")))
 }
 
 fn relaunch_app(target_dir: &Path) {
@@ -587,7 +603,7 @@ fn relaunch_app(target_dir: &Path) {
         .stderr(Stdio::null())
         .spawn()
     {
-        append_updater_log(target_dir, &format!("無法重新啟動 ListenFolio：{error}"));
+        append_updater_log(target_dir, &format!("Failed to relaunch ListenFolio: {error}"));
     }
 }
 
@@ -599,7 +615,7 @@ fn append_updater_log(target_dir: &Path, message: &str) {
             .append(true)
             .open(log_dir.join("listenfolio.log"))
     {
-        let _ = writeln!(file, "[更新] {message}");
+        let _ = writeln!(file, "[Update] {message}");
     }
 }
 
@@ -668,11 +684,11 @@ fn updater_http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq
 }
 
 fn resolve_https_redirect(current: &str, location: &str) -> Result<String> {
-    let base = url::Url::parse(current).context("更新請求網址格式無效")?;
-    let next = base.join(location).context("更新重導向網址格式無效")?;
+    let base = url::Url::parse(current).context("Invalid update request URL")?;
+    let next = base.join(location).context("Invalid update redirect URL")?;
     ensure!(
         next.scheme() == "https" && next.username().is_empty() && next.password().is_none(),
-        "拒絕降級或無效的更新重導向目標"
+        "Rejected downgraded or invalid update redirect target"
     );
     Ok(next.into())
 }
@@ -689,23 +705,25 @@ fn get_https_following_redirects(
             request = request.set(name, value);
         }
         let response = request.call().map_err(|error| match error {
-            ureq::Error::Status(status @ (403 | 429), _) => UpdateError::new(
+            ureq::Error::Status(status @ (403 | 429), _) => UpdateError::with_status(
                 UpdateFailure::RateLimited,
-                anyhow!("GitHub 回傳速率限制狀態碼 {status}"),
+                status,
+                anyhow!("GitHub returned rate-limit status {status}"),
             ),
-            ureq::Error::Status(status, _) => UpdateError::new(
+            ureq::Error::Status(status, _) => UpdateError::with_status(
                 UpdateFailure::Generic,
-                anyhow!("GitHub 回傳狀態碼 {status}"),
+                status,
+                anyhow!("GitHub returned HTTP status {status}"),
             ),
             ureq::Error::Transport(transport) => UpdateError::new(
                 UpdateFailure::Network,
-                anyhow!("連線失敗：{transport}"),
+                anyhow!("Connection failed: {transport}"),
             ),
         })?;
         if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .header("location")
-                .context("更新伺服器重導向缺少 Location 標頭")
+                .context("Update redirect response missing Location header")
                 .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
             current = resolve_https_redirect(&current, location)
                 .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
@@ -715,13 +733,13 @@ fn get_https_following_redirects(
     }
     Err(UpdateError::new(
         UpdateFailure::Network,
-        anyhow!("更新請求重導向次數過多"),
+        anyhow!("Too many redirects for update request"),
     ))
 }
 
 fn ensure_dir_writable(dir: &Path) -> std::result::Result<(), UpdateError> {
     tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| format!("無法寫入應用程式資料夾 {}", dir.display()))
+        .with_context(|| format!("Application directory is not writable: {}", dir.display()))
         .map(|_| ())
         .map_err(|err| UpdateError::new(UpdateFailure::NotWritable, err))
 }
@@ -738,7 +756,7 @@ fn fetch_latest_release_json(
         ],
     ) {
         Ok(response) => response,
-        Err(err) if err.detail.to_string().contains("狀態碼 404") => return Ok(None),
+        Err(err) if err.http_status == Some(404) => return Ok(None),
         Err(err) => return Err(err),
     };
     let mut body = String::new();
@@ -746,7 +764,7 @@ fn fetch_latest_release_json(
         .into_reader()
         .take(512 * 1024)
         .read_to_string(&mut body)
-        .context("讀取 GitHub Releases 回應失敗")
+        .context("Failed to read GitHub Releases response")
         .map_err(|err| UpdateError::new(UpdateFailure::Network, err))?;
     Ok(Some(body))
 }
@@ -761,7 +779,7 @@ fn fetch_checksum_text(
         .into_reader()
         .take(64 * 1024)
         .read_to_string(&mut text)
-        .context("讀取校驗檔失敗")
+        .context("Failed to read checksum file")
         .map_err(|err| UpdateError::new(UpdateFailure::Network, err))?;
     Ok(text)
 }
@@ -772,7 +790,7 @@ fn parse_release_check(
     fetch_checksum: impl FnOnce(&str) -> std::result::Result<String, UpdateError>,
 ) -> std::result::Result<CheckOutcome, UpdateError> {
     let release: GitHubRelease = serde_json::from_str(json)
-        .context("GitHub Release JSON 格式無效")
+        .context("Invalid GitHub Release JSON")
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     if release.draft || release.prerelease {
         return Ok(CheckOutcome::UpToDate);
@@ -780,10 +798,10 @@ fn parse_release_check(
     let tag = release
         .tag_name
         .as_deref()
-        .context("GitHub Release 缺少版本標籤")
+        .context("GitHub Release missing version tag")
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     let remote = SemVer::parse(tag)
-        .with_context(|| format!("GitHub Release 版本標籤格式無效：{tag}"))
+        .with_context(|| format!("Invalid GitHub Release version tag: {tag}"))
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     if remote <= current {
         return Ok(CheckOutcome::UpToDate);
@@ -807,12 +825,12 @@ fn parse_release_check(
         .assets
         .into_iter()
         .find(|asset| asset.name == WINDOWS_ASSET_NAME)
-        .with_context(|| format!("GitHub Release 缺少 {WINDOWS_ASSET_NAME}"))
+        .with_context(|| format!("GitHub Release missing {WINDOWS_ASSET_NAME}"))
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
     if !is_trusted_release_url(&asset.browser_download_url, DOWNLOAD_URL_PREFIX) {
         return Err(UpdateError::new(
             UpdateFailure::Integrity,
-            anyhow!("更新檔下載網址不在官方 GitHub Releases 來源"),
+            anyhow!("Update download URL is not from official GitHub Releases"),
         ));
     }
 
@@ -861,7 +879,7 @@ fn resolve_asset_sha256(
     let Some((checksum_name, url)) = checksum_asset else {
         return Err(UpdateError::new(
             UpdateFailure::Integrity,
-            anyhow!("GitHub Release 缺少 {WINDOWS_ASSET_NAME} 的 SHA-256 校驗值"),
+            anyhow!("GitHub Release missing SHA-256 checksum for {WINDOWS_ASSET_NAME}"),
         ));
     };
     let text = fetch_checksum(url)?;
@@ -871,7 +889,7 @@ fn resolve_asset_sha256(
         .ok_or_else(|| {
             UpdateError::new(
                 UpdateFailure::Integrity,
-                anyhow!("校驗檔缺少有效的 {WINDOWS_ASSET_NAME} SHA-256"),
+                anyhow!("Checksum file missing valid SHA-256 for {WINDOWS_ASSET_NAME}"),
             )
         })
 }
@@ -950,18 +968,14 @@ fn format_release_notes(raw: &str) -> Option<String> {
 }
 
 fn classify_download_error(error: anyhow::Error) -> UpdateError {
-    let text = format!("{error:#}");
-    if text.contains("SHA-256")
-        || text.contains("超出預期")
-        || text.contains("不完整")
-        || text.contains("為空")
-    {
-        UpdateError::new(UpdateFailure::Integrity, error)
-    } else if text.contains("寫入") || text.contains("磁碟") {
-        UpdateError::new(UpdateFailure::NotWritable, error)
-    } else {
-        UpdateError::new(UpdateFailure::Network, error)
-    }
+    let kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<mirror::DownloadError>())
+        .map_or(UpdateFailure::Network, |err| match err.kind {
+            mirror::DownloadErrorKind::Integrity => UpdateFailure::Integrity,
+            mirror::DownloadErrorKind::DiskWrite => UpdateFailure::NotWritable,
+        });
+    UpdateError::new(kind, error)
 }
 
 struct ZipEntryMeta {
@@ -978,7 +992,7 @@ async fn extract_verified_package(
     let reader = AsyncBufReader::new(SyncFile(archive));
     let mut zip = ZipFileReader::new(reader)
         .await
-        .context("無法開啟更新壓縮檔")?;
+        .context("Failed to open update archive")?;
     let entries: Vec<ZipEntryMeta> = zip
         .file()
         .entries()
@@ -994,7 +1008,7 @@ async fn extract_verified_package(
 
     ensure!(
         entries.len() == PACKAGE_FILES.len(),
-        "更新壓縮檔內容項目數量不符（實際 {} 項）",
+        "Update archive entry count mismatch (found {})",
         entries.len()
     );
 
@@ -1004,16 +1018,16 @@ async fn extract_verified_package(
         let dest_path = destination_dir.join(&entry.name);
         let sha = extract_single_entry(&mut zip, entry.index, &dest_path, MAX_ENTRY_BYTES)
             .await
-            .with_context(|| format!("解壓 {} 失敗", entry.name))?;
+            .with_context(|| format!("Failed to extract {}", entry.name))?;
         verify_pe_header(&dest_path)
-            .with_context(|| format!("{} 不是有效的 Windows 執行檔", entry.name))?;
+            .with_context(|| format!("{} is not a valid Windows executable", entry.name))?;
         hashes[slot] = Some(sha);
     }
 
     let mut finalized: [String; PACKAGE_FILES.len()] = Default::default();
     for (index, slot) in hashes.into_iter().enumerate() {
-        finalized[index] =
-            slot.with_context(|| format!("更新壓縮檔缺少必要檔案：{}", PACKAGE_FILES[index]))?;
+        finalized[index] = slot
+            .with_context(|| format!("Update archive missing required file: {}", PACKAGE_FILES[index]))?;
     }
     Ok(finalized)
 }
@@ -1022,20 +1036,28 @@ fn validate_zip_entry(
     entry: &ZipEntryMeta,
     seen: &[Option<String>; PACKAGE_FILES.len()],
 ) -> Result<usize> {
-    ensure!(!entry.is_dir, "更新壓縮檔不應包含資料夾：{}", entry.name);
+    ensure!(
+        !entry.is_dir,
+        "Update archive must not contain directories: {}",
+        entry.name
+    );
     ensure!(
         !entry.name.contains('/') && !entry.name.contains('\\') && !entry.name.contains(".."),
-        "更新壓縮檔包含無效路徑：{}",
+        "Update archive contains invalid path: {}",
         entry.name
     );
     let slot = PACKAGE_FILES
         .iter()
         .position(|&expected| expected == entry.name)
-        .with_context(|| format!("更新壓縮檔包含未預期的檔案：{}", entry.name))?;
-    ensure!(seen[slot].is_none(), "更新壓縮檔包含重複項目：{}", entry.name);
+        .with_context(|| format!("Update archive contains unexpected file: {}", entry.name))?;
+    ensure!(
+        seen[slot].is_none(),
+        "Update archive contains duplicate entry: {}",
+        entry.name
+    );
     ensure!(
         entry.declared_size > 2 && entry.declared_size <= MAX_ENTRY_BYTES,
-        "更新壓縮檔項目大小異常：{}",
+        "Update archive entry has invalid size: {}",
         entry.name
     );
     Ok(slot)
@@ -1062,12 +1084,12 @@ async fn extract_single_entry(
         }
         total = total
             .checked_add(count as u64)
-            .context("解壓檔案大小超出上限")?;
-        ensure!(total <= byte_limit, "解壓檔案大小超出上限");
+            .context("Extracted file size exceeds limit")?;
+        ensure!(total <= byte_limit, "Extracted file size exceeds limit");
         hasher.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
     }
-    ensure!(total > 2, "解壓檔案過小");
+    ensure!(total > 2, "Extracted file is too small");
     output.sync_all()?;
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -1079,12 +1101,12 @@ fn verify_staged_file_hashes(
     for (name, expected_sha) in PACKAGE_FILES.iter().zip(expected.iter()) {
         let path = staged_dir.join(name);
         let file = File::open(&path)
-            .with_context(|| format!("找不到已解壓的更新檔案：{}", path.display()))?;
+            .with_context(|| format!("Extracted update file not found: {}", path.display()))?;
         let actual_sha = mirror::sha256_reader(file)
-            .with_context(|| format!("讀取已解壓的更新檔案失敗：{}", path.display()))?;
+            .with_context(|| format!("Failed to read extracted update file: {}", path.display()))?;
         ensure!(
             actual_sha.eq_ignore_ascii_case(expected_sha),
-            "暫存更新檔案 {name} 的 SHA-256 驗證失敗"
+            "SHA-256 verification failed for staged update file {name}"
         );
     }
     Ok(())
@@ -1094,7 +1116,7 @@ fn verify_pe_header(path: &Path) -> Result<()> {
     let mut file = File::open(path)?;
     let mut header = [0u8; 2];
     file.read_exact(&mut header)?;
-    ensure!(&header == b"MZ", "缺少 MZ 執行檔標頭");
+    ensure!(&header == b"MZ", "Missing MZ executable header");
     Ok(())
 }
 
@@ -1463,5 +1485,31 @@ mod tests {
 
         assert!(active.is_dir());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn classify_download_error_maps_mirror_errors_accurately() {
+        let integrity = anyhow!(mirror::DownloadError::integrity("checksum mismatch"))
+            .context("wrapped context");
+        assert_eq!(
+            classify_download_error(integrity).kind,
+            UpdateFailure::Integrity
+        );
+
+        let disk_write = anyhow!(mirror::DownloadError::disk_write(
+            "Failed to write temporary file; check disk space",
+            io::Error::other("disk full"),
+        ))
+        .context("outer download wrapper");
+        assert_eq!(
+            classify_download_error(disk_write).kind,
+            UpdateFailure::NotWritable
+        );
+
+        let network = anyhow!("Failed to connect to download file");
+        assert_eq!(
+            classify_download_error(network).kind,
+            UpdateFailure::Network
+        );
     }
 }

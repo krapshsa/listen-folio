@@ -6,7 +6,10 @@ use super::{
     history::Entry as HistoryEntry,
     vocabulary::{Card as VocabularyCard, Lookup},
 };
-use crate::{app_dirs, i18n::Text};
+use crate::{
+    app_dirs,
+    i18n::{Locale, Text},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -242,7 +245,7 @@ impl AnkiSettings {
         match app_dirs::config_dir().and_then(|dir| Self::load_from(&dir)) {
             Ok(settings) => settings,
             Err(error) => {
-                log::warn!(target: "設定", "無法讀取 Anki 匯出設定：{error}");
+                log::warn!(target: "Settings", "Failed to read Anki export settings: {error}");
                 Self::default()
             }
         }
@@ -290,8 +293,8 @@ impl AnkiSettings {
                 Ok(settings) => Ok(settings),
                 Err(error) => {
                     log::warn!(
-                        target: "設定",
-                        "Anki 設定檔格式無效，改用預設值：{error}"
+                        target: "Settings",
+                        "Invalid Anki settings format, falling back to defaults: {error}"
                     );
                     Ok(Self::default())
                 }
@@ -327,15 +330,15 @@ pub(super) struct PreviewCard {
 }
 
 impl PreviewCard {
-    pub(super) fn sample() -> Self {
+    pub(super) fn sample(locale: Locale) -> Self {
         Self {
             word: "resilient".to_owned(),
             headword: Some("resilience".to_owned()),
             senses: vec![
-                "adj. 有彈性的；能迅速恢復的".to_owned(),
-                "adj. 適應力強的，能承受挫折的".to_owned(),
+                locale.text(Text::AnkiSampleSense1).to_owned(),
+                locale.text(Text::AnkiSampleSense2).to_owned(),
             ],
-            dictionary_source: Some("英漢 · ECDICT"),
+            dictionary_source: Some(locale.text(Text::AnkiSampleSource)),
             sentence: SentenceParts {
                 before: "Small daily habits help build a ".to_owned(),
                 target: "resilient".to_owned(),
@@ -443,7 +446,7 @@ pub(super) fn scan_batch_summaries(
                 Err(error) => {
                     log::warn!(
                         target: "Anki",
-                        "無法讀取「{}」的單字卡：{error:#}",
+                        "Failed to load vocabulary cards for \"{}\": {error:#}",
                         entry.title()
                     );
                     0
@@ -500,7 +503,12 @@ pub(super) fn export_apkg(request: ExportRequest) -> Result<ExportSummary> {
         }
         let (lookups, document) = entry
             .load_document_and_vocabulary()
-            .with_context(|| format!("無法讀取「{}」的逐字稿與單字卡", entry.title()))?;
+            .with_context(|| {
+                format!(
+                    "Failed to load transcript and vocabulary cards for \"{}\"",
+                    entry.title()
+                )
+            })?;
         let Some(document) = document else {
             continue;
         };
@@ -592,7 +600,11 @@ fn ensure_required_indices(
             match pack.load() {
                 Ok(index) => indices[slot] = Some(Arc::new(index)),
                 Err(error) => {
-                    log::warn!(target: "Anki", "無法載入離線詞典 {}：{error:#}", pack.id());
+                    log::warn!(
+                        target: "Anki",
+                        "Failed to load offline dictionary {}: {error:#}",
+                        pack.id()
+                    );
                 }
             }
         }
@@ -1066,8 +1078,8 @@ mod tests {
             deck_name: "ListenFolio::Demo".to_owned(),
             word: "resilient".to_owned(),
             headword: Some("resilience".to_owned()),
-            senses: vec!["adj. 有彈性的".to_owned()],
-            dictionary_source: Some("英漢 · ECDICT"),
+            senses: vec!["adj. able to recover quickly".to_owned()],
+            dictionary_source: Some(Locale::English.text(Text::DictSourceWordNet)),
             sentence: Some(SentenceParts {
                 before: "Stay ".to_owned(),
                 target: "resilient".to_owned(),

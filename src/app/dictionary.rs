@@ -105,7 +105,7 @@ impl DictionaryLanguage {
         match app_dirs::config_dir().and_then(|dir| Self::load(&dir, fallback)) {
             Ok(language) => language,
             Err(error) => {
-                log::warn!(target: "設定", "無法讀取字典語言設定：{error}");
+                log::warn!(target: "Settings", "Failed to read dictionary language preference: {error}");
                 fallback
             }
         }
@@ -229,14 +229,27 @@ pub(super) enum PackProgress {
 }
 
 #[derive(Clone, Copy)]
+enum Badge {
+    Fixed(&'static str),
+    Localized(Text),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct OnlineDictionary {
     pub(super) id: &'static str,
-    pub(super) badge: &'static str,
+    badge: Badge,
     pub(super) name: Text,
     url_template: &'static str,
 }
 
 impl OnlineDictionary {
+    pub(super) fn badge(self, locale: Locale) -> &'static str {
+        match self.badge {
+            Badge::Fixed(text) => text,
+            Badge::Localized(text) => locale.text(text),
+        }
+    }
+
     pub(super) fn url_for(self, term: &str) -> Option<Url> {
         render_url_template(self.url_template, term)
     }
@@ -245,19 +258,19 @@ impl OnlineDictionary {
 const ONLINE_ENGLISH: &[OnlineDictionary] = &[
     OnlineDictionary {
         id: "cambridge-en",
-        badge: "C",
+        badge: Badge::Fixed("C"),
         name: Text::OnlineDictCambridge,
         url_template: "https://dictionary.cambridge.org/dictionary/english/{slug}",
     },
     OnlineDictionary {
         id: "oxford-en",
-        badge: "O",
+        badge: Badge::Fixed("O"),
         name: Text::OnlineDictOxford,
         url_template: "https://www.oxfordlearnersdictionaries.com/definition/english/{slug}",
     },
     OnlineDictionary {
         id: "merriam-webster",
-        badge: "MW",
+        badge: Badge::Fixed("MW"),
         name: Text::OnlineDictMerriamWebster,
         url_template: "https://www.merriam-webster.com/dictionary/{word}",
     },
@@ -266,19 +279,19 @@ const ONLINE_ENGLISH: &[OnlineDictionary] = &[
 const ONLINE_TRADITIONAL_CHINESE: &[OnlineDictionary] = &[
     OnlineDictionary {
         id: "cambridge-zh-hant",
-        badge: "C",
+        badge: Badge::Fixed("C"),
         name: Text::OnlineDictCambridge,
         url_template: "https://dictionary.cambridge.org/dictionary/english-chinese-traditional/{slug}",
     },
     OnlineDictionary {
         id: "yahoo-tw",
-        badge: "Y",
+        badge: Badge::Fixed("Y"),
         name: Text::OnlineDictYahooTw,
         url_template: "https://tw.dictionary.yahoo.com/dictionary?p={word}",
     },
     OnlineDictionary {
         id: "oxford-zh-hant",
-        badge: "O",
+        badge: Badge::Fixed("O"),
         name: Text::OnlineDictOxford,
         url_template: "https://www.oxfordlearnersdictionaries.com/definition/english/{slug}",
     },
@@ -287,19 +300,19 @@ const ONLINE_TRADITIONAL_CHINESE: &[OnlineDictionary] = &[
 const ONLINE_SIMPLIFIED_CHINESE: &[OnlineDictionary] = &[
     OnlineDictionary {
         id: "cambridge-zh-hans",
-        badge: "C",
+        badge: Badge::Fixed("C"),
         name: Text::OnlineDictCambridge,
         url_template: "https://dictionary.cambridge.org/dictionary/english-chinese-simplified/{slug}",
     },
     OnlineDictionary {
         id: "youdao",
-        badge: "有",
+        badge: Badge::Localized(Text::OnlineDictYoudaoBadge),
         name: Text::OnlineDictYoudao,
         url_template: "https://dict.youdao.com/search?q={word}",
     },
     OnlineDictionary {
         id: "oxford-zh-hans",
-        badge: "O",
+        badge: Badge::Fixed("O"),
         name: Text::OnlineDictOxford,
         url_template: "https://www.oxfordlearnersdictionaries.com/definition/english/{slug}",
     },
@@ -308,19 +321,19 @@ const ONLINE_SIMPLIFIED_CHINESE: &[OnlineDictionary] = &[
 const ONLINE_JAPANESE: &[OnlineDictionary] = &[
     OnlineDictionary {
         id: "cambridge-ja",
-        badge: "C",
+        badge: Badge::Fixed("C"),
         name: Text::OnlineDictCambridge,
         url_template: "https://dictionary.cambridge.org/dictionary/english-japanese/{slug}",
     },
     OnlineDictionary {
         id: "weblio",
-        badge: "W",
+        badge: Badge::Fixed("W"),
         name: Text::OnlineDictWeblio,
         url_template: "https://ejje.weblio.jp/content/{word}",
     },
     OnlineDictionary {
         id: "eijiro",
-        badge: "英",
+        badge: Badge::Localized(Text::OnlineDictEijiroBadge),
         name: Text::OnlineDictEijiro,
         url_template: "https://eow.alc.co.jp/search?q={word}",
     },
@@ -438,7 +451,7 @@ fn simplified_to_tw(text: &str) -> String {
         match ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2twp) {
             Ok(opencc) => Some(opencc),
             Err(error) => {
-                log::warn!(target: "字典", "無法初始化 S2TWP OpenCC 轉換器：{error}");
+                log::warn!(target: "Dictionary", "Failed to initialize S2TWP OpenCC converter: {error}");
                 None
             }
         }
@@ -469,11 +482,17 @@ fn build_definition(
         })
         .collect();
     let source_label = match (pack, language) {
-        (DictionaryPack::WordNet, DictionaryLanguage::English) => "EN · Open English WordNet",
-        (DictionaryPack::WordNet, _) => "英英 · Open English WordNet",
-        (DictionaryPack::Ecdict, DictionaryLanguage::TraditionalChinese) => "英漢 · ECDICT",
-        (DictionaryPack::Ecdict, _) => "英简 · ECDICT",
-        (DictionaryPack::Ejdict, _) => "英和 · EJDict-hand",
+        (DictionaryPack::WordNet, DictionaryLanguage::English) => {
+            Locale::English.text(Text::DictSourceWordNet)
+        }
+        (DictionaryPack::WordNet, _) => Locale::TraditionalChinese.text(Text::DictSourceWordNet),
+        (DictionaryPack::Ecdict, DictionaryLanguage::TraditionalChinese) => {
+            Locale::TraditionalChinese.text(Text::DictSourceEcdictTraditional)
+        }
+        (DictionaryPack::Ecdict, _) => {
+            Locale::SimplifiedChinese.text(Text::DictSourceEcdictSimplified)
+        }
+        (DictionaryPack::Ejdict, _) => Locale::Japanese.text(Text::DictSourceEjdict),
     };
     Definition {
         headword: headword.to_owned(),
@@ -610,7 +629,7 @@ impl Workspace {
             return;
         }
         if let Err(error) = language.save() {
-            log::warn!(target: "設定", "無法儲存字典語言設定：{error}");
+            log::warn!(target: "Settings", "Failed to save dictionary language preference: {error}");
             self.dictionary_language_save_failed = true;
             cx.notify();
             return;
@@ -650,7 +669,7 @@ impl Workspace {
         if self.dictionary_pack_remove_error == Some(pack) {
             self.dictionary_pack_remove_error = None;
         }
-        self.log(format!("正在下載 {}。", self.locale.text(pack.title())));
+        self.log(format!("Downloading {}.", Locale::English.text(pack.title())));
         self.dictionary_packs[slot] = PackStatus::Downloading(0, None);
         let sender = self.sender.clone();
         cx.background_executor()
@@ -678,10 +697,10 @@ impl Workspace {
                 self.dictionary_loading[slot] = false;
                 self.dictionary_indices[slot] = None;
                 self.refresh_vocabulary_definitions();
-                self.log(format!("已移除 {}。", self.locale.text(pack.title())));
+                self.log(format!("Removed {}.", Locale::English.text(pack.title())));
             }
             Err(error) => {
-                log::warn!(target: "字典", "{error:#}");
+                log::warn!(target: "Dictionary", "{error:#}");
                 self.dictionary_pack_remove_error = Some(pack);
             }
         }

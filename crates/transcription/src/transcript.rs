@@ -217,14 +217,14 @@ pub fn transcribe(
         },
         ..Default::default()
     });
-    let context =
-        WhisperContext::new_with_params(job.model, options).context("無法載入 Whisper 模型")?;
-    ensure!(!control.cancelled(), "轉錄已停止");
-    let mut state = context.create_state().context("無法初始化 Whisper")?;
+    let context = WhisperContext::new_with_params(job.model, options)
+        .context("Failed to load Whisper model")?;
+    ensure!(!control.cancelled(), "Transcription stopped");
+    let mut state = context.create_state().context("Failed to initialize Whisper")?;
     let duration_ms = duration.as_millis() as u64;
     let total_chunk_samples: usize = chunks.iter().map(|chunk| chunk.len()).sum::<usize>().max(1);
 
-    ensure!(!control.cancelled(), "轉錄已停止");
+    ensure!(!control.cancelled(), "Transcription stopped");
     on_ready();
 
     let mut decoder = ChunkDecoder {
@@ -241,7 +241,7 @@ pub fn transcribe(
     let mut processed_samples = 0usize;
 
     for chunk in chunks {
-        ensure!(!control.cancelled(), "轉錄已停止");
+        ensure!(!control.cancelled(), "Transcription stopped");
         let base_percent = ((processed_samples as u64 * 99) / total_chunk_samples as u64) as u8;
         let next_samples = processed_samples.saturating_add(chunk.len());
         let next_percent = ((next_samples as u64 * 99) / total_chunk_samples as u64) as u8;
@@ -297,7 +297,7 @@ fn plan_audio_chunks(
         Ok(chunks) if !chunks.is_empty() => chunks,
         Ok(_) => full,
         Err(error) => {
-            eprintln!("Silero VAD 切段失敗，改用整段辨識：{error:#}");
+            eprintln!("Silero VAD segmentation failed, falling back to full-audio recognition: {error:#}");
             full
         }
     }
@@ -341,10 +341,10 @@ impl ChunkDecoder<'_> {
             params.set_abort_callback(Some(abort_callback));
             params.set_abort_callback_user_data(abort_ptr);
         }
-        ensure!(!self.control.cancelled(), "轉錄已停止");
+        ensure!(!self.control.cancelled(), "Transcription stopped");
         let result = self.state.full(params, chunk_samples);
-        ensure!(!self.control.cancelled(), "轉錄已停止");
-        result.context("Whisper 轉錄失敗")?;
+        ensure!(!self.control.cancelled(), "Transcription stopped");
+        result.context("Whisper transcription failed")?;
 
         let segments_before = self.segments.len();
         self.collect_segments(offset_ms)?;
@@ -361,7 +361,7 @@ impl ChunkDecoder<'_> {
     fn collect_segments(&mut self, offset: u64) -> Result<()> {
         let duration_ms = self.duration_ms;
         for segment in self.state.as_iter() {
-            ensure!(!self.control.cancelled(), "轉錄已停止");
+            ensure!(!self.control.cancelled(), "Transcription stopped");
             let start = offset
                 .saturating_add(milliseconds(segment.start_timestamp()))
                 .clamp(self.last_end, duration_ms);

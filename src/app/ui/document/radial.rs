@@ -264,7 +264,7 @@ impl RadialGeometry {
         path.close();
 
         path.build()
-            .map_err(|error| log::warn!("無法繪製逐字稿選單扇區：{error}"))
+            .map_err(|error| log::warn!("Failed to build radial menu sector path: {error}"))
             .ok()
     }
 
@@ -290,7 +290,7 @@ impl RadialGeometry {
         path.close();
 
         path.build()
-            .map_err(|error| log::warn!("無法繪製逐字稿選單指示弧線：{error}"))
+            .map_err(|error| log::warn!("Failed to build radial menu indicator arc path: {error}"))
             .ok()
     }
 }

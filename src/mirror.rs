@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     path::Path,
@@ -8,6 +9,51 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadErrorKind {
+    Integrity,
+    DiskWrite,
+}
+
+#[derive(Debug)]
+pub struct DownloadError {
+    pub kind: DownloadErrorKind,
+    message: &'static str,
+    source: Option<io::Error>,
+}
+
+impl DownloadError {
+    pub(crate) const fn integrity(message: &'static str) -> Self {
+        Self {
+            kind: DownloadErrorKind::Integrity,
+            message,
+            source: None,
+        }
+    }
+
+    pub(crate) const fn disk_write(message: &'static str, source: io::Error) -> Self {
+        Self {
+            kind: DownloadErrorKind::DiskWrite,
+            message,
+            source: Some(source),
+        }
+    }
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for DownloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 
 const USER_AGENT: &str = "ListenFolio";
 const PROBE_BYTES: u64 = 512 * 1024;
@@ -75,8 +121,8 @@ pub fn sha256_reader(reader: impl Read) -> io::Result<String> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
-    sha256_reader(file).with_context(|| format!("無法讀取 {}", path.display()))
+    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    sha256_reader(file).with_context(|| format!("Failed to read {}", path.display()))
 }
 
 #[derive(Clone, Copy)]
@@ -112,7 +158,7 @@ pub fn order_by_speed(candidates: &[MirrorCandidate<'_>], log_target: &str) -> V
                 let winner = candidates[outcome.index];
                 log::info!(
                     target: log_target,
-                    "測速選擇下載來源：{}（{} KB / {:.2}s）",
+                    "Selected download mirror: {} ({} KB / {:.2}s)",
                     winner.label,
                     bytes.div_ceil(1024),
                     elapsed.as_secs_f64()
@@ -122,14 +168,17 @@ pub fn order_by_speed(candidates: &[MirrorCandidate<'_>], log_target: &str) -> V
             Err(error) => {
                 log::debug!(
                     target: log_target,
-                    "測速略過來源 {}：{error:#}",
+                    "Skipped mirror {} during speed probe: {error:#}",
                     candidates[outcome.index].label
                 );
             }
         }
     }
 
-    log::warn!(target: log_target, "下載來源測速未取得回應，將依預設順序嘗試。");
+    log::warn!(
+        target: log_target,
+        "Mirror speed probe received no response; trying default order."
+    );
     default_order
 }
 
@@ -199,7 +248,10 @@ impl<'a> DownloadState<'a> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|&size| size > 0);
             if let Some(size) = total {
-                ensure!(size <= limit, "遠端檔案大小超出預期上限");
+                ensure!(
+                    size <= limit,
+                    DownloadError::integrity("Remote file size exceeds expected limit")
+                );
             }
             self.known_total = total;
             self.byte_limit = total.unwrap_or(limit);
@@ -220,22 +272,29 @@ impl<'a> DownloadState<'a> {
         loop {
             let count = reader
                 .read(&mut self.buffer)
-                .context("下載讀取中斷")
+                .context("Download read interrupted")
                 .map_err(StreamError::Read)?;
             if count == 0 {
                 return Ok(());
             }
-            let next_received = self
-                .received
-                .checked_add(count as u64)
-                .ok_or_else(|| StreamError::Fatal(anyhow!("下載檔案大小超出預期")))?;
+            let next_received = self.received.checked_add(count as u64).ok_or_else(|| {
+                StreamError::Fatal(anyhow!(DownloadError::integrity(
+                    "Downloaded file size exceeds expected limit"
+                )))
+            })?;
             if next_received > self.byte_limit {
-                return Err(StreamError::Fatal(anyhow!("下載檔案大小超出預期")));
+                return Err(StreamError::Fatal(anyhow!(DownloadError::integrity(
+                    "Downloaded file size exceeds expected limit"
+                ))));
             }
             self.output
                 .write_all(&self.buffer[..count])
-                .context("無法寫入暫存檔，請確認磁碟空間")
-                .map_err(StreamError::Fatal)?;
+                .map_err(|error| {
+                    StreamError::Fatal(anyhow!(DownloadError::disk_write(
+                        "Failed to write temporary file; check disk space",
+                        error,
+                    )))
+                })?;
             self.received = next_received;
             self.hash.update(&self.buffer[..count]);
             if self.last_update.elapsed() >= PROGRESS_INTERVAL {
@@ -301,7 +360,7 @@ pub fn download_stream(
     let response = http_agent(DOWNLOAD_CONNECT_TIMEOUT, spec.read_timeout)
         .get(spec.url)
         .call()
-        .context("無法連線下載檔案")?;
+        .context("Failed to connect to download file")?;
     let total = spec.known_total.or_else(|| {
         response
             .header("Content-Length")
@@ -309,7 +368,10 @@ pub fn download_stream(
             .filter(|&size| size > 0)
     });
     if let Some(size) = total {
-        ensure!(size <= spec.byte_limit, "遠端檔案大小超出預期上限");
+        ensure!(
+            size <= spec.byte_limit,
+            DownloadError::integrity("Remote file size exceeds expected limit")
+        );
     }
     on_progress(0, total);
 
@@ -320,17 +382,25 @@ pub fn download_stream(
     let mut last_update = Instant::now();
 
     loop {
-        let count = reader.read(&mut buffer).context("下載讀取中斷")?;
+        let count = reader.read(&mut buffer).context("Download read interrupted")?;
         if count == 0 {
             break;
         }
-        let next = downloaded
-            .checked_add(count as u64)
-            .ok_or_else(|| anyhow!("下載檔案大小超出預期上限"))?;
-        ensure!(next <= spec.byte_limit, "下載檔案大小超出預期上限");
-        output
-            .write_all(&buffer[..count])
-            .context("無法寫入暫存檔，請確認磁碟空間")?;
+        let next = downloaded.checked_add(count as u64).ok_or_else(|| {
+            anyhow!(DownloadError::integrity(
+                "Downloaded file size exceeds expected limit"
+            ))
+        })?;
+        ensure!(
+            next <= spec.byte_limit,
+            DownloadError::integrity("Downloaded file size exceeds expected limit")
+        );
+        output.write_all(&buffer[..count]).map_err(|error| {
+            anyhow!(DownloadError::disk_write(
+                "Failed to write temporary file; check disk space",
+                error,
+            ))
+        })?;
         if let Some(hasher) = &mut hash {
             hasher.update(&buffer[..count]);
         }
@@ -340,11 +410,14 @@ pub fn download_stream(
             last_update = Instant::now();
         }
     }
-    ensure!(downloaded > 0, "下載的檔案為空");
+    ensure!(
+        downloaded > 0,
+        DownloadError::integrity("Downloaded file is empty")
+    );
     if let (Some(expected), Some(hasher)) = (spec.expected_sha256, hash) {
         ensure!(
             format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected),
-            "下載檔案 SHA-256 校驗失敗"
+            DownloadError::integrity("Downloaded file SHA-256 checksum mismatch")
         );
     }
     on_progress(downloaded, total.or(Some(downloaded)));
@@ -382,7 +455,7 @@ fn download_with_resume(
                 resume_attempts += 1;
                 log::warn!(
                     target: request.log_target,
-                    "下載提早結束（已接收 {} MB），嘗試第 {resume_attempts} 次續傳",
+                    "Download ended early ({} MB received), attempting resume #{resume_attempts}",
                     state.received / (1024 * 1024)
                 );
             }
@@ -393,7 +466,7 @@ fn download_with_resume(
                 resume_attempts += 1;
                 log::warn!(
                     target: request.log_target,
-                    "下載中斷（已接收 {} MB），嘗試第 {resume_attempts} 次續傳：{error:#}",
+                    "Download interrupted ({} MB received), attempting resume #{resume_attempts}: {error:#}",
                     state.received / (1024 * 1024)
                 );
             }
@@ -401,13 +474,19 @@ fn download_with_resume(
         }
     }
 
-    ensure!(state.received > 0, "下載的檔案為空");
+    ensure!(
+        state.received > 0,
+        DownloadError::integrity("Downloaded file is empty")
+    );
     if let Some(expected_len) = state.known_total {
-        ensure!(state.received == expected_len, "下載的檔案不完整");
+        ensure!(
+            state.received == expected_len,
+            DownloadError::integrity("Downloaded file is incomplete")
+        );
     }
     ensure!(
         format!("{:x}", state.hash.finalize()).eq_ignore_ascii_case(request.expected_sha256),
-        "下載檔案 SHA-256 校驗失敗"
+        DownloadError::integrity("Downloaded file SHA-256 checksum mismatch")
     );
     on_progress(state.received, state.known_total.or(Some(state.received)));
     Ok(state.received)
@@ -431,7 +510,7 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
         .call()?;
     ensure!(
         matches!(response.status(), 200 | 206),
-        "非預期的測速回應狀態碼：{}",
+        "Unexpected speed probe status code: {}",
         response.status()
     );
     let mut reader = response.into_reader().take(limit);
@@ -444,7 +523,7 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
         }
         total += count as u64;
     }
-    ensure!(total > 0, "測速回應為空");
+    ensure!(total > 0, "Speed probe response is empty");
     Ok((total, started.elapsed()))
 }
 
@@ -457,7 +536,7 @@ fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<ureq::Resp
     if offset > 0 {
         request = request.set("Range", &format!("bytes={offset}-"));
     }
-    request.call().context("無法連線下載檔案")
+    request.call().context("Failed to connect to download file")
 }
 
 fn validate_content_range(header: Option<&str>, expected_offset: u64) -> Result<()> {
@@ -467,7 +546,7 @@ fn validate_content_range(header: Option<&str>, expected_offset: u64) -> Result<
             .get(..expected_prefix.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&expected_prefix))
     });
-    ensure!(valid, "伺服器回傳的續傳區間不符預期");
+    ensure!(valid, "Server returned unexpected resume range");
     Ok(())
 }
 
@@ -545,7 +624,7 @@ mod tests {
                     url: &fast_url,
                 },
             ],
-            "測試",
+            "test",
         );
         assert_eq!(order, vec![1, 0]);
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -599,7 +678,7 @@ mod tests {
                 url: &url,
                 expected_len: payload.len() as u64,
                 expected_sha256: &expected_sha,
-                log_target: "測試",
+                log_target: "test",
             },
             &mut file,
             &mut |bytes| reported = bytes,
@@ -664,7 +743,7 @@ mod tests {
                 url: &url,
                 byte_limit: 1024,
                 expected_sha256: &expected_sha,
-                log_target: "測試",
+                log_target: "test",
             },
             &mut file,
             &mut |bytes, total| updates.push((bytes, total)),
@@ -700,14 +779,14 @@ mod tests {
                 url: &url,
                 byte_limit: 16,
                 expected_sha256: &"0".repeat(64),
-                log_target: "測試",
+                log_target: "test",
             },
             &mut file,
             &mut |_, _| {},
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("超出預期"));
+        assert!(error.to_string().contains("exceeds expected limit"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         handle.join().unwrap();
     }

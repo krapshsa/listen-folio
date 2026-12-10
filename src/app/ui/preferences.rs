@@ -41,7 +41,10 @@ impl RadialStyle {
         match app_dirs::config_dir().and_then(|dir| Self::load(&dir)) {
             Ok(style) => style,
             Err(error) => {
-                log::warn!(target: "設定", "無法讀取放射選單樣式設定：{error}");
+                log::warn!(
+                    target: "Settings",
+                    "Failed to read radial menu style preference: {error}"
+                );
                 Self::default()
             }
         }
@@ -159,7 +162,10 @@ impl Workspace {
             return;
         }
         if let Err(error) = locale.save() {
-            log::warn!(target: "設定", "無法儲存介面語言設定：{error}");
+            log::warn!(
+                target: "Settings",
+                "Failed to save interface language preference: {error}"
+            );
             self.language_save_failed = true;
             cx.notify();
             return;
@@ -189,7 +195,10 @@ impl Workspace {
             return;
         }
         if let Err(error) = style.save() {
-            log::warn!(target: "設定", "無法儲存放射選單樣式設定：{error}");
+            log::warn!(
+                target: "Settings",
+                "Failed to save radial menu style preference: {error}"
+            );
             self.radial_style_save_failed = true;
             cx.notify();
             return;

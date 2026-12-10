@@ -64,9 +64,16 @@ impl Entry {
     }
 
     pub(super) fn media_type(&self, locale: Locale) -> &str {
-        match self.metadata.media_type.as_str() {
-            "音訊" => locale.text(Text::Audio),
-            label => label,
+        let label = self.metadata.media_type.as_str();
+        if Locale::ALL.iter().any(|item| item.text(Text::Audio) == label) {
+            locale.text(Text::Audio)
+        } else if Locale::ALL
+            .iter()
+            .any(|item| item.text(Text::WebMedia) == label)
+        {
+            locale.text(Text::WebMedia)
+        } else {
+            label
         }
     }
 
@@ -106,7 +113,10 @@ impl Entry {
     }
 
     pub(super) fn load_document_and_vocabulary(&self) -> Result<(Vec<Lookup>, Option<Document>)> {
-        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
         let _lock = lock_history(root)?;
         let lookups = self.load_vocabulary()?;
         if lookups.is_empty() {
@@ -121,12 +131,15 @@ impl Entry {
         transcript: &Transcript,
         span: WordSpan,
     ) -> Result<Option<Vec<Lookup>>> {
-        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
         let _lock = lock_history(root)?;
         let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
         ensure!(
             metadata.created_at == self.metadata.created_at,
-            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+            "Transcript changed on disk; reopen ListenFolio and try again."
         );
         let merged_vocabulary = if span.is_merged() {
             let mut saved = self.load_vocabulary()?;
@@ -139,7 +152,10 @@ impl Entry {
         let previous_transcript = if merged_vocabulary.as_ref().is_some_and(|(_, changed)| *changed)
         {
             Some(fs::read(&transcript_path).with_context(|| {
-                format!("無法讀取原逐字稿「{}」", transcript_path.display())
+                format!(
+                    "Failed to read original transcript \"{}\"",
+                    transcript_path.display()
+                )
             })?)
         } else {
             None
@@ -177,12 +193,15 @@ impl Entry {
         pending: impl Iterator<Item = &'a Lookup>,
         removed: Option<(usize, usize)>,
     ) -> Result<Vec<Lookup>> {
-        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
         let _lock = lock_history(root)?;
         let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
         ensure!(
             metadata.created_at == self.metadata.created_at,
-            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+            "Transcript changed on disk; reopen ListenFolio and try again."
         );
         let mut saved = self.load_vocabulary()?;
         let previous_len = saved.len();
@@ -203,22 +222,30 @@ impl Entry {
     }
 
     fn rename(&self, RenameTitle(title): RenameTitle) -> Result<Self> {
-        let root = self.folder.parent().context("找不到逐字稿的上層資料夾")?;
-        let _lock = lock_history(root).context("無法鎖定逐字稿資料目錄")?;
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
+        let _lock = lock_history(root).context("Failed to lock transcript history directory")?;
         let folder = root.join(&title);
         let mut metadata: Metadata = read_json(&self.folder.join(METADATA))?;
         ensure!(
             metadata.created_at == self.metadata.created_at,
-            "這份逐字稿已移動，請重新開啟 ListenFolio 後再試。"
+            "Transcript moved on disk; reopen ListenFolio and try again."
         );
         if folder != self.folder {
-            let parent = root.canonicalize().context("找不到逐字稿資料目錄")?;
-            let source = self.folder.file_name().context("找不到逐字稿資料夾名稱")?;
+            let parent = root
+                .canonicalize()
+                .context("Missing transcript history directory")?;
+            let source = self
+                .folder
+                .file_name()
+                .context("Missing transcript folder name")?;
             metadata.title = metadata.title_in(&self.folder).to_owned();
             // Until the move finishes, readers still see the title of the original folder.
             metadata.pending_title = Some(title.clone());
             write_json(&self.folder.join(METADATA), &metadata)
-                .context("無法儲存新名稱，請確認資料夾可寫入。")?;
+                .context("Failed to save new title; ensure the folder is writable.")?;
             rename::move_folder(&parent.join(source), &parent.join(&title))
                 .map_err(rename_folder_error)?;
         }
@@ -226,31 +253,42 @@ impl Entry {
         metadata.pending_title = None;
         let result = write_json(&folder.join(METADATA), &metadata);
         if folder == self.folder {
-            result.context("無法儲存新名稱，請確認資料夾可寫入。")?;
+            result.context("Failed to save new title; ensure the folder is writable.")?;
         } else if let Err(error) = result {
             // A matching pending title already records the move if this write fails.
-            log::warn!(target: "歷史", "{error:#}");
+            log::warn!(target: "History", "{error:#}");
         }
         Ok(Self { folder, metadata })
     }
 
     fn stage_deletion(&self, root: &Path) -> Result<tempfile::TempDir> {
-        let _lock = lock_history(root).context("無法鎖定逐字稿資料目錄")?;
-        let root = root.canonicalize().context("找不到逐字稿資料目錄")?;
-        let name = self.folder.file_name().context("找不到逐字稿資料夾名稱")?;
-        let folder = self.folder.canonicalize().context("找不到這份逐字稿")?;
-        ensure!(folder == root.join(name), "這份逐字稿不在歷史資料目錄內。");
+        let _lock = lock_history(root).context("Failed to lock transcript history directory")?;
+        let root = root
+            .canonicalize()
+            .context("Missing transcript history directory")?;
+        let name = self
+            .folder
+            .file_name()
+            .context("Missing transcript folder name")?;
+        let folder = self
+            .folder
+            .canonicalize()
+            .context("Transcript folder not found")?;
+        ensure!(
+            folder == root.join(name),
+            "Transcript folder is outside the history directory."
+        );
         let metadata: Metadata = read_json(&folder.join(METADATA))?;
         ensure!(
             metadata.created_at == self.metadata.created_at,
-            "這份逐字稿已變更，請重新開啟 ListenFolio 後再試。"
+            "Transcript changed on disk; reopen ListenFolio and try again."
         );
         let staging = tempfile::Builder::new()
             .prefix(".deleted-")
             .tempdir_in(&root)?;
         // Move the archive out of the history list before recursive cleanup can fail.
         rename::move_folder(&folder, &staging.path().join("archive"))
-            .context("無法移除逐字稿資料夾，請關閉使用該資料夾的程式後再試。")?;
+            .context("Failed to remove transcript folder; close programs using it and try again.")?;
         Ok(staging)
     }
 
@@ -260,7 +298,12 @@ impl Entry {
         Ok(staging
             .close()
             .err()
-            .map(|error| format!("已移除逐字稿，但無法清理「{}」：{error}", path.display())))
+            .map(|error| {
+                format!(
+                    "Removed transcript, but failed to clean up \"{}\": {error}",
+                    path.display()
+                )
+            }))
     }
 }
 
@@ -278,10 +321,9 @@ fn lock_history(root: &Path) -> io::Result<File> {
 fn rename_folder_error(error: io::Error) -> anyhow::Error {
     match error.kind() {
         io::ErrorKind::AlreadyExists => anyhow!(Text::DuplicateName),
-        io::ErrorKind::PermissionDenied => {
-            anyhow!(error).context("無法重新命名資料夾，請關閉使用該資料夾的程式或檢查權限。")
-        }
-        _ => anyhow!(error).context("無法重新命名逐字稿資料夾"),
+        io::ErrorKind::PermissionDenied => anyhow!(error)
+            .context("Failed to rename folder; close programs using it or check permissions."),
+        _ => anyhow!(error).context("Failed to rename transcript folder"),
     }
 }
 
@@ -308,7 +350,11 @@ fn cleanup_orphaned_deletions(root: &Path) {
                 .is_some_and(|name| name.starts_with(".deleted-"))
             && let Err(error) = fs::remove_dir_all(&path)
         {
-            log::warn!(target: "歷史", "無法清理殘留刪除暫存 {}：{error}", path.display());
+            log::warn!(
+                target: "History",
+                "Failed to clean up orphaned deletion staging {}: {error}",
+                path.display()
+            );
         }
     }
 }
@@ -317,21 +363,25 @@ fn scan(root: &Path) -> Result<Vec<Entry>> {
     let folders = match root.read_dir() {
         Ok(folders) => folders,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).context("無法讀取逐字稿資料夾"),
+        Err(error) => return Err(error).context("Failed to read transcript history directory"),
     };
     let mut entries = Vec::new();
     for folder in folders {
         let folder = match folder {
             Ok(folder) => folder,
             Err(error) => {
-                log::warn!(target: "歷史", "略過無法讀取的逐字稿項目：{error}");
+                log::warn!(target: "History", "Skipping unreadable transcript entry: {error}");
                 continue;
             }
         };
         let is_dir = match folder.file_type() {
             Ok(file_type) => file_type.is_dir(),
             Err(error) => {
-                log::warn!(target: "歷史", "無法檢查 {}：{error}", folder.path().display());
+                log::warn!(
+                    target: "History",
+                    "Failed to inspect {}: {error}",
+                    folder.path().display()
+                );
                 continue;
             }
         };
@@ -355,7 +405,7 @@ fn scan(root: &Path) -> Result<Vec<Entry>> {
                 if error
                     .downcast_ref::<io::Error>()
                     .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
-            Err(error) => log::warn!(target: "歷史", "{error:#}"),
+            Err(error) => log::warn!(target: "History", "{error:#}"),
         }
     }
     Ok(entries)
@@ -367,11 +417,11 @@ pub(in crate::app) fn store(
     audio: &Audio,
     transcript: &Transcript,
 ) -> Result<Entry> {
-    fs::create_dir_all(root).context("無法建立逐字稿資料目錄")?;
+    fs::create_dir_all(root).context("Failed to create transcript history directory")?;
     let folder = tempfile::Builder::new()
         .prefix("transcript-")
         .tempdir_in(root)
-        .context("無法建立這份逐字稿的資料夾")?;
+        .context("Failed to create transcript folder")?;
     copy_media(&audio.path, &folder.path().join(AUDIO))?;
     copy_original(source, audio.video.as_deref(), folder.path())?;
     write_json(&folder.path().join(TRANSCRIPT), transcript)?;
@@ -395,7 +445,7 @@ fn copy_original(source: &Source, video: Option<&Path>, folder: &Path) -> Result
             copy_media(path, &folder.join(original))?;
         }
     } else if let Some(path) = video {
-        let name = path.file_name().context("找不到影片檔名")?;
+        let name = path.file_name().context("Missing video filename")?;
         copy_media(path, &folder.join(name))?;
     }
     Ok(())
@@ -415,7 +465,7 @@ impl Metadata {
             pending_title: None,
             source_name: source.name(Locale::default()),
             source_url: source.source_link().map(|link| link.url),
-            media_type: source.label(Locale::default()).to_owned(),
+            media_type: source.label(Locale::English).to_owned(),
             duration,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -432,17 +482,17 @@ fn copy_media(from: &Path, to: &Path) -> Result<()> {
         io::copy(&mut original, &mut archived)?;
         archived.sync_all()
     };
-    copy().with_context(|| format!("無法儲存媒體「{}」", from.display()))
+    copy().with_context(|| format!("Failed to archive media \"{}\"", from.display()))
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let read = || -> Result<T> { Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?) };
-    read().with_context(|| format!("無法讀取「{}」", path.display()))
+    read().with_context(|| format!("Failed to read \"{}\"", path.display()))
 }
 
 fn write_json(path: &Path, record: &impl Serialize) -> Result<()> {
     let write = || -> Result<()> {
-        let parent = path.parent().context("找不到逐字稿資料夾")?;
+        let parent = path.parent().context("Missing transcript folder")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         {
             let mut writer = BufWriter::new(file.as_file_mut());
@@ -453,7 +503,7 @@ fn write_json(path: &Path, record: &impl Serialize) -> Result<()> {
         file.persist(path)?;
         Ok(())
     };
-    write().with_context(|| format!("無法儲存「{}」", path.display()))
+    write().with_context(|| format!("Failed to save \"{}\"", path.display()))
 }
 
 impl Workspace {
@@ -612,12 +662,12 @@ impl Workspace {
                     self.reset_document(cx);
                 }
                 if let Some(warning) = &cleanup_warning {
-                    log::warn!(target: "歷史", "{warning}");
+                    log::warn!(target: "History", "{warning}");
                 }
                 self.history_open_error = cleanup_warning.map(|_| Text::HistoryCleanupFailed);
             }
             Err(error) => {
-                log::error!(target: "歷史", "無法刪除逐字稿：{error:#}");
+                log::error!(target: "History", "Failed to delete transcript: {error:#}");
                 self.history_open_error = Some(Text::HistoryDeleteFailed);
                 if self.is_active_history(folder) {
                     self.restore_history_media(resume_at, cx);
@@ -775,7 +825,7 @@ impl Workspace {
                 window.focus(next_focus);
             }
             Err(error) => {
-                log::error!(target: "歷史", "無法重新命名逐字稿：{error:#}");
+                log::error!(target: "History", "Failed to rename transcript: {error:#}");
                 if let Some(rename) = &mut self.history_rename {
                     rename.state = RenameState::Editing(Some(
                         error
@@ -974,7 +1024,7 @@ impl Workspace {
                 self.ensure_dictionaries_loaded(cx);
             }
             Err(error) => {
-                log::error!(target: "歷史", "{error:#}");
+                log::error!(target: "History", "{error:#}");
                 self.history_open_error = Some(Text::HistoryOpenFailed);
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
@@ -1092,7 +1142,7 @@ mod tests {
         assert_eq!(reopened.title(), "訪談");
         assert_eq!(fs::read(reopened.audio_path())?, b"playback audio");
         assert_eq!(
-            fs::read(reopened.media().video.context("找不到已儲存的影片")?)?,
+            fs::read(reopened.media().video.context("missing archived video")?)?,
             b"original video"
         );
         assert_eq!(second.load_document()?.plain_text(), "hello\n");
@@ -1120,8 +1170,10 @@ mod tests {
             },
         )?;
         download.close()?;
-        let entry = scan(history.path())?.pop().context("找不到歷史逐字稿")?;
-        let archived = entry.media().video.context("找不到已儲存的影片")?;
+        let entry = scan(history.path())?
+            .pop()
+            .context("missing history transcript")?;
+        let archived = entry.media().video.context("missing archived video")?;
         assert_eq!(fs::read(archived)?, b"downloaded video");
         Ok(())
     }
@@ -1306,7 +1358,7 @@ mod tests {
                 pending_title: None,
                 source_name: format!("{folder}.mp3"),
                 source_url: None,
-                media_type: "音訊".into(),
+                media_type: "Audio".into(),
                 duration: Duration::from_secs(10),
                 created_at: Duration::from_secs(created_secs),
                 hints: TranscriptionHints::default(),
@@ -1367,15 +1419,15 @@ mod tests {
         let reloaded_youtube = entries
             .iter()
             .find(|entry| entry.folder == renamed_youtube.folder)
-            .context("找不到重新命名後的 YouTube 逐字稿")?;
+            .context("missing renamed YouTube transcript")?;
         let reloaded_x = entries
             .iter()
             .find(|entry| entry.folder == x.folder)
-            .context("找不到 X 逐字稿")?;
+            .context("missing X transcript")?;
         let reloaded_mp3 = entries
             .iter()
             .find(|entry| entry.folder == mp3.folder)
-            .context("找不到 MP3 網址逐字稿")?;
+            .context("missing MP3 URL transcript")?;
 
         assert_eq!(
             reloaded_youtube.source_link(),

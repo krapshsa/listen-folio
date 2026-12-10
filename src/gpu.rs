@@ -66,7 +66,7 @@ fn wait(
     output: &mut ChildLog,
 ) -> Result<ExitStatus> {
     crate::child_process::wait_with_log(child, output, interrupted, |_| true)?
-        .context("Vulkan 程序已中止")
+        .context("Vulkan process aborted")
 }
 
 pub fn probe(worker: &Worker) -> Result<ProbedGpu> {
@@ -77,7 +77,7 @@ pub fn probe(worker: &Worker) -> Result<ProbedGpu> {
         .stdout(output.try_clone()?)
         .stderr(logs.writer()?)
         .spawn()
-        .context("無法啟動 Vulkan 程序")?;
+        .context("Failed to start Vulkan process")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let start = Instant::now();
     let status = wait(
@@ -85,15 +85,18 @@ pub fn probe(worker: &Worker) -> Result<ProbedGpu> {
         || start.elapsed() > Duration::from_secs(15),
         &mut logs,
     )
-    .context("Vulkan 初始化逾時")?;
+    .context("Vulkan initialization timed out")?;
     check_exit(status, &logs)?;
     output.rewind()?;
-    let response = parse_probe_stdout(output).context("Vulkan 加速程式回應格式無效")?;
-    ensure!(response.version == WORKER_VERSION, "Vulkan 加速程式版本不相容");
+    let response = parse_probe_stdout(output).context("Invalid Vulkan worker response format")?;
+    ensure!(
+        response.version == WORKER_VERSION,
+        "Incompatible Vulkan worker version"
+    );
     if let Some(device) = &response.device_name {
-        log::info!(target: "Vulkan", "GPU 初始化成功（{} · {device}）。", response.version);
+        log::info!(target: "Vulkan", "GPU initialized ({} · {device}).", response.version);
     } else {
-        log::info!(target: "Vulkan", "GPU 初始化成功（{}）。", response.version);
+        log::info!(target: "Vulkan", "GPU initialized ({}).", response.version);
     }
     Ok(ProbedGpu {
         worker: worker.clone(),
@@ -107,9 +110,9 @@ fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
     }
     let detail = output.tail()?;
     if detail.is_empty() {
-        bail!("Vulkan 程序執行失敗 ({status})。請確認顯示卡驅動程式與套件完整性。");
+        bail!("Vulkan worker failed ({status}). Verify graphics drivers and package integrity.");
     }
-    bail!("Vulkan 程序執行失敗 ({status})：{detail}")
+    bail!("Vulkan worker failed ({status}): {detail}")
 }
 
 pub struct TranscribeOptions<'a> {
@@ -125,7 +128,7 @@ pub fn transcribe(
     control: &TranscriptionControl,
     on_ready: impl FnOnce() + Send,
 ) -> Result<Transcript> {
-    ensure!(!control.cancelled(), "轉錄已停止");
+    ensure!(!control.cancelled(), "Transcription cancelled");
     let output = tempfile::tempdir()?;
     let result_file = output.path().join("transcript.json");
     let mut logs = ChildLog::new("Vulkan", output.path())?;
@@ -137,17 +140,20 @@ pub fn transcribe(
         decoding: options.decoding,
         vad_model: options.vad_model.map(Path::to_path_buf),
     };
-    let writer = File::create(&job_file).context("無法建立 Vulkan 工作設定檔")?;
-    serde_json::to_writer(writer, &job).context("無法寫入 Vulkan 工作設定檔")?;
+    let writer = File::create(&job_file).context("Failed to create Vulkan job config file")?;
+    serde_json::to_writer(writer, &job).context("Failed to write Vulkan job config file")?;
     let mut child = command(worker)
         .arg(JOB_ARGUMENT)
         .arg(&job_file)
         .stdout(Stdio::piped())
         .stderr(logs.writer()?)
         .spawn()
-        .context("無法啟動 Vulkan 轉錄")?;
+        .context("Failed to start Vulkan transcription")?;
     let job_handle = crate::child_process::bind_child_to_parent(&mut child)?;
-    let stdout = child.stdout.take().context("無法取得 Vulkan 轉錄輸出")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Failed to capture Vulkan transcription output")?;
     let status = thread::scope(|scope| {
         scope.spawn(move || {
             let mut ready = Some(on_ready);
@@ -175,7 +181,7 @@ fn parse_probe_stdout(reader: impl Read) -> Result<ProbeResponse> {
         .take(MAX_PROBE_STDOUT_BYTES)
         .read_to_end(&mut raw)?;
     let text = String::from_utf8_lossy(&raw);
-    ProbeResponse::parse(&text).context("Vulkan 加速程式回應格式無效")
+    ProbeResponse::parse(&text).context("Invalid Vulkan worker response format")
 }
 
 fn read_capped_line(
@@ -245,15 +251,15 @@ fn confirm_vulkan_backend(reader: impl Read) -> Result<()> {
     }
     ensure!(
         used_vulkan && !failed_vulkan,
-        "Whisper 未確認使用 Vulkan 後端"
+        "Whisper did not confirm using the Vulkan backend"
     );
     Ok(())
 }
 
 fn read_transcript(path: &Path, control: &TranscriptionControl) -> Result<Transcript> {
-    let result = File::open(path).context("找不到 Vulkan 逐字稿")?;
+    let result = File::open(path).context("Vulkan transcript file not found")?;
     let transcript =
-        serde_json::from_reader(BufReader::new(result)).context("無法讀取 Vulkan 逐字稿")?;
+        serde_json::from_reader(BufReader::new(result)).context("Failed to read Vulkan transcript")?;
     // A short run can exit before the worker's periodic progress report.
     control.set_progress(100);
     Ok(transcript)
@@ -269,10 +275,10 @@ mod tests {
     #[ignore = "requires a Vulkan release or debug build, a Vulkan GPU, a model, and an MP3 fixture"]
     fn transcribes_with_vulkan_worker() -> Result<()> {
         let model = std::env::var_os("LISTENFOLIO_GPU_TEST_MODEL")
-            .context("設定 LISTENFOLIO_GPU_TEST_MODEL")?;
+            .context("Set LISTENFOLIO_GPU_TEST_MODEL")?;
         let audio = std::env::var_os("LISTENFOLIO_GPU_TEST_AUDIO")
-            .context("設定 LISTENFOLIO_GPU_TEST_AUDIO")?;
-        let worker = worker().context("找不到 listenfolio-vulkan.exe 或 vulkan-1.dll")?;
+            .context("Set LISTENFOLIO_GPU_TEST_AUDIO")?;
+        let worker = worker().context("listenfolio-vulkan.exe or vulkan-1.dll not found")?;
         let probed = probe(&worker)?;
         let transcript = transcribe(
             &probed.worker,
@@ -321,7 +327,9 @@ mod tests {
         assert!(saw_ready);
         assert_eq!(control.progress(), 80);
 
-        let mut stderr_bytes = "載入中繼資料與驅動日誌\n".repeat(2_500).into_bytes();
+        let mut stderr_bytes = "Loading metadata and driver log line\n"
+            .repeat(2_500)
+            .into_bytes();
         stderr_bytes.extend_from_slice(b"non-utf8 \xff\xfe line\n");
         stderr_bytes.extend_from_slice(b"ggml_vulkan: using Vulkan0 backend\n");
         assert!(confirm_vulkan_backend(std::io::Cursor::new(stderr_bytes.clone())).is_ok());

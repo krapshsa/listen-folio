@@ -553,7 +553,7 @@ impl Workspace {
         let parakeet_audit = model::load_parakeet_audit();
         log::info!(
             target: "App",
-            "ListenFolio 已啟動，正在檢查語音辨識模型（預設 {}）。",
+            "ListenFolio started; checking speech recognition models (default: {}).",
             selected_model.label()
         );
         let (sender, receiver) = async_channel::unbounded();
@@ -891,7 +891,7 @@ impl Workspace {
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme = self.theme.toggle();
         if let Err(error) = self.theme.save() {
-            self.log(format!("無法儲存主題偏好：{error}"));
+            self.log(format!("Failed to save theme preference: {error}"));
         }
         self.theme_motion
             .animate_to(self.theme.darkness(), Instant::now());
@@ -1074,7 +1074,7 @@ impl Workspace {
         match update::launch_updater(staged) {
             Ok(()) => cx.quit(),
             Err(error) => {
-                log::error!(target: "更新", "無法啟動更新程序：{:#}", error.detail);
+                log::error!(target: "Update", "Failed to launch updater: {:#}", error.detail);
                 *apply_failed = true;
                 cx.notify();
             }
@@ -1084,7 +1084,7 @@ impl Workspace {
     fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
         let next = !self.auto_check_updates;
         if let Err(error) = update::save_auto_check(next) {
-            log::warn!(target: "更新", "無法儲存自動檢查更新設定：{error}");
+            log::warn!(target: "Update", "Failed to save auto-update preference: {error}");
             self.auto_check_updates_save_failed = true;
             cx.notify();
             return;
@@ -1152,7 +1152,7 @@ impl Workspace {
         }
         let generation = &mut self.tool_check_generation[tool as usize];
         *generation = generation.wrapping_add(1);
-        self.log(format!("正在下載 {}。", tool.label()));
+        self.log(format!("Downloading {}.", tool.label()));
         self.import_tools[tool as usize] = ToolStatus::Downloading(0, None);
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1233,7 +1233,7 @@ impl Workspace {
     }
 
     fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
-        log::warn!(target: "匯入", "{error}");
+        log::warn!(target: "Import", "{error}");
         self.url_error = Some(error);
         cx.notify();
     }
@@ -1395,7 +1395,7 @@ impl Workspace {
     }
 
     fn accept_source(&mut self, source: import::Source, cx: &mut Context<Self>) {
-        log::info!(target: "匯入", "已匯入 {}。", source.label(Locale::default()));
+        log::info!(target: "Import", "Imported {}.", source.label(Locale::English));
         self.reset_document(cx);
         self.source = Some(source);
         self.start_transcription(cx);
@@ -1546,9 +1546,9 @@ impl Workspace {
         }
         self.selected_model = kind;
         if let Err(error) = model::save_preferred(kind) {
-            log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
+            log::warn!(target: "Whisper", "Failed to save model preference: {error}");
         }
-        self.log(format!("切換語音模型為 {}。", kind.label()));
+        self.log(format!("Switched speech model to {}.", kind.label()));
         cx.notify();
     }
 
@@ -1558,7 +1558,7 @@ impl Workspace {
         }
         self.parakeet_audit = enabled;
         if let Err(error) = model::save_parakeet_audit(enabled) {
-            log::warn!(target: "Parakeet", "無法儲存英文複檢設定：{error}");
+            log::warn!(target: "Parakeet", "Failed to save English audit preference: {error}");
         }
         cx.notify();
     }
@@ -1580,10 +1580,10 @@ impl Workspace {
                 {
                     self.selected_model = fallback;
                     if let Err(error) = model::save_preferred(fallback) {
-                        log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
+                        log::warn!(target: "Whisper", "Failed to save model preference: {error}");
                     }
                 }
-                self.log(format!("已移除模型 {}。", kind.label()));
+                self.log(format!("Removed model {}.", kind.label()));
             }
             Err(error) => log::warn!(target: "Whisper", "{error:#}"),
         }
@@ -1598,7 +1598,7 @@ impl Workspace {
         self.model_check_generation[idx] = self.model_check_generation[idx].wrapping_add(1);
         let generation = self.model_check_generation[idx];
         self.model_errors[idx] = None;
-        self.log(format!("正在下載 {}。", kind.label()));
+        self.log(format!("Downloading {}.", kind.label()));
         self.models[idx] = Model::Downloading(0);
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1659,11 +1659,11 @@ impl Workspace {
             using_gpu,
         });
         self.log(if model_kind.is_parakeet() {
-            "準備使用 Parakeet 轉錄。"
+            "Preparing transcription with Parakeet."
         } else if using_gpu {
-            "準備使用 Vulkan GPU 轉錄。"
+            "Preparing transcription with Vulkan GPU."
         } else {
-            "準備使用 CPU 轉錄。"
+            "Preparing transcription with CPU."
         });
         let request = TranscriptionRequest {
             audio: Arc::clone(audio),
@@ -1724,7 +1724,7 @@ impl Workspace {
     fn stop_transcription(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.transcribing {
             job.control.cancel();
-            self.log("已要求停止轉錄。");
+            self.log("Requested to stop transcription.");
             cx.notify();
         }
     }
@@ -1756,7 +1756,7 @@ impl Workspace {
             return;
         };
         self.gpu = GpuState::Checking;
-        self.log("正在重新檢查 Vulkan GPU 加速。");
+        self.log("Re-checking Vulkan GPU acceleration.");
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
@@ -1929,7 +1929,7 @@ impl Workspace {
             }
             Message::ImportToolDownloaded(tool, Ok(())) => {
                 self.import_tools[tool as usize] = ToolStatus::Ready;
-                self.log(format!("{} 已下載並就緒。", tool.label()));
+                self.log(format!("{} downloaded and ready.", tool.label()));
                 let missing_error = match tool {
                     Tool::Ffmpeg => Text::FfmpegMissing,
                     Tool::YtDlp => Text::YtDlpMissing,
@@ -1941,7 +1941,7 @@ impl Workspace {
             }
             Message::ImportToolDownloaded(tool, Err(error)) => {
                 self.import_tools[tool as usize] = ToolStatus::Failed;
-                log::error!(target: "匯入檢查", "無法下載 {}：{error:#}", tool.label());
+                log::error!(target: "Tools", "Failed to download {}: {error:#}", tool.label());
             }
             Message::AppUpdateChecked(generation, trigger, result) => {
                 if generation != self.app_update_generation {
@@ -1951,21 +1951,25 @@ impl Workspace {
                     Ok(update::CheckOutcome::UpToDate) => {
                         self.app_update = AppUpdateState::UpToDate;
                         log::info!(
-                            target: "更新",
-                            "ListenFolio 已是最新版本（v{}）。",
+                            target: "Update",
+                            "ListenFolio is up to date (v{}).",
                             update::CURRENT_VERSION
                         );
                     }
                     Ok(update::CheckOutcome::Available(release)) => {
                         log::info!(
-                            target: "更新",
-                            "發現新版本 ListenFolio v{}。",
+                            target: "Update",
+                            "Update available: ListenFolio v{}.",
                             release.version
                         );
                         self.app_update = AppUpdateState::Available(release);
                     }
                     Err(error) => {
-                        log::warn!(target: "更新", "檢查更新失敗：{:#}", error.detail);
+                        log::warn!(
+                            target: "Update",
+                            "Failed to check for updates: {:#}",
+                            error.detail
+                        );
                         if trigger == UpdateCheckTrigger::Manual {
                             self.app_update = AppUpdateState::Failed {
                                 failure: error.kind,
@@ -2012,7 +2016,11 @@ impl Workspace {
                         };
                     }
                     Err(error) => {
-                        log::error!(target: "更新", "下載或驗證更新失敗：{:#}", error.detail);
+                        log::error!(
+                            target: "Update",
+                            "Failed to download or verify update: {:#}",
+                            error.detail
+                        );
                         let release = self.app_update.take_release();
                         self.app_update = AppUpdateState::Failed {
                             failure: error.kind,
@@ -2051,7 +2059,10 @@ impl Workspace {
                 if self.dictionary_pack_remove_error == Some(pack) {
                     self.dictionary_pack_remove_error = None;
                 }
-                self.log(format!("{} 已下載並完成索引。", self.locale.text(pack.title())));
+                self.log(format!(
+                    "{} downloaded and indexed.",
+                    Locale::English.text(pack.title())
+                ));
                 if self.should_preload_dictionaries() && self.is_dictionary_pack_needed(pack) {
                     self.ensure_dictionaries_loaded(cx);
                 }
@@ -2059,9 +2070,9 @@ impl Workspace {
             Message::DictionaryPackDownloaded(pack, Err(error)) => {
                 self.dictionary_packs[pack as usize] = dictionary::PackStatus::Failed;
                 log::error!(
-                    target: "字典",
-                    "無法下載 {}：{error:#}",
-                    self.locale.text(pack.title())
+                    target: "Dictionary",
+                    "Failed to download {}: {error:#}",
+                    Locale::English.text(pack.title())
                 );
             }
             Message::DictionaryPackLoaded(pack, generation, result) => {
@@ -2079,7 +2090,11 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        log::warn!(target: "字典", "無法載入 {} 索引：{error:#}", pack.id());
+                        log::warn!(
+                            target: "Dictionary",
+                            "Failed to load {} index: {error:#}",
+                            pack.id()
+                        );
                         if !pack.is_installed() {
                             self.dictionary_packs[pack as usize] = dictionary::PackStatus::Missing;
                         }
@@ -2097,7 +2112,7 @@ impl Workspace {
             {
                 self.models[kind as usize] = Model::Invalid;
                 self.model_errors[kind as usize] = None;
-                log::warn!(target: "Whisper", "{} 未通過校驗。", kind.label());
+                log::warn!(target: "Whisper", "{} failed verification.", kind.label());
             }
             Message::Checked(kind, generation, Err(error))
             | Message::Downloaded(kind, generation, Err(error))
@@ -2116,7 +2131,7 @@ impl Workspace {
                 if !matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
                     self.selected_model = kind;
                 }
-                self.log(format!("{} 已通過校驗。", kind.label()));
+                self.log(format!("{} verified.", kind.label()));
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
@@ -2133,7 +2148,7 @@ impl Workspace {
                     Ok(Some(path)) => self.accept_paths(&[path], cx),
                     Ok(None) => {}
                     Err(error) => {
-                        log::warn!(target: "匯入", "{error:#}");
+                        log::warn!(target: "Import", "{error:#}");
                         self.import_error(Text::PickerFailed, cx);
                     }
                 }
@@ -2158,7 +2173,7 @@ impl Workspace {
                                 ..
                             })
                         );
-                        log::error!(target: "匯入", "{error:#}");
+                        log::error!(target: "Import", "{error:#}");
                         let text = error.downcast_ref::<Text>().copied().unwrap_or(if web {
                             Text::WebPreviewFailed
                         } else {
@@ -2201,7 +2216,7 @@ impl Workspace {
                         self.start_transcription(cx);
                     }
                     Err(error) => {
-                        log::error!(target: "匯入", "{error:#}");
+                        log::error!(target: "Import", "{error:#}");
                         self.error = Some(
                             error
                                 .downcast_ref::<Text>()
@@ -2215,7 +2230,7 @@ impl Workspace {
                 if let Some(job) = &mut self.transcribing {
                     job.phase = TranscriptionPhase::Recognizing;
                 }
-                self.log("模型已載入，開始辨識。");
+                self.log("Model loaded; starting recognition.");
             }
             Message::AuditStarted => {
                 if let Some(job) = &mut self.transcribing {
@@ -2224,7 +2239,7 @@ impl Workspace {
             }
             Message::GpuChecked(Ok(probed)) => {
                 self.gpu = GpuState::Ready(probed);
-                self.log("Vulkan GPU 加速已就緒。");
+                self.log("Vulkan GPU acceleration is ready.");
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
@@ -2235,14 +2250,20 @@ impl Workspace {
                 } else {
                     GpuState::Unavailable
                 };
-                log::warn!(target: "Vulkan", "加速無法使用，改用 CPU：{error:#}");
+                log::warn!(
+                    target: "Vulkan",
+                    "Acceleration unavailable; falling back to CPU: {error:#}"
+                );
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
             }
             Message::GpuFallback(error) => {
                 self.gpu = GpuState::Failed(GpuFailure::Transcription);
-                log::warn!(target: "Vulkan", "轉錄失敗，改用 CPU：{error}");
+                log::warn!(
+                    target: "Vulkan",
+                    "Transcription failed; falling back to CPU: {error}"
+                );
                 if let Some(job) = &mut self.transcribing {
                     job.using_gpu = false;
                     if matches!(job.phase, TranscriptionPhase::Recognizing) {
@@ -2256,7 +2277,7 @@ impl Workspace {
                 match result {
                     Ok(entries) => self.update_history(entries),
                     Err(error) => {
-                        log::error!(target: "歷史", "{error:#}");
+                        log::error!(target: "History", "{error:#}");
                         self.history_load_error = Some(Text::HistoryLoadFailed);
                     }
                 }
@@ -2298,7 +2319,7 @@ impl Workspace {
                         self.update_history(vec![entry]);
                     }
                     Err(error) => {
-                        log::error!(target: "歷史", "無法儲存逐字稿：{error:#}");
+                        log::error!(target: "History", "Failed to save transcript: {error:#}");
                         self.storage_error = Some(Text::HistorySaveFailed);
                     }
                 }
@@ -2317,7 +2338,7 @@ impl Workspace {
                         self.update_exported_subtitle(document, cx);
                     }
                     Err(error) => {
-                        log::error!(target: "歷史", "無法儲存修正：{error:#}");
+                        log::error!(target: "History", "Failed to save edit: {error:#}");
                         self.error = Some(Text::EditSaveFailed);
                     }
                 }
@@ -2328,7 +2349,7 @@ impl Workspace {
                 match result {
                     Ok(Some(saved)) => {
                         let label = saved.path.display();
-                        log::info!(target: "匯出", "已儲存 {label}。");
+                        log::info!(target: "Export", "Saved {label}.");
                         self.export_notice = Some(saved.path.clone());
                         if saved.is_subtitle() {
                             self.saved_subtitle = Some(saved);
@@ -2336,7 +2357,7 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        log::error!(target: "匯出", "無法儲存逐字稿：{error:#}");
+                        log::error!(target: "Export", "Failed to save transcript: {error:#}");
                         self.error = Some(
                             error
                                 .downcast_ref::<Text>()
@@ -2367,7 +2388,7 @@ impl Workspace {
                         Ok(Some(summary)) => {
                             log::info!(
                                 target: "Anki",
-                                "已匯出 {} 張單字卡（{} 個牌組）至 {}。",
+                                "Exported {} vocabulary cards ({} decks) to {}.",
                                 summary.card_count,
                                 summary.deck_count,
                                 summary.path.display()
@@ -2377,7 +2398,7 @@ impl Workspace {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            log::error!(target: "Anki", "無法匯出 Anki 牌組：{error:#}");
+                            log::error!(target: "Anki", "Failed to export Anki deck: {error:#}");
                             let message = error
                                 .downcast_ref::<Text>()
                                 .copied()
@@ -2395,7 +2416,7 @@ impl Workspace {
                     .is_some_and(|job| job.control.cancelled())
                 {
                     self.stopped = true;
-                    self.log("轉錄已停止，可重新開始。");
+                    self.log("Transcription stopped; ready to restart.");
                     return;
                 }
                 match result {
@@ -2408,13 +2429,13 @@ impl Workspace {
                         self.ensure_dictionaries_loaded(cx);
                         self.store_transcription(cx);
                         self.log(if gpu {
-                            "Vulkan 轉錄完成（GPU）。"
+                            "Vulkan transcription completed (GPU)."
                         } else {
-                            "CPU 轉錄完成。"
+                            "CPU transcription completed."
                         });
                     }
                     Err(error) => {
-                        log::error!(target: "轉錄", "{error:#}");
+                        log::error!(target: "Transcription", "{error:#}");
                         self.error = Some(Text::TranscriptionFailed);
                     }
                 }
@@ -2462,7 +2483,7 @@ impl Workspace {
             }
         })();
         if let Err(error) = result {
-            log::error!(target: "播放", "{error:#}");
+            log::error!(target: "Playback", "{error:#}");
             self.playback_error = Some(Text::PlaybackFailed);
         } else if let Some(start) = restart {
             self.start_video(start, cx);
@@ -2597,7 +2618,7 @@ impl Workspace {
     fn video_failed(&mut self, error: &anyhow::Error) {
         self.video_decoder = None;
         self.video_feedback = None;
-        log::error!(target: "播放", "{error:#}");
+        log::error!(target: "Playback", "{error:#}");
         self.video_error = Some(Text::VideoFailed);
     }
 
@@ -2741,7 +2762,7 @@ impl Workspace {
                             saved_vocabulary,
                         })
                 } else {
-                    Err(anyhow::anyhow!("找不到要修改的單字位置"))
+                    Err(anyhow::anyhow!("Could not find word position to edit"))
                 };
                 let _ = sender.try_send(Message::EditStored(result));
             })
@@ -2823,7 +2844,7 @@ impl Workspace {
             return;
         }
         if let Err(error) = next.save() {
-            log::warn!(target: "設定", "無法儲存 Anki 設定：{error}");
+            log::warn!(target: "Settings", "Failed to save Anki settings: {error}");
             self.anki_settings_save_failed = true;
             cx.notify();
             return;
@@ -2851,7 +2872,7 @@ impl Workspace {
     fn reset_anki_settings(&mut self, cx: &mut Context<Self>) {
         let defaults = anki::AnkiSettings::default();
         if let Err(error) = defaults.save() {
-            log::warn!(target: "設定", "無法重設 Anki 設定：{error}");
+            log::warn!(target: "Settings", "Failed to reset Anki settings: {error}");
             self.anki_settings_save_failed = true;
             cx.notify();
             return;
@@ -3351,7 +3372,7 @@ fn load_video_size() -> VideoSize {
         Ok(raw) => VideoSize::from_config(&raw).unwrap_or_default(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => VideoSize::default(),
         Err(error) => {
-            log::warn!(target: "外觀", "無法讀取影片大小設定：{error}");
+            log::warn!(target: "Theme", "Failed to read video size preference: {error}");
             VideoSize::default()
         }
     }
@@ -3362,7 +3383,7 @@ fn persist_video_size(size: VideoSize) {
         return;
     };
     if let Err(error) = crate::app_dirs::write_config("video_size", value) {
-        log::warn!(target: "外觀", "無法儲存影片大小設定：{error}");
+        log::warn!(target: "Theme", "Failed to save video size preference: {error}");
     }
 }
 

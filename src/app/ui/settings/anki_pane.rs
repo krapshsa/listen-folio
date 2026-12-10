@@ -111,7 +111,7 @@ impl Workspace {
         if let (Some(card), Some(document)) = (self.vocabulary.first(), self.transcript.as_deref()) {
             PreviewCard::from_vocabulary(card, document, self.document_title())
         } else {
-            PreviewCard::sample()
+            PreviewCard::sample(self.locale)
         }
     }
 

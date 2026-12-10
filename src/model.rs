@@ -169,7 +169,7 @@ impl ModelKind {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("無法刪除 {}", path.display())),
+            Err(error) => Err(error).with_context(|| format!("Failed to delete {}", path.display())),
         }
     }
 }
@@ -196,7 +196,7 @@ pub fn load_preferred(recommended: ModelKind) -> ModelKind {
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => log::warn!(target: "Whisper", "無法讀取模型設定：{error}"),
+        Err(error) => log::warn!(target: "Whisper", "Failed to read model preference: {error}"),
     }
     if ModelKind::LargeV3.is_present() {
         ModelKind::LargeV3
@@ -223,7 +223,7 @@ pub fn check(kind: ModelKind) -> Result<Check> {
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Check::Missing),
-        Err(error) => return Err(error).with_context(|| format!("無法開啟 {}", path.display())),
+        Err(error) => return Err(error).with_context(|| format!("Failed to open {}", path.display())),
     };
 
     if file.metadata()?.len() != kind.byte_len() {
@@ -257,7 +257,7 @@ pub fn download(kind: ModelKind, progress: impl FnMut(u64)) -> Result<PathBuf> {
             label: kind.label(),
             expected_len: kind.byte_len(),
             expected_sha256: kind.sha256(),
-            error_context: "無法下載 Whisper 模型",
+            error_context: "Failed to download Whisper model",
         },
         &path,
         progress,
@@ -271,9 +271,9 @@ fn download_from_mirrors(
     path: &Path,
     mut progress: impl FnMut(u64),
 ) -> Result<()> {
-    let parent = path.parent().context("找不到模型目錄")?;
-    fs::create_dir_all(parent).with_context(|| format!("無法建立 {}", parent.display()))?;
-    let mut temporary = NamedTempFile::new_in(parent).context("無法建立模型暫存檔")?;
+    let parent = path.parent().context("Model directory not found")?;
+    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut temporary = NamedTempFile::new_in(parent).context("Failed to create temporary model file")?;
     let urls: Vec<String> = spec
         .mirrors
         .iter()
@@ -292,9 +292,9 @@ fn download_from_mirrors(
         let candidate = candidates[index];
         log::info!(
             target: "Whisper",
-            "正在從 {} 下載 {}：{}",
-            candidate.label,
+            "Downloading {} from {}: {}",
             spec.label,
+            candidate.label,
             candidate.url
         );
         let verified = VerifiedDownload {
@@ -305,15 +305,15 @@ fn download_from_mirrors(
         };
         match mirror::download_verified_file(verified, temporary.as_file_mut(), &mut progress) {
             Ok(_) => {
-                temporary.as_file().sync_all().context("無法儲存模型")?;
+                temporary.as_file().sync_all().context("Failed to save model")?;
                 return persist(temporary, path);
             }
             Err(error) => {
                 log::warn!(
                     target: "Whisper",
-                    "從 {} 下載 {} 失敗：{error:#}",
-                    candidate.label,
-                    spec.label
+                    "Failed to download {} from {}: {error:#}",
+                    spec.label,
+                    candidate.label
                 );
                 last_error = Some(error);
             }
@@ -322,7 +322,7 @@ fn download_from_mirrors(
 
     match last_error {
         Some(error) => Err(error).context(spec.error_context.to_owned()),
-        None => bail!("找不到可用的模型下載來源"),
+        None => bail!("No available model download mirrors"),
     }
 }
 
@@ -330,7 +330,7 @@ fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {
     temporary
         .persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("無法儲存 {}", path.display()))?;
+        .with_context(|| format!("Failed to save {}", path.display()))?;
     Ok(())
 }
 
@@ -361,7 +361,7 @@ pub fn ensure_whisper_vad() -> Option<PathBuf> {
     let path = match whisper_vad_path() {
         Ok(path) => path,
         Err(error) => {
-            log::warn!(target: "Whisper", "無法取得 Silero VAD 模型路徑：{error:#}");
+            log::warn!(target: "Whisper", "Failed to resolve Silero VAD model path: {error:#}");
             return None;
         }
     };
@@ -374,15 +374,18 @@ pub fn ensure_whisper_vad() -> Option<PathBuf> {
         label: "Silero VAD",
         expected_len: WHISPER_VAD_BYTE_LEN,
         expected_sha256: WHISPER_VAD_SHA256,
-        error_context: "無法下載 Silero VAD 模型",
+        error_context: "Failed to download Silero VAD model",
     };
     match download_from_mirrors(spec, &path, |_| {}) {
         Ok(()) => {
-            log::info!(target: "Whisper", "已備妥 Silero VAD 語音切段模型。");
+            log::info!(target: "Whisper", "Silero VAD model ready.");
             Some(path)
         }
         Err(error) => {
-            log::warn!(target: "Whisper", "Silero VAD 模型下載略過，改用標準轉錄：{error:#}");
+            log::warn!(
+                target: "Whisper",
+                "Skipping Silero VAD model download; using standard transcription: {error:#}"
+            );
             None
         }
     }
@@ -400,7 +403,7 @@ pub fn ensure_english_ngram() -> Option<NgramScorer> {
     let path = match english_ngram_path() {
         Ok(path) => path,
         Err(error) => {
-            log::warn!(target: "N-gram", "無法取得英文 3-gram 索引路徑：{error:#}");
+            log::warn!(target: "N-gram", "Failed to resolve English 3-gram index path: {error:#}");
             return None;
         }
     };
@@ -410,40 +413,45 @@ pub fn ensure_english_ngram() -> Option<NgramScorer> {
     match download_and_compile_english_ngram(&path) {
         Ok(()) => match NgramScorer::open(&path) {
             Ok(scorer) => {
-                log::info!(target: "N-gram", "已備妥英文 3-gram 語意搭配索引。");
+                log::info!(target: "N-gram", "English 3-gram index ready.");
                 Some(scorer)
             }
             Err(error) => {
-                log::warn!(target: "N-gram", "英文 3-gram 索引載入失敗：{error:#}");
+                log::warn!(target: "N-gram", "Failed to load English 3-gram index: {error:#}");
                 None
             }
         },
         Err(error) => {
-            log::warn!(target: "N-gram", "英文 3-gram 索引下載略過：{error:#}");
+            log::warn!(target: "N-gram", "Skipping English 3-gram index download: {error:#}");
             None
         }
     }
 }
 
 fn download_and_compile_english_ngram(index_path: &Path) -> Result<()> {
-    let parent = index_path.parent().context("找不到模型目錄")?;
-    fs::create_dir_all(parent).with_context(|| format!("無法建立 {}", parent.display()))?;
-    let mut archive = NamedTempFile::new_in(parent).context("無法建立 N-gram 下載暫存檔")?;
+    let parent = index_path.parent().context("Model directory not found")?;
+    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut archive =
+        NamedTempFile::new_in(parent).context("Failed to create temporary N-gram download file")?;
     let spec = VerifiedDownload {
         url: ENGLISH_NGRAM_ARPA_URL,
         expected_len: ENGLISH_NGRAM_ARPA_BYTES,
         expected_sha256: ENGLISH_NGRAM_ARPA_SHA256,
         log_target: "N-gram",
     };
-    log::info!(target: "N-gram", "正在下載英文 3-gram 語料並建立離線索引…");
+    log::info!(target: "N-gram", "Downloading English 3-gram corpus and building offline index...");
     let mut ignored_progress = |_| {};
     mirror::download_verified_file(spec, archive.as_file_mut(), &mut ignored_progress)?;
     archive.as_file_mut().rewind()?;
 
-    let compiled = NamedTempFile::new_in(parent).context("無法建立 N-gram 索引暫存檔")?;
+    let compiled =
+        NamedTempFile::new_in(parent).context("Failed to create temporary N-gram index file")?;
     let decoder = GzDecoder::new(archive.as_file());
     ngram::compile_arpa(BufReader::new(decoder), compiled.path())?;
-    compiled.as_file().sync_all().context("無法儲存 N-gram 索引")?;
+    compiled
+        .as_file()
+        .sync_all()
+        .context("Failed to save N-gram index")?;
     persist(compiled, index_path)
 }
 

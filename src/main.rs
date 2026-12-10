@@ -40,7 +40,7 @@ fn main() {
             },
             |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
         )
-        .expect("無法開啟 ListenFolio");
+        .expect("Failed to open ListenFolio window");
         cx.activate(true);
     });
 }

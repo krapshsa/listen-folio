@@ -43,7 +43,7 @@ pub(crate) fn bind_child_to_parent(child: &mut Child) -> Result<std::os::windows
         let error = io::Error::last_os_error();
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error).context("無法建立子程序工作物件");
+        return Err(error).context("Failed to create child process job object");
     }
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -63,7 +63,7 @@ pub(crate) fn bind_child_to_parent(child: &mut Child) -> Result<std::os::windows
         if child.try_wait().ok().flatten().is_none() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error).context("無法綁定子程序生命週期");
+            return Err(error).context("Failed to bind child process lifetime");
         }
     }
     Ok(job)

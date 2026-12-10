@@ -34,16 +34,16 @@ pub(super) fn detect_chunks(
 ) -> Result<Vec<SpeechChunk>> {
     let model_path = vad_model
         .to_str()
-        .context("VAD 模型路徑包含無效字元")?;
+        .context("VAD model path contains invalid characters")?;
     let mut ctx_params = WhisperVadContextParams::new();
     ctx_params.set_use_gpu(false);
     ctx_params.set_n_threads(threads.clamp(1, 4) as i32);
 
     let mut vad = WhisperVadContext::new(model_path, ctx_params)
-        .map_err(|error| anyhow!("無法載入 Silero VAD 模型：{error}"))?;
+        .map_err(|error| anyhow!("Failed to load Silero VAD model: {error}"))?;
     let segments = vad
         .segments_from_samples(default_vad_params(), samples)
-        .map_err(|error| anyhow!("Silero VAD 語音偵測失敗：{error}"))?;
+        .map_err(|error| anyhow!("Silero VAD speech detection failed: {error}"))?;
 
     let raw_spans: Vec<SpeechChunk> = segments
         .filter_map(|segment| {

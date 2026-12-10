@@ -456,7 +456,7 @@ impl Workspace {
         let saved = match saved {
             Ok(saved) => saved,
             Err(error) => {
-                log::warn!(target: "單字卡", "{} {error:#}", failure.message());
+                log::warn!(target: "Vocabulary", "{} {error:#}", failure.message());
                 self.vocabulary_error = Some(failure);
                 return;
             }

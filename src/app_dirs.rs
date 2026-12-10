@@ -10,7 +10,9 @@ pub(crate) const SLUG: &str = env!("CARGO_PKG_NAME");
 pub(crate) fn executable_dir() -> io::Result<PathBuf> {
     let mut path = std::env::current_exe()?;
     if !path.pop() {
-        return Err(io::Error::other("找不到 ListenFolio 執行檔所在資料夾"));
+        return Err(io::Error::other(
+            "Could not locate the ListenFolio executable directory",
+        ));
     }
     Ok(path)
 }

@@ -95,7 +95,7 @@ impl Theme {
             Ok(saved) => Some(saved),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                log::warn!(target: "外觀", "無法讀取外觀設定：{error}");
+                log::warn!(target: "Theme", "Failed to read theme preference: {error}");
                 None
             }
         };

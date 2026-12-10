@@ -53,7 +53,7 @@ impl Hardware {
             cpu_threads,
             gpu,
         };
-        log::info!(target: "App", "硬體偵測：{}", hardware.summary());
+        log::info!(target: "App", "Hardware detected: {}", hardware.summary());
         hardware
     }
 

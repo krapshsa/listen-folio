@@ -205,10 +205,10 @@ pub fn probe(source: &Source, control: &TranscriptionControl) -> Result<RemotePr
             platform: SourcePlatform::Web,
             requested_index: None,
         },
-        _ => bail!("此來源無法預覽"),
+        _ => bail!("Preview is not supported for this source"),
     };
 
-    let directory = tempfile::tempdir().context("無法建立預覽暫存目錄")?;
+    let directory = tempfile::tempdir().context("Failed to create temporary preview directory")?;
     let root = run_yt_dlp_metadata(&target, directory.path(), control)?;
     let fallback_title = source.name(crate::i18n::Locale::default());
     let items = resolve_preview_items(root, &fallback_title, target.platform, control)?;
@@ -243,12 +243,14 @@ fn resolve_preview_items(
         bail!(Text::WebLiveUnavailable);
     }
     let mut items = build_preview_items(root, fallback_title, platform, control)?;
-    ensure!(!control.cancelled(), "已取消預覽");
+    ensure!(!control.cancelled(), "Preview cancelled");
     if items.is_empty() {
         match platform {
-            SourcePlatform::YouTube => bail!("未取得影片資訊"),
+            SourcePlatform::YouTube => bail!("No video metadata returned"),
             SourcePlatform::X => {
-                return Err(anyhow::anyhow!("X 貼文未包含可下載的影片").context(Text::XNoVideo));
+                return Err(
+                    anyhow::anyhow!("X post contains no downloadable video").context(Text::XNoVideo),
+                );
             }
             SourcePlatform::Web if has_live_web_entry => bail!(Text::WebLiveUnavailable),
             SourcePlatform::Web => bail!(Text::WebNoMedia),
@@ -266,11 +268,11 @@ fn run_yt_dlp_metadata(
     directory: &Path,
     control: &TranscriptionControl,
 ) -> Result<YtDlpInfo> {
-    ensure!(!control.cancelled(), "已取消預覽");
+    ensure!(!control.cancelled(), "Preview cancelled");
     let mut command = Tool::YtDlp.command()?;
     target.platform.configure_yt_dlp(&mut command)?;
     let metadata_path = directory.join("metadata.json");
-    let stdout_file = File::create(&metadata_path).context("無法建立預覽輸出檔")?;
+    let stdout_file = File::create(&metadata_path).context("Failed to create preview output file")?;
     let mut error_log = ChildLog::new("yt-dlp", directory)?;
     command.args(["--ignore-config", "--no-plugin-dirs"]);
     match target.platform {
@@ -302,7 +304,7 @@ fn run_yt_dlp_metadata(
         .current_dir(directory)
         .stdout(stdout_file)
         .stderr(error_log.writer()?);
-    let mut child = command.spawn().context("無法啟動 yt-dlp")?;
+    let mut child = command.spawn().context("Failed to start yt-dlp")?;
     let _job = crate::child_process::bind_child_to_parent(&mut child)?;
     let status = crate::child_process::wait_with_log(
         &mut child,
@@ -310,7 +312,7 @@ fn run_yt_dlp_metadata(
         || control.cancelled(),
         |_| true,
     )?
-    .context("已取消預覽")?;
+    .context("Preview cancelled")?;
     if status.success() {
         return read_metadata(&metadata_path);
     }
@@ -330,27 +332,27 @@ fn run_yt_dlp_metadata(
     if target.platform == SourcePlatform::X
         && let Some(reason) = classify_x_download_error(&details)
     {
-        return Err(anyhow::anyhow!("無法載入 X 預覽：{details}").context(reason));
+        return Err(anyhow::anyhow!("Failed to load X preview: {details}").context(reason));
     }
     if target.platform == SourcePlatform::Web {
-        return Err(anyhow::anyhow!("無法載入媒體資訊：{details}")
+        return Err(anyhow::anyhow!("Failed to load media metadata: {details}")
             .context(classify_web_error(&details).unwrap_or(Text::WebPreviewFailed)));
     }
-    bail!("無法載入影片資訊：{details}");
+    bail!("Failed to load video metadata: {details}");
 }
 
 fn read_metadata(path: &Path) -> Result<YtDlpInfo> {
     let mut raw = Vec::new();
     File::open(path)
-        .context("無法讀取預覽資訊")?
+        .context("Failed to open preview metadata")?
         .take(MAX_METADATA_BYTES + 1)
         .read_to_end(&mut raw)
-        .context("無法讀取預覽 JSON")?;
+        .context("Failed to read preview JSON")?;
     ensure!(
         raw.len() as u64 <= MAX_METADATA_BYTES,
-        "預覽資訊超出預期大小上限"
+        "Preview metadata exceeds maximum allowed size"
     );
-    serde_json::from_slice(&raw).context("無法解析媒體中繼資料")
+    serde_json::from_slice(&raw).context("Failed to parse media metadata")
 }
 
 fn build_preview_items(
@@ -377,7 +379,7 @@ fn build_preview_items(
         .build();
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
-        ensure!(!control.cancelled(), "已取消預覽");
+        ensure!(!control.cancelled(), "Preview cancelled");
         let Some(entry) = entry else { continue };
         if web && !entry.is_importable_web_item() {
             continue;
@@ -798,7 +800,7 @@ fn fetch_thumbnail(
         let response = match agent.get(&current).call() {
             Ok(response) => response,
             Err(error) => {
-                log::debug!(target: "匯入", "略過縮圖下載（{host}）：{error}");
+                log::debug!(target: "Import", "Skipped thumbnail download ({host}): {error}");
                 return None;
             }
         };
@@ -814,11 +816,11 @@ fn fetch_thumbnail(
             .take(MAX_THUMBNAIL_BYTES + 1)
             .read_to_end(&mut bytes)
         {
-            log::debug!(target: "匯入", "讀取縮圖失敗（{host}）：{error}");
+            log::debug!(target: "Import", "Failed to read thumbnail ({host}): {error}");
             return None;
         }
         if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
-            log::debug!(target: "匯入", "縮圖超出大小上限，已略過（{host}）");
+            log::debug!(target: "Import", "Thumbnail exceeds size limit; skipped ({host})");
             return None;
         }
         let format = detect_thumbnail_format(&bytes)?;
