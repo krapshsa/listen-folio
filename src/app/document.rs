@@ -1,6 +1,6 @@
 use gpui::SharedString;
 use listenfolio_transcription::transcript::{Segment, Transcript, Word};
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 const CUE_MAX_DURATION: Duration = Duration::from_secs(6);
 const CUE_PAUSE_GAP: Duration = Duration::from_millis(900);
@@ -34,7 +34,7 @@ impl WordSpan {
 #[derive(Clone)]
 pub(super) struct Paragraph {
     pub(super) text: SharedString,
-    pub(super) word_ranges: Vec<Range<usize>>,
+    pub(super) word_ranges: Arc<[Range<usize>]>,
 }
 
 pub(super) fn column_at(
@@ -116,7 +116,7 @@ pub(super) struct SubtitleCue {
     pub(super) start: Duration,
     pub(super) end: Duration,
     pub(super) text: SharedString,
-    pub(super) word_ranges: Vec<Range<usize>>,
+    pub(super) word_ranges: Arc<[Range<usize>]>,
 }
 
 impl SubtitleCue {
@@ -146,7 +146,7 @@ impl SubtitleCue {
             row,
             column_offset,
             start: first.start,
-            end: last.end.max(first.start + Duration::from_millis(1)),
+            end: last.end.max(first.start.saturating_add(Duration::from_millis(1))),
             text: text.into(),
             word_ranges,
         })
@@ -568,5 +568,21 @@ mod tests {
         assert_eq!(apply_outer_punctuation("-You", "We"), "-We");
         assert_eq!(apply_outer_punctuation("\"don't!\"", "won't"), "\"won't!\"");
         assert_eq!(apply_outer_punctuation("birds.", "."), ".");
+    }
+
+    #[test]
+    fn subtitle_cue_shares_word_ranges_and_saturates_extreme_timestamps() {
+        let word = Word {
+            text: "max".into(),
+            space_before: false,
+            start: Duration::MAX,
+            end: Duration::MAX,
+            confidence: None,
+            alternative: None,
+        };
+        let cue = SubtitleCue::from_words(0, 0, &[word]).unwrap();
+        let cloned = cue.clone();
+        assert_eq!(cue.end, Duration::MAX);
+        assert!(Arc::ptr_eq(&cue.word_ranges, &cloned.word_ranges));
     }
 }

@@ -103,7 +103,7 @@ impl TranscriptRow {
             };
             (
                 paragraph.text.clone(),
-                Arc::from(paragraph.word_ranges.as_slice()),
+                Arc::clone(&paragraph.word_ranges),
             )
         };
         let marks = self
@@ -147,7 +147,7 @@ impl SubtitleOverlay {
         let active_column = active_word
             .filter(|(row, _)| *row == self.cue.row)
             .map(|(_, column)| column);
-        let word_ranges: Arc<[Range<usize>]> = Arc::from(self.cue.word_ranges.as_slice());
+        let word_ranges = Arc::clone(&self.cue.word_ranges);
         let marks = lookup_marks_for(
             vocabulary,
             self.cue.row,
@@ -492,15 +492,94 @@ fn wrapped_line_intervals(boundaries: &[usize], line_len: usize) -> Vec<Range<us
     intervals
 }
 
+struct HardLineMetrics {
+    hard_line_start: usize,
+    line_origin: Point<Pixels>,
+    wrapped: Arc<WrappedLineLayout>,
+    intervals: Vec<Range<usize>>,
+}
+
+impl HardLineMetrics {
+    fn for_index(layout: &TextLayout, text: &str, index: usize) -> Option<Self> {
+        let hard_line_start = text
+            .get(..index)
+            .and_then(|prefix| prefix.rfind('\n'))
+            .map_or(0, |pos| pos + 1);
+        let line_origin = layout.position_for_index(hard_line_start)?;
+        let wrapped = layout.line_layout_for_index(hard_line_start)?;
+        let boundaries: Vec<usize> = wrapped
+            .wrap_boundaries()
+            .iter()
+            .filter_map(|boundary| {
+                wrapped
+                    .unwrapped_layout
+                    .runs
+                    .get(boundary.run_ix)?
+                    .glyphs
+                    .get(boundary.glyph_ix)
+                    .map(|glyph| glyph.index)
+            })
+            .collect();
+        let intervals = wrapped_line_intervals(&boundaries, wrapped.len());
+        Some(Self {
+            hard_line_start,
+            line_origin,
+            wrapped,
+            intervals,
+        })
+    }
+
+    fn segments(&self, range: Range<usize>, line_height: Pixels) -> Vec<VisualSegment> {
+        let local_start = range.start.saturating_sub(self.hard_line_start);
+        let local_end = range
+            .end
+            .saturating_sub(self.hard_line_start)
+            .min(self.wrapped.len());
+        if local_start >= local_end {
+            return Vec::new();
+        }
+        self.intervals
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, line)| {
+                let seg_start = local_start.max(line.start);
+                let seg_end = local_end.min(line.end);
+                if seg_start >= seg_end {
+                    return None;
+                }
+                let line_start_x = self.wrapped.unwrapped_layout.x_for_index(line.start);
+                let start_x = self.line_origin.x
+                    + self.wrapped.unwrapped_layout.x_for_index(seg_start)
+                    - line_start_x;
+                let end_x = self.line_origin.x
+                    + self.wrapped.unwrapped_layout.x_for_index(seg_end)
+                    - line_start_x;
+                Some(VisualSegment {
+                    start: point(start_x, self.line_origin.y + line_height * ix as f32),
+                    end_x,
+                })
+            })
+            .collect()
+    }
+}
+
 fn first_visual_segment(
     layout: &TextLayout,
     text: &str,
     range: Range<usize>,
 ) -> Option<VisualSegment> {
-    visual_segments(layout, text, range).into_iter().next()
+    let mut cache = None;
+    visual_segments_cached(layout, text, range, &mut cache)
+        .into_iter()
+        .next()
 }
 
-fn visual_segments(layout: &TextLayout, text: &str, range: Range<usize>) -> Vec<VisualSegment> {
+fn visual_segments_cached(
+    layout: &TextLayout,
+    text: &str,
+    range: Range<usize>,
+    cache: &mut Option<HardLineMetrics>,
+) -> Vec<VisualSegment> {
     let range = trim_range_whitespace(text, range);
     if range.is_empty() {
         return Vec::new();
@@ -509,49 +588,16 @@ fn visual_segments(layout: &TextLayout, text: &str, range: Range<usize>) -> Vec<
         .get(..range.start)
         .and_then(|prefix| prefix.rfind('\n'))
         .map_or(0, |index| index + 1);
-    let (Some(line_origin), Some(wrapped)) = (
-        layout.position_for_index(hard_line_start),
-        layout.line_layout_for_index(hard_line_start),
-    ) else {
+    if cache
+        .as_ref()
+        .is_none_or(|metrics| metrics.hard_line_start != hard_line_start)
+    {
+        *cache = HardLineMetrics::for_index(layout, text, range.start);
+    }
+    let Some(metrics) = cache.as_ref() else {
         return Vec::new();
     };
-    let local_start = range.start.saturating_sub(hard_line_start);
-    let local_end = range.end.saturating_sub(hard_line_start).min(wrapped.len());
-    if local_start >= local_end {
-        return Vec::new();
-    }
-    let boundaries: Vec<usize> = wrapped
-        .wrap_boundaries()
-        .iter()
-        .filter_map(|boundary| {
-            wrapped
-                .unwrapped_layout
-                .runs
-                .get(boundary.run_ix)?
-                .glyphs
-                .get(boundary.glyph_ix)
-                .map(|glyph| glyph.index)
-        })
-        .collect();
-    let line_height = layout.line_height();
-    wrapped_line_intervals(&boundaries, wrapped.len())
-        .into_iter()
-        .enumerate()
-        .filter_map(|(ix, line)| {
-            let seg_start = local_start.max(line.start);
-            let seg_end = local_end.min(line.end);
-            if seg_start >= seg_end {
-                return None;
-            }
-            let line_start_x = wrapped.unwrapped_layout.x_for_index(line.start);
-            let start_x = line_origin.x + wrapped.unwrapped_layout.x_for_index(seg_start) - line_start_x;
-            let end_x = line_origin.x + wrapped.unwrapped_layout.x_for_index(seg_end) - line_start_x;
-            Some(VisualSegment {
-                start: point(start_x, line_origin.y + line_height * ix as f32),
-                end_x,
-            })
-        })
-        .collect()
+    metrics.segments(range, layout.line_height())
 }
 
 fn review_marks(
@@ -564,8 +610,9 @@ fn review_marks(
         |_, _, _| (),
         move |_, _, window, _| {
             let line_height = layout.line_height();
+            let mut cache = None;
             for range in ranges {
-                for segment in visual_segments(&layout, text.as_ref(), range) {
+                for segment in visual_segments_cached(&layout, text.as_ref(), range, &mut cache) {
                     paint_dashes(window, segment.start, segment.end_x, line_height, color);
                 }
             }
@@ -626,8 +673,12 @@ fn vocabulary_marks(
                 .collect::<Vec<_>>()
         },
         move |_, marks, window, cx| {
+            let mut cache = None;
             for (range, label) in marks {
-                if let Some(segment) = first_visual_segment(&layout, text.as_ref(), range) {
+                if let Some(segment) = visual_segments_cached(&layout, text.as_ref(), range, &mut cache)
+                    .into_iter()
+                    .next()
+                {
                     let origin = point(segment.start.x, segment.start.y - px(6.));
                     let _ = label.paint(origin, px(10.), window, cx);
                 }

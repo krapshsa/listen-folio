@@ -582,20 +582,26 @@ impl Workspace {
     pub(super) fn word_copy_bubble(&self, window: &Window) -> Option<impl IntoElement> {
         let bubble = self.word_copy_bubble?;
         let layout = copy_bubble_layout(bubble.anchor, window.viewport_size());
-        let pill = copy_bubble_pill(self.palette(), self.locale.text(Text::Copied))
-            .with_animation(
-                ("word-copy-bubble", bubble.id),
-                Animation::new(COPY_BUBBLE_DURATION),
-                move |pill, progress| {
-                    let frame = copy_bubble_frame(progress);
-                    let offset_y = if layout.placed_below {
-                        -frame.lift
-                    } else {
-                        frame.lift
-                    };
-                    pill.mt(px(offset_y)).opacity(frame.opacity)
-                },
-            );
+        let base_pill = copy_bubble_pill(self.palette(), self.locale.text(Text::Copied));
+        let pill = if crate::app::motion::animations_enabled() {
+            base_pill
+                .with_animation(
+                    ("word-copy-bubble", bubble.id),
+                    Animation::new(COPY_BUBBLE_DURATION),
+                    move |pill, progress| {
+                        let frame = copy_bubble_frame(progress);
+                        let offset_y = if layout.placed_below {
+                            -frame.lift
+                        } else {
+                            frame.lift
+                        };
+                        pill.mt(px(offset_y)).opacity(frame.opacity)
+                    },
+                )
+                .into_any_element()
+        } else {
+            base_pill.into_any_element()
+        };
         Some(
             div().absolute().child(deferred(
                 anchored().position(layout.origin).child(
