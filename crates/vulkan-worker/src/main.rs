@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::{
     transcript::{DtwPreset, TranscribeJob, TranscriptionControl, transcribe},
-    worker_protocol::{Event, JOB_ARGUMENT, PROBE_ARGUMENT, WORKER_VERSION, WorkerJob},
+    worker_protocol::{
+        JOB_ARGUMENT, PROBE_ARGUMENT, WORKER_VERSION, WorkerJob, run_with_progress_reporter,
+    },
 };
 use std::{
     ffi::CStr,
     fs::File,
     io::{BufReader, BufWriter, Write},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::Duration,
 };
 use whisper_rs::whisper_rs_sys::{
@@ -52,55 +52,25 @@ fn run() -> Result<()> {
 
     let job = parse_worker_job(&args)?;
     let control = TranscriptionControl::default();
-    let finished = AtomicBool::new(false);
-    let ready = AtomicBool::new(false);
-    let transcript = thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut last = 0;
-            let mut announced = false;
-            let mut stdout = std::io::stdout().lock();
-            while !finished.load(Ordering::Relaxed) {
-                if !announced && ready.load(Ordering::Relaxed) {
-                    if writeln!(stdout, "{}", Event::Ready)
-                        .and_then(|_| stdout.flush())
-                        .is_err()
-                    {
-                        control.cancel();
-                        break;
-                    }
-                    announced = true;
-                }
-                let progress = control.progress();
-                if progress != last {
-                    if writeln!(stdout, "{}", Event::Progress(progress))
-                        .and_then(|_| stdout.flush())
-                        .is_err()
-                    {
-                        control.cancel();
-                        break;
-                    }
-                    last = progress;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        });
-        let result = transcribe(
-            TranscribeJob {
-                model: &job.model,
-                input: &job.input,
-                gpu_device: Some(gpu.whisper_index),
-                dtw_preset: DtwPreset::from_model_path(&job.model),
-                decoding: job.decoding,
-                vad_model: job.vad_model.as_deref(),
-            },
-            &control,
-            || {
-                ready.store(true, Ordering::Relaxed);
-            },
-        );
-        finished.store(true, Ordering::Relaxed);
-        result
-    })?;
+    let transcript = run_with_progress_reporter(
+        std::io::stdout(),
+        &control,
+        Duration::from_millis(100),
+        |on_ready| {
+            transcribe(
+                TranscribeJob {
+                    model: &job.model,
+                    input: &job.input,
+                    gpu_device: Some(gpu.whisper_index),
+                    dtw_preset: DtwPreset::from_model_path(&job.model),
+                    decoding: job.decoding,
+                    vad_model: job.vad_model.as_deref(),
+                },
+                &control,
+                on_ready,
+            )
+        },
+    )?;
 
     let mut writer = BufWriter::new(File::create(&job.output).context("無法建立逐字稿")?);
     serde_json::to_writer(&mut writer, &transcript)?;

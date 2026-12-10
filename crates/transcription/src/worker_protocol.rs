@@ -1,6 +1,13 @@
-use crate::transcript::DecodingMode;
+use crate::transcript::{DecodingMode, TranscriptionControl};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf};
+use std::{
+    fmt,
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
 
 pub const PROBE_ARGUMENT: &str = "--probe";
 pub const JOB_ARGUMENT: &str = "--job";
@@ -60,6 +67,72 @@ impl fmt::Display for Event {
     }
 }
 
+struct FinishGuard<'a>(&'a AtomicBool);
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn emit_pending_events(
+    writer: &mut impl Write,
+    ready: &AtomicBool,
+    control: &TranscriptionControl,
+    announced: &mut bool,
+    last: &mut u8,
+) -> bool {
+    if !*announced && ready.load(Ordering::Acquire) {
+        if writeln!(writer, "{}", Event::Ready)
+            .and_then(|_| writer.flush())
+            .is_err()
+        {
+            control.cancel();
+            return false;
+        }
+        *announced = true;
+    }
+    let progress = control.progress();
+    if progress != *last {
+        if writeln!(writer, "{}", Event::Progress(progress))
+            .and_then(|_| writer.flush())
+            .is_err()
+        {
+            control.cancel();
+            return false;
+        }
+        *last = progress;
+    }
+    true
+}
+
+pub fn run_with_progress_reporter<T, W: Write + Send>(
+    mut writer: W,
+    control: &TranscriptionControl,
+    poll_interval: Duration,
+    work: impl FnOnce(&dyn Fn()) -> T,
+) -> T {
+    let finished = AtomicBool::new(false);
+    let ready = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut last = 0;
+            let mut announced = false;
+            while !finished.load(Ordering::Acquire) {
+                if !emit_pending_events(&mut writer, &ready, control, &mut announced, &mut last) {
+                    return;
+                }
+                thread::sleep(poll_interval);
+            }
+            let _ = emit_pending_events(&mut writer, &ready, control, &mut announced, &mut last);
+        });
+        let _guard = FinishGuard(&finished);
+        work(&|| {
+            ready.store(true, Ordering::Release);
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +168,50 @@ mod tests {
         let encoded = serde_json::to_string(&job).unwrap();
         let decoded: WorkerJob = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, job);
+    }
+
+    #[test]
+    fn progress_reporter_flushes_ready_for_fast_jobs_and_does_not_deadlock_on_panic() {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let control = TranscriptionControl::default();
+        let value = run_with_progress_reporter(
+            SharedBuf(std::sync::Arc::clone(&output)),
+            &control,
+            Duration::from_millis(200),
+            |on_ready| {
+                on_ready();
+                control.set_progress(100);
+                42
+            },
+        );
+        assert_eq!(value, 42);
+        let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let events: Vec<&str> = text.lines().collect();
+        assert!(events.contains(&"ready"), "expected Ready event, got {events:?}");
+        assert!(events.contains(&"100"), "expected final progress, got {events:?}");
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_progress_reporter(
+                std::io::sink(),
+                &TranscriptionControl::default(),
+                Duration::from_millis(10),
+                |_| -> () { panic!("simulated worker panic") },
+            );
+        }));
+        assert!(panic_result.is_err());
+
+        fn assert_send_write<W: Write + Send>(_: W) {}
+        assert_send_write(std::io::stdout());
     }
 }
