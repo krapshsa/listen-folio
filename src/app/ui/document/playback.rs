@@ -183,11 +183,9 @@ impl Workspace {
             div()
                 .id("playback-speed-popover")
                 .absolute()
-                .bottom_0()
+                .bottom(px(38.))
                 .right_0()
                 .w(SPEED_POPOVER_WIDTH)
-                // Include the trigger so clicking it a second time toggles closed cleanly.
-                .pb(px(38.))
                 .track_focus(&self.speed_menu_focus)
                 .tab_index(0)
                 .tab_group()
@@ -195,6 +193,7 @@ impl Workspace {
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                     view.speed_menu_open = false;
                     view.speed_slider_dragging = false;
+                    cx.stop_propagation();
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
@@ -457,7 +456,7 @@ fn speed_slider_drag_events(
                     }
                 }
             });
-            let up_workspace = workspace.clone();
+            let up_workspace = workspace;
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture
                     && let Some(view) = up_workspace.upgrade()

@@ -177,28 +177,47 @@ impl Workspace {
                     )
                 })
                 .when(!transcript.segments.is_empty(), |page| {
+                    let transcript_bounds = std::rc::Rc::clone(&self.transcript_bounds);
                     page.child(
-                        list(self.list.clone(), move |row, _, cx| {
-                            let active_column = active
-                                .filter(|(active_row, _)| *active_row == row)
-                                .map(|(_, column)| column);
-                            TranscriptRow {
-                                document: Arc::clone(&rows),
-                                workspace: entity.clone(),
-                                palette,
-                                row,
-                                show_top_border: true,
-                            }
-                            .render(
-                                active_column,
-                                cx,
-                                editing.filter(|edit| edit.span.row == row),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        transcript_bounds.set(bounds);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
                             )
-                            .into_any_element()
-                        })
-                        .with_sizing_behavior(ListSizingBehavior::Auto)
-                        .flex_1()
-                        .min_h_0(),
+                            .child(
+                                list(self.list.clone(), move |row, _, cx| {
+                                    let active_column = active
+                                        .filter(|(active_row, _)| *active_row == row)
+                                        .map(|(_, column)| column);
+                                    TranscriptRow {
+                                        document: Arc::clone(&rows),
+                                        workspace: entity.clone(),
+                                        palette,
+                                        row,
+                                        show_top_border: true,
+                                    }
+                                    .render(
+                                        active_column,
+                                        cx,
+                                        editing.filter(|edit| edit.span.row == row),
+                                    )
+                                    .into_any_element()
+                                })
+                                .with_sizing_behavior(ListSizingBehavior::Auto)
+                                .flex_1()
+                                .min_h_0(),
+                            ),
                     )
                 })
             })
@@ -450,17 +469,16 @@ impl Workspace {
                     div()
                         .id("transcript-download-popover")
                         .absolute()
-                        .top_0()
+                        .top(px(37.))
                         .right_0()
                         .w(px(264.))
-                        // Include the trigger so a second click can toggle the menu closed.
-                        .pt(px(37.))
                         .track_focus(&self.export_menu_focus)
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
                         .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                             view.export_menu_open = false;
+                            cx.stop_propagation();
                             cx.notify();
                         }))
                         .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {

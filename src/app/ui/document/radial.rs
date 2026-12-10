@@ -461,15 +461,18 @@ impl Workspace {
             move |_, _, window, _| {
                 register_word_motion(window, workspace.clone());
                 register_word_release(window, workspace.clone());
-                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
                         && let Some(view) = workspace.upgrade()
                     {
                         let state = view.read(cx);
-                        if state.word_menu.is_some()
+                        if should_dismiss_word_overlays_on_scroll(
+                            state.transcript_bounds.get(),
+                            event.position,
+                        ) && (state.word_menu.is_some()
                             || state.word_gesture.is_some()
                             || state.word_copy_bubble.is_some()
-                            || (state.editing_word.is_some() && !state.saving_document)
+                            || (state.editing_word.is_some() && !state.saving_document))
                         {
                             view.update(cx, |view, cx| {
                                 view.word_copy_bubble = None;
@@ -697,6 +700,7 @@ impl Workspace {
             .tab_group()
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 view.dismiss_word_radial(window, cx);
+                cx.stop_propagation();
             }))
             .child(radial_hover_events(radial, hovered))
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
@@ -1062,21 +1066,36 @@ struct CopyBubbleLayout {
     placed_below: bool,
 }
 
+fn should_dismiss_word_overlays_on_scroll(
+    transcript_bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> bool {
+    transcript_bounds.size.width > px(0.)
+        && transcript_bounds.size.height > px(0.)
+        && transcript_bounds.contains(&position)
+}
+
 fn copy_bubble_layout(anchor: Point<Pixels>, viewport: Size<Pixels>) -> CopyBubbleLayout {
     let margin = px(8.);
     let max_x = (viewport.width - COPY_BUBBLE_SLOT_WIDTH - margin).max(margin);
+    let max_y = (viewport.height - COPY_BUBBLE_HEIGHT - margin).max(margin);
     let x = (anchor.x - COPY_BUBBLE_SLOT_WIDTH / 2.)
         .clamp(margin, max_x)
         .round();
     let above_y = anchor.y - COPY_BUBBLE_HEIGHT - COPY_BUBBLE_ABOVE_GAP;
     if above_y >= COPY_BUBBLE_TOP_MARGIN {
         CopyBubbleLayout {
-            origin: point(x, above_y.round()),
+            origin: point(x, above_y.min(max_y).round()),
             placed_below: false,
         }
     } else {
         CopyBubbleLayout {
-            origin: point(x, (anchor.y + COPY_BUBBLE_WORD_LINE_HEIGHT + px(1.)).round()),
+            origin: point(
+                x,
+                (anchor.y + COPY_BUBBLE_WORD_LINE_HEIGHT + px(1.))
+                    .min(max_y)
+                    .round(),
+            ),
             placed_below: true,
         }
     }
@@ -1390,5 +1409,32 @@ mod tests {
         assert_eq!(hold.opacity, 1.);
         assert_eq!(hold.lift, 0.);
         assert_eq!(end.opacity, 0.);
+    }
+
+    #[test]
+    fn scroll_dismissal_only_applies_inside_transcript_bounds() {
+        let bounds = gpui::Bounds::new(point(px(240.), px(90.)), size(px(640.), px(520.)));
+        assert!(super::should_dismiss_word_overlays_on_scroll(
+            bounds,
+            point(px(400.), px(250.))
+        ));
+        assert!(!super::should_dismiss_word_overlays_on_scroll(
+            bounds,
+            point(px(120.), px(250.))
+        ));
+        assert!(!super::should_dismiss_word_overlays_on_scroll(
+            bounds,
+            point(px(960.), px(250.))
+        ));
+        assert!(!super::should_dismiss_word_overlays_on_scroll(
+            gpui::Bounds::default(),
+            point(px(400.), px(250.))
+        ));
+    }
+
+    #[test]
+    fn copy_bubble_clamps_y_inside_short_viewport() {
+        let layout = copy_bubble_layout(point(px(300.), px(520.)), size(px(800.), px(200.)));
+        assert!(layout.origin.y + COPY_BUBBLE_HEIGHT <= px(200.));
     }
 }

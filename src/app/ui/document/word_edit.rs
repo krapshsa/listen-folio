@@ -42,7 +42,7 @@ fn popover_bounds_with_height(
     let above_y = anchor.y - height - POPOVER_GAP;
     let max_y = (viewport.height - height - POPOVER_MARGIN).max(POPOVER_MARGIN);
     let y = if above_y >= POPOVER_TOP_MARGIN {
-        above_y
+        above_y.min(max_y)
     } else {
         (anchor.y + line_height + POPOVER_GAP).min(max_y)
     }
@@ -349,5 +349,16 @@ mod tests {
         );
         assert_eq!(narrow.size.width, px(204.));
         assert_eq!(narrow.origin.x, POPOVER_MARGIN);
+    }
+
+    #[test]
+    fn popover_clamps_above_y_when_viewport_shrinks_below_anchor() {
+        let bounds = popover_bounds(
+            point(px(400.), px(620.)),
+            px(26.),
+            false,
+            size(px(800.), px(300.)),
+        );
+        assert!(bounds.origin.y + bounds.size.height <= px(300.) - POPOVER_MARGIN);
     }
 }
