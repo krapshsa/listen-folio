@@ -925,10 +925,7 @@ fn is_mid_sentence_capitalized(segment: &Segment, col: usize, text: &str) -> boo
     if col == 0 || text.starts_with(['-', '—', '–']) {
         return false;
     }
-    let prev = segment.words[col - 1]
-        .text
-        .trim_end_matches(['"', '\'', '”', '’', ')', ']']);
-    !prev.ends_with(['.', '?', '!'])
+    !super::ngram::ends_sentence(&segment.words[col - 1].text)
 }
 
 fn build_ngram_replacement_words(p_slice: &[FlatWord], s_tokens: &[String]) -> Vec<Word> {
@@ -1051,7 +1048,7 @@ fn apply_actions(transcript: &mut Transcript, actions: Vec<EditAction>, report: 
                 let prev_segment_floor = seg
                     .checked_sub(1)
                     .and_then(|prev| transcript.segments.get(prev))
-                    .map(|prev| prev.start);
+                    .map(|prev| prev.end);
                 let Some(segment) = transcript.segments.get_mut(seg) else {
                     continue;
                 };
@@ -1104,6 +1101,21 @@ fn apply_actions(transcript: &mut Transcript, actions: Vec<EditAction>, report: 
                 refresh_segment_bounds(segment);
                 report.auto_resolved.push(change);
             }
+        }
+    }
+    for seg in 1..transcript.segments.len() {
+        let prev_end = transcript.segments[seg - 1].end;
+        let segment = &mut transcript.segments[seg];
+        if segment.start < prev_end {
+            let mut floor = prev_end;
+            for word in &mut segment.words {
+                if word.start < floor {
+                    word.start = floor;
+                    word.end = word.end.max(floor);
+                }
+                floor = word.start;
+            }
+            refresh_segment_bounds(segment);
         }
     }
     report.auto_resolved.reverse();
@@ -1585,5 +1597,66 @@ ngram 3=2
         assert!(terms.contains("live from new york it's saturday night"));
         assert!(!terms.contains("from"));
         assert!(!terms.contains("it's"));
+    }
+
+    #[test]
+    fn apply_actions_keeps_previous_segment_reachable_in_active_word() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(3),
+            segments: vec![
+                Segment {
+                    start: Duration::from_millis(500),
+                    end: Duration::from_millis(800),
+                    words: vec![mk_word("prior", 500, 800, Some(0.95))],
+                },
+                Segment {
+                    start: Duration::from_millis(1000),
+                    end: Duration::from_millis(1500),
+                    words: vec![mk_word("next", 1000, 1500, Some(0.95))],
+                },
+            ],
+        };
+        let actions = vec![EditAction::InsertBefore {
+            seg: 1,
+            col: 0,
+            inserted: vec![mk_word("early", 350, 450, Some(0.90))],
+            change: FusionChange {
+                original: String::new(),
+                replacement: "early".into(),
+                reason: "dual-omission",
+            },
+        }];
+
+        let mut report = FusionReport::default();
+        apply_actions(&mut transcript, actions, &mut report);
+
+        assert!(transcript.segments[0].end <= transcript.segments[1].start);
+        assert_eq!(
+            transcript.active_word(Duration::from_millis(600)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn is_mid_sentence_capitalized_protects_surnames_after_honorifics() {
+        let honorific = Segment {
+            start: Duration::ZERO,
+            end: Duration::from_secs(2),
+            words: vec![
+                mk_word("Dr.", 0, 400, Some(0.95)),
+                mk_word("Wright", 400, 900, Some(0.80)),
+            ],
+        };
+        assert!(is_mid_sentence_capitalized(&honorific, 1, "Wright"));
+
+        let new_sentence = Segment {
+            start: Duration::ZERO,
+            end: Duration::from_secs(2),
+            words: vec![
+                mk_word("Hello.", 0, 400, Some(0.95)),
+                mk_word("World", 400, 900, Some(0.80)),
+            ],
+        };
+        assert!(!is_mid_sentence_capitalized(&new_sentence, 1, "World"));
     }
 }

@@ -866,7 +866,7 @@ fn is_mid_sentence_proper_noun(segment: &Segment, idx: usize, core: &str) -> boo
     !ends_sentence(&segment.words[idx - 1].text)
 }
 
-fn ends_sentence(text: &str) -> bool {
+pub(super) fn ends_sentence(text: &str) -> bool {
     let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
     if matches!(
         trimmed.to_ascii_lowercase().as_str(),
