@@ -1,0 +1,944 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+const MAX_HINTS_TERMS: usize = 32;
+const MAX_HINTS_PHRASES: usize = 4;
+const MAX_DESCRIPTION_CHARS: usize = 1200;
+const MAX_TERM_WORDS: usize = 4;
+
+/// Structured topic hints extracted automatically from media metadata (title,
+/// channel, tags, chapters, description lead paragraph, or local filename).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptionHints {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phrases: Vec<String>,
+}
+
+/// Raw metadata collected from remote platforms (`yt-dlp`) or local media files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaMetadata<'a> {
+    pub title: Option<&'a str>,
+    pub channel: Option<&'a str>,
+    pub tags: &'a [String],
+    pub chapters: &'a [String],
+    pub description: Option<&'a str>,
+    pub filename: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum ProseStyle {
+    Title,
+    Body,
+}
+
+impl TranscriptionHints {
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.phrases.is_empty()
+    }
+
+    /// Extracts prioritized proper-noun terms and quoted signature phrases from media metadata.
+    pub fn from_metadata(meta: &MediaMetadata<'_>) -> Self {
+        let mut collector = HintCollector::default();
+
+        if let Some(title) = meta.title {
+            collector.collect_prose(title, ProseStyle::Title);
+        }
+        if let Some(description) = meta.description {
+            let lead = clean_description_lead(description);
+            if !lead.is_empty() {
+                collector.collect_prose(&lead, ProseStyle::Body);
+            }
+        }
+        for chapter in meta.chapters {
+            collector.collect_prose(chapter, ProseStyle::Title);
+        }
+        if let Some(channel) = meta.channel {
+            collector.collect_label(channel);
+        }
+        for tag in meta.tags {
+            collector.collect_tag(tag);
+        }
+        if let Some(filename) = meta.filename {
+            let cleaned = normalize_filename(filename);
+            if !cleaned.is_empty() {
+                collector.collect_prose(&cleaned, ProseStyle::Title);
+            }
+        }
+
+        collector.finish()
+    }
+}
+
+#[derive(Default)]
+struct HintCollector {
+    terms: Vec<String>,
+    term_index: HashMap<String, usize>,
+    phrases: Vec<String>,
+    phrase_index: HashMap<String, usize>,
+}
+
+impl HintCollector {
+    fn add_term(&mut self, raw: &str) {
+        let cleaned = clean_entity_edges(raw);
+        if cleaned.is_empty() || cleaned.chars().count() < 2 {
+            return;
+        }
+        if looks_like_url_or_noise(&cleaned) {
+            return;
+        }
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.is_empty() || words.len() > MAX_TERM_WORDS {
+            return;
+        }
+        if words.len() == 1 && !is_worthy_single_word(words[0]) {
+            return;
+        }
+        if words.iter().all(|word| is_stop_word(word) || is_role_word(word)) {
+            return;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if let Some(&existing) = self.term_index.get(&key) {
+            if casing_score(&cleaned) > casing_score(&self.terms[existing]) {
+                self.terms[existing] = cleaned;
+            }
+            return;
+        }
+        if self.terms.len() < MAX_HINTS_TERMS {
+            self.term_index.insert(key, self.terms.len());
+            self.terms.push(cleaned);
+        }
+    }
+
+    fn add_phrase(&mut self, raw: &str) {
+        let cleaned = clean_phrase_edges(raw);
+        let word_count = cleaned.split_whitespace().count();
+        if !(4..=10).contains(&word_count) || looks_like_url_or_noise(&cleaned) {
+            return;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if self.phrase_index.contains_key(&key) || self.phrases.len() >= MAX_HINTS_PHRASES {
+            return;
+        }
+        self.phrase_index.insert(key, self.phrases.len());
+        self.phrases.push(cleaned);
+    }
+
+    fn collect_label(&mut self, label: &str) {
+        let trimmed = clean_entity_edges(label);
+        if trimmed.is_empty() || looks_like_url_or_noise(&trimmed) {
+            return;
+        }
+        let words = trimmed.split_whitespace().count();
+        if words <= MAX_TERM_WORDS && has_uppercase(&trimmed) {
+            self.add_term(&trimmed);
+        } else {
+            self.collect_prose(&trimmed, ProseStyle::Title);
+        }
+    }
+
+    fn collect_tag(&mut self, tag: &str) {
+        let trimmed = clean_entity_edges(tag);
+        if trimmed.is_empty() || looks_like_url_or_noise(&trimmed) {
+            return;
+        }
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.is_empty() || words.len() > MAX_TERM_WORDS {
+            return;
+        }
+        // Only keep tags that explicitly carry proper-noun capitalization or acronyms,
+        // skipping generic lowercase SEO tags like "news", "trending", "hollywood".
+        let has_entity_casing = words.iter().all(|word| {
+            starts_with_uppercase(word)
+                || is_acronym(word)
+                || is_camel_case(word)
+                || is_connector_word(word)
+        }) && words.iter().any(|word| !is_connector_word(word));
+        if has_entity_casing {
+            self.add_term(&trimmed);
+        }
+    }
+
+    fn collect_prose(&mut self, text: &str, style: ProseStyle) {
+        for quoted in extract_quoted_spans(text) {
+            let word_count = quoted.split_whitespace().count();
+            if (1..=MAX_TERM_WORDS).contains(&word_count) {
+                self.add_term(&quoted);
+            } else if word_count > MAX_TERM_WORDS {
+                self.add_phrase(&quoted);
+            }
+            self.collect_entities_from_sentences(&quoted, ProseStyle::Title);
+        }
+        self.collect_entities_from_sentences(text, style);
+    }
+
+    fn collect_entities_from_sentences(&mut self, text: &str, style: ProseStyle) {
+        for clause in split_clauses(text) {
+            let tokens: Vec<ClauseToken<'_>> = clause
+                .split_whitespace()
+                .filter_map(ClauseToken::parse)
+                .collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let title_case_heavy = matches!(style, ProseStyle::Title) && looks_title_cased(&tokens);
+            let mut run: Vec<&ClauseToken<'_>> = Vec::new();
+            for (index, token) in tokens.iter().enumerate() {
+                let at_start = index == 0;
+                if token.is_entity_candidate(at_start, title_case_heavy) {
+                    run.push(token);
+                } else {
+                    self.flush_run(&mut run, at_start && index == 1);
+                }
+                if token.ends_phrase {
+                    self.flush_run(&mut run, at_start);
+                }
+            }
+            self.flush_run(&mut run, false);
+        }
+    }
+
+    fn flush_run(&mut self, run: &mut Vec<&ClauseToken<'_>>, started_at_clause_start: bool) {
+        if run.is_empty() {
+            return;
+        }
+        // Split capitalized runs around role/title tokens ("Nvidia CEO Jensen Huang") and
+        // Title-Case <-> ALL-CAPS transitions ("Jensen Huang NVIDIA GTC") so each entity stays clean.
+        let mut sub_run: Vec<&ClauseToken<'_>> = Vec::new();
+        for (idx, token) in run.iter().enumerate() {
+            if is_role_word(token.core) {
+                self.emit_sub_run(&sub_run, started_at_clause_start && idx == 0);
+                sub_run.clear();
+                continue;
+            }
+            if let Some(prev) = sub_run.last()
+                && is_acronym(prev.core) != is_acronym(token.core)
+            {
+                let sub_started_at_start = started_at_clause_start && sub_run.len() == idx;
+                self.emit_sub_run(&sub_run, sub_started_at_start);
+                sub_run.clear();
+            }
+            sub_run.push(token);
+        }
+        let sub_started_at_start = started_at_clause_start && sub_run.len() == run.len();
+        self.emit_sub_run(&sub_run, sub_started_at_start);
+        run.clear();
+    }
+
+    fn emit_sub_run(&mut self, tokens: &[&ClauseToken<'_>], at_clause_start: bool) {
+        if tokens.is_empty() {
+            return;
+        }
+        // Trim leading/trailing stop words that only got capitalized in Title Case headlines.
+        let mut start = 0;
+        let mut end = tokens.len();
+        while start < end && is_stop_word(tokens[start].core) {
+            start += 1;
+        }
+        while end > start && is_stop_word(tokens[end - 1].core) {
+            end -= 1;
+        }
+        let slice = &tokens[start..end];
+        if slice.is_empty() {
+            return;
+        }
+        if slice.len() == 1 {
+            let word = slice[0].core;
+            if at_clause_start && !is_acronym(word) && !is_camel_case(word) && !has_digit(word) {
+                return;
+            }
+            self.add_term(word);
+            return;
+        }
+        if slice.len() == 2 && slice.iter().all(|token| is_acronym(token.core)) {
+            for token in slice {
+                self.add_term(token.core);
+            }
+            return;
+        }
+        let joined = slice
+            .iter()
+            .map(|token| token.core)
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.add_term(&joined);
+    }
+
+    fn finish(self) -> TranscriptionHints {
+        TranscriptionHints {
+            terms: self.terms,
+            phrases: self.phrases,
+        }
+    }
+}
+
+struct ClauseToken<'a> {
+    core: &'a str,
+    ends_phrase: bool,
+}
+
+impl<'a> ClauseToken<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        if looks_like_url_or_noise(raw) {
+            return None;
+        }
+        let trimmed = raw.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '‘' | '’' | '“' | '”' | '(' | ')' | '[' | ']' | '{' | '}' | '«' | '»'
+            )
+        });
+        let ends_phrase = trimmed.ends_with([',', ';', ':', '.', '!', '?']);
+        let core = trimmed
+            .trim_end_matches([',', ';', ':', '.', '!', '?', '\'', '’'])
+            .trim_start_matches(['#', '@']);
+        let core = strip_possessive(core);
+        if core.is_empty() || !core.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(Self { core, ends_phrase })
+    }
+
+    fn is_entity_candidate(&self, at_start: bool, title_case_heavy: bool) -> bool {
+        if is_acronym(self.core) || is_camel_case(self.core) {
+            return !is_stop_word(self.core);
+        }
+        if has_digit(self.core) && has_uppercase(self.core) {
+            return true;
+        }
+        if !starts_with_uppercase(self.core) {
+            return false;
+        }
+        if is_role_word(self.core) {
+            return true;
+        }
+        if is_stop_word(self.core) {
+            return false;
+        }
+        if title_case_heavy && is_common_headline_word(self.core) {
+            return false;
+        }
+        if at_start && is_common_headline_word(self.core) {
+            return false;
+        }
+        true
+    }
+}
+
+fn clean_description_lead(description: &str) -> String {
+    let mut out = String::new();
+    for line in description.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            continue;
+        }
+        if is_boilerplate_line(trimmed) {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let cleaned = strip_leading_timestamp(trimmed);
+        if cleaned.is_empty() || looks_like_url_or_noise(cleaned) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        let remaining = MAX_DESCRIPTION_CHARS.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        if cleaned.len() <= remaining {
+            out.push_str(cleaned);
+        } else {
+            let prefix: String = cleaned.chars().take(remaining).collect();
+            out.push_str(&prefix);
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_boilerplate_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    if lower.starts_with('#') {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "more from ",
+        "exclusives from",
+        "subscribe",
+        "follow us",
+        "follow ",
+        "watch more",
+        "connect with",
+        "check out",
+        "sponsored by",
+        "use code",
+        "link in ",
+        "join us",
+        "copyright",
+        "disclaimer",
+        "credits:",
+        "music:",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+fn strip_leading_timestamp(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut colons = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b':') {
+        if bytes[i] == b':' {
+            colons += 1;
+        }
+        i += 1;
+    }
+    if colons > 0 && i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        line[i..].trim_start_matches(|ch: char| ch.is_whitespace() || ch == '-' || ch == '–')
+    } else {
+        line
+    }
+}
+
+fn extract_quoted_spans(text: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut results = Vec::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let (byte_pos, ch) = chars[idx];
+        let closing = match ch {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '\'' if is_opening_single_quote(&chars, idx) => Some('\''),
+            _ => None,
+        };
+        let Some(close_ch) = closing else {
+            idx += 1;
+            continue;
+        };
+        let start_byte = byte_pos + ch.len_utf8();
+        let mut end = idx + 1;
+        let mut found = None;
+        while end < chars.len() {
+            let (end_byte, candidate) = chars[end];
+            if candidate == close_ch
+                && (close_ch != '\'' || is_closing_single_quote(&chars, end))
+            {
+                found = Some((end, end_byte));
+                break;
+            }
+            if candidate == '\n' {
+                break;
+            }
+            end += 1;
+        }
+        if let Some((close_idx, end_byte)) = found {
+            let snippet = clean_phrase_edges(&text[start_byte..end_byte]);
+            if !snippet.is_empty() && !looks_like_url_or_noise(&snippet) {
+                results.push(snippet);
+            }
+            idx = close_idx + 1;
+        } else {
+            idx += 1;
+        }
+    }
+    results
+}
+
+fn is_opening_single_quote(chars: &[(usize, char)], idx: usize) -> bool {
+    let prev_ok = idx == 0 || !chars[idx - 1].1.is_alphanumeric();
+    let next_ok = chars.get(idx + 1).is_some_and(|(_, ch)| ch.is_alphanumeric());
+    prev_ok && next_ok
+}
+
+fn is_closing_single_quote(chars: &[(usize, char)], idx: usize) -> bool {
+    let prev_ok = idx > 0 && !chars[idx - 1].1.is_whitespace();
+    let next_ok = chars
+        .get(idx + 1)
+        .is_none_or(|(_, ch)| !ch.is_alphanumeric());
+    prev_ok && next_ok
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_split = matches!(bytes[i], b'\n' | b'|' | b'?' | b'!')
+            || (bytes[i] == b':'
+                && bytes
+                    .get(i + 1)
+                    .is_none_or(|next| next.is_ascii_whitespace()))
+            || (bytes[i] == b'.'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|next| next.is_ascii_whitespace())
+                && !is_abbreviation_dot(text, i));
+        if is_split {
+            let slice = text[start..i].trim();
+            if !slice.is_empty() {
+                clauses.push(slice);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses
+}
+
+fn is_abbreviation_dot(text: &str, dot_pos: usize) -> bool {
+    let before = &text[..dot_pos];
+    let token = before
+        .rsplit(|ch: char| ch.is_whitespace() || ch == '(' || ch == '"' || ch == '\'')
+        .next()
+        .unwrap_or("");
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "u.s" | "u.k" | "vs" | "rep" | "sen"
+    ) || (token.len() == 1 && token.chars().all(|ch| ch.is_ascii_uppercase()))
+}
+
+fn normalize_filename(filename: &str) -> String {
+    let stem = filename
+        .rsplit_once('.')
+        .map_or(filename, |(stem, _)| stem);
+    let mut out = String::with_capacity(stem.len() + 8);
+    for ch in stem.chars() {
+        match ch {
+            '_' | '.' => out.push(' '),
+            '-' => out.push_str(" | "),
+            other => out.push(other),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_possessive(word: &str) -> &str {
+    word.strip_suffix("'s")
+        .or_else(|| word.strip_suffix("’s"))
+        .or_else(|| word.strip_suffix("'S"))
+        .unwrap_or(word)
+}
+
+fn clean_entity_edges(text: &str) -> String {
+    text.trim()
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '‘' | '’' | '“' | '”' | ',' | '.' | ';' | ':' | '!' | '?' | '(' | ')'
+            )
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_phrase_edges(text: &str) -> String {
+    text.trim()
+        .trim_matches(|ch: char| {
+            matches!(ch, '"' | '\'' | '‘' | '’' | '“' | '”' | ',' | ';' | ':')
+        })
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_url_or_noise(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || lower.contains(".com/")
+        || lower.contains(".org/")
+}
+
+fn looks_title_cased(tokens: &[ClauseToken<'_>]) -> bool {
+    if tokens.len() < 4 {
+        return false;
+    }
+    let capitalized = tokens
+        .iter()
+        .filter(|token| starts_with_uppercase(token.core))
+        .count();
+    capitalized * 4 >= tokens.len() * 3
+}
+
+fn starts_with_uppercase(word: &str) -> bool {
+    word.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn has_uppercase(word: &str) -> bool {
+    word.chars().any(char::is_uppercase)
+}
+
+fn has_digit(word: &str) -> bool {
+    word.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn is_acronym(word: &str) -> bool {
+    let letters: Vec<char> = word.chars().filter(|ch| ch.is_alphabetic()).collect();
+    letters.len() >= 2 && letters.len() <= 8 && letters.iter().all(|ch| ch.is_uppercase())
+}
+
+fn is_camel_case(word: &str) -> bool {
+    let mut saw_lower = false;
+    for ch in word.chars() {
+        if ch.is_lowercase() {
+            saw_lower = true;
+        } else if ch.is_uppercase() && saw_lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_worthy_single_word(word: &str) -> bool {
+    if is_stop_word(word) || is_role_word(word) {
+        return false;
+    }
+    if is_acronym(word) || is_camel_case(word) || (has_digit(word) && has_uppercase(word)) {
+        return true;
+    }
+    starts_with_uppercase(word) && word.chars().count() >= 3 && !is_common_headline_word(word)
+}
+
+fn casing_score(text: &str) -> u8 {
+    let has_upper = text.chars().any(char::is_uppercase);
+    let has_lower = text.chars().any(char::is_lowercase);
+    if is_camel_case(text) {
+        3
+    } else if has_upper && !has_lower {
+        2
+    } else if has_upper {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_connector_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "of" | "the" | "and" | "in" | "on" | "at" | "to" | "for" | "with" | "by" | "de" | "la"
+    )
+}
+
+fn is_role_word(word: &str) -> bool {
+    let normalized = word.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "ceo"
+            | "cto"
+            | "cfo"
+            | "coo"
+            | "cio"
+            | "president"
+            | "senator"
+            | "sen"
+            | "governor"
+            | "gov"
+            | "rep"
+            | "representative"
+            | "congressman"
+            | "congresswoman"
+            | "secretary"
+            | "minister"
+            | "director"
+            | "chairman"
+            | "chairwoman"
+            | "founder"
+            | "cofounder"
+            | "co-founder"
+            | "professor"
+            | "prof"
+            | "doctor"
+            | "dr"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "miss"
+            | "judge"
+            | "mayor"
+            | "us"
+            | "u.s"
+            | "uk"
+            | "u.k"
+    )
+}
+
+fn is_stop_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "of"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "is"
+            | "am"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "should"
+            | "could"
+            | "can"
+            | "may"
+            | "might"
+            | "must"
+            | "not"
+            | "no"
+            | "yes"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "he"
+            | "she"
+            | "they"
+            | "we"
+            | "you"
+            | "i"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "our"
+            | "their"
+            | "what"
+            | "which"
+            | "who"
+            | "whom"
+            | "when"
+            | "where"
+            | "why"
+            | "how"
+            | "all"
+            | "any"
+            | "both"
+            | "each"
+            | "more"
+            | "most"
+            | "other"
+            | "some"
+            | "such"
+            | "into"
+            | "over"
+            | "after"
+            | "before"
+            | "between"
+            | "during"
+            | "about"
+            | "against"
+            | "through"
+            | "under"
+            | "again"
+            | "then"
+            | "once"
+            | "here"
+            | "there"
+            | "so"
+            | "than"
+            | "too"
+            | "very"
+            | "just"
+            | "also"
+            | "now"
+            | "only"
+            | "new"
+            | "live"
+            | "full"
+            | "official"
+            | "video"
+            | "audio"
+            | "clip"
+            | "episode"
+            | "part"
+            | "hd"
+            | "4k"
+    )
+}
+
+fn is_common_headline_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "makes"
+            | "make"
+            | "made"
+            | "surprise"
+            | "return"
+            | "returns"
+            | "people"
+            | "really"
+            | "high"
+            | "low"
+            | "expectations"
+            | "resilience"
+            | "watch"
+            | "listen"
+            | "interview"
+            | "speech"
+            | "talk"
+            | "keynote"
+            | "show"
+            | "news"
+            | "breaking"
+            | "exclusive"
+            | "update"
+            | "today"
+            | "tonight"
+            | "best"
+            | "worst"
+            | "first"
+            | "last"
+            | "great"
+            | "big"
+            | "real"
+            | "world"
+            | "time"
+            | "year"
+            | "years"
+            | "day"
+            | "days"
+            | "life"
+            | "story"
+            | "secret"
+            | "truth"
+            | "says"
+            | "said"
+            | "talks"
+            | "explains"
+            | "reveals"
+            | "shares"
+            | "discusses"
+            | "recording"
+            | "untitled"
+            | "track"
+            | "file"
+            | "concert"
+            | "attracts"
+            | "million"
+            | "players"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_entities_and_catchphrase_from_snl_youtube_metadata() {
+        let tags = vec![
+            "Entertainment Tonight".into(),
+            "celebrity".into(),
+            "hollywood".into(),
+            "news".into(),
+            "Saturday Night Live".into(),
+            "Kate McKinnon".into(),
+            "Bowen Yang".into(),
+            "SNL".into(),
+        ];
+        let desc = "Kate McKinnon and Bowen Yang make surprise returns to 'Saturday Night Live,' \
+            with the actress reprising her memorable role as US Senator Elizabeth Warren, \
+            to grill Bowen as Nvidia CEO Jensen Huang. During her appearance, Kate also breaks \
+            the 'SNL' record for the most times opening the show with the signature line, \
+            'Live from New York it's Saturday Night,' which was previously held by former cast \
+            member and current announcer Darrell Hammond.\n\n\
+            More from Entertainment Tonight: https://www.youtube.com/channel/UC123\n\n\
+            Exclusives from #EntertainmentTonight :\nhttps://www.youtube.com/playlist?list=PL123";
+
+        let hints = TranscriptionHints::from_metadata(&MediaMetadata {
+            title: Some("SNL: Kate McKinnon Makes Surprise Return With Bowen Yang"),
+            channel: Some("Entertainment Tonight"),
+            tags: &tags,
+            chapters: &[],
+            description: Some(desc),
+            filename: None,
+        });
+
+        assert!(hints.terms.contains(&"SNL".to_owned()));
+        assert!(hints.terms.contains(&"Kate McKinnon".to_owned()));
+        assert!(hints.terms.contains(&"Bowen Yang".to_owned()));
+        assert!(hints.terms.contains(&"Saturday Night Live".to_owned()));
+        assert!(hints.terms.contains(&"Elizabeth Warren".to_owned()));
+        assert!(hints.terms.contains(&"Nvidia".to_owned()));
+        assert!(hints.terms.contains(&"Jensen Huang".to_owned()));
+        assert!(hints.terms.contains(&"Darrell Hammond".to_owned()));
+        assert!(!hints.terms.iter().any(|term| term.eq_ignore_ascii_case("news")));
+        assert!(!hints.terms.iter().any(|term| term.contains("http")));
+        assert!(
+            hints
+                .phrases
+                .contains(&"Live from New York it's Saturday Night".to_owned())
+        );
+    }
+
+    #[test]
+    fn extracts_entities_from_local_filename_and_ignores_generic_names() {
+        let good = TranscriptionHints::from_metadata(&MediaMetadata {
+            filename: Some("Jensen_Huang-NVIDIA_GTC_2026_Keynote.mp4"),
+            ..Default::default()
+        });
+        assert!(good.terms.contains(&"Jensen Huang".to_owned()));
+        assert!(good.terms.contains(&"NVIDIA".to_owned()));
+        assert!(good.terms.contains(&"GTC".to_owned()));
+
+        let generic = TranscriptionHints::from_metadata(&MediaMetadata {
+            filename: Some("recording_01.mp3"),
+            ..Default::default()
+        });
+        assert!(generic.is_empty());
+    }
+
+    #[test]
+    fn splits_role_words_between_company_and_person_names() {
+        let hints = TranscriptionHints::from_metadata(&MediaMetadata {
+            title: Some("Nvidia CEO Jensen Huang: People with really high expectations have very low resilience"),
+            ..Default::default()
+        });
+        assert!(hints.terms.contains(&"Nvidia".to_owned()));
+        assert!(hints.terms.contains(&"Jensen Huang".to_owned()));
+        assert!(!hints.terms.iter().any(|term| term.contains("CEO")));
+    }
+}

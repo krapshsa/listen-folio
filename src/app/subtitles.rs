@@ -163,6 +163,7 @@ mod tests {
                     start,
                     end,
                     confidence: Some(0.4),
+                    alternative: None,
                 }],
             }],
         });

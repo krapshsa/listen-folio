@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::{
     transcript::{DtwPreset, TranscribeJob, TranscriptionControl, transcribe},
-    worker_protocol::{Event, PROBE_ARGUMENT, WORKER_VERSION},
+    worker_protocol::{Event, JOB_ARGUMENT, PROBE_ARGUMENT, WORKER_VERSION, WorkerJob},
 };
 use std::{
     ffi::CStr,
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -50,9 +50,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let [model, input, output] = args.as_slice() else {
-        anyhow::bail!("用法：listenfolio-vulkan <模型> <MP3> <逐字稿 JSON>");
-    };
+    let job = parse_worker_job(&args)?;
     let control = TranscriptionControl::default();
     let finished = AtomicBool::new(false);
     let ready = AtomicBool::new(false);
@@ -86,13 +84,13 @@ fn run() -> Result<()> {
                 thread::sleep(Duration::from_millis(100));
             }
         });
-        let model_path = Path::new(model);
         let result = transcribe(
             TranscribeJob {
-                model: model_path,
-                input: Path::new(input),
+                model: &job.model,
+                input: &job.input,
                 gpu_device: Some(gpu.whisper_index),
-                dtw_preset: DtwPreset::from_model_path(model_path),
+                dtw_preset: DtwPreset::from_model_path(&job.model),
+                decoding: job.decoding,
             },
             &control,
             || {
@@ -103,10 +101,22 @@ fn run() -> Result<()> {
         result
     })?;
 
-    let mut writer = BufWriter::new(File::create(output).context("無法建立逐字稿")?);
+    let mut writer = BufWriter::new(File::create(&job.output).context("無法建立逐字稿")?);
     serde_json::to_writer(&mut writer, &transcript)?;
     writer.flush()?;
     Ok(())
+}
+
+fn parse_worker_job(args: &[std::ffi::OsString]) -> Result<WorkerJob> {
+    let [flag, job_path] = args else {
+        anyhow::bail!("用法：listenfolio-vulkan {JOB_ARGUMENT} <工作 JSON>");
+    };
+    ensure!(
+        flag == JOB_ARGUMENT,
+        "用法：listenfolio-vulkan {JOB_ARGUMENT} <工作 JSON>"
+    );
+    let file = File::open(Path::new(job_path)).context("無法讀取 Vulkan 工作設定檔")?;
+    serde_json::from_reader(BufReader::new(file)).context("無法解析 Vulkan 工作設定檔")
 }
 
 fn select_best_gpu() -> Option<SelectedGpu> {

@@ -21,21 +21,33 @@ const MIRRORS: &[(&str, &str)] = &[
     ),
 ];
 
+const PARAKEET_AUDIT_CONFIG: &str = "parakeet-audit";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelKind {
     Small,
     LargeV3Turbo,
     LargeV3,
+    Parakeet,
 }
 
 impl ModelKind {
-    pub const ALL: [Self; 3] = [Self::Small, Self::LargeV3Turbo, Self::LargeV3];
+    pub const ALL: [Self; 4] = [Self::Small, Self::LargeV3Turbo, Self::LargeV3, Self::Parakeet];
+
+    pub const fn is_parakeet(self) -> bool {
+        matches!(self, Self::Parakeet)
+    }
+
+    pub const fn is_whisper(self) -> bool {
+        !self.is_parakeet()
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Small => "small",
             Self::LargeV3Turbo => "large-v3-turbo",
             Self::LargeV3 => "large-v3",
+            Self::Parakeet => "parakeet-tdt-v2",
         }
     }
 
@@ -44,6 +56,7 @@ impl ModelKind {
             Self::Small => "Whisper small",
             Self::LargeV3Turbo => "Whisper large-v3-turbo",
             Self::LargeV3 => "Whisper large-v3",
+            Self::Parakeet => "Parakeet TDT v2",
         }
     }
 
@@ -52,6 +65,7 @@ impl ModelKind {
             Self::Small => "Small",
             Self::LargeV3Turbo => "Large v3 Turbo",
             Self::LargeV3 => "Large v3",
+            Self::Parakeet => "Parakeet (EN)",
         }
     }
 
@@ -60,6 +74,7 @@ impl ModelKind {
             Self::Small => "488 MB",
             Self::LargeV3Turbo => "1.6 GB",
             Self::LargeV3 => "3.1 GB",
+            Self::Parakeet => "920 MB",
         }
     }
 
@@ -68,6 +83,7 @@ impl ModelKind {
             Self::Small => "ggml-small.bin",
             Self::LargeV3Turbo => "ggml-large-v3-turbo.bin",
             Self::LargeV3 => "ggml-large-v3.bin",
+            Self::Parakeet => "parakeet",
         }
     }
 
@@ -76,6 +92,7 @@ impl ModelKind {
             Self::Small => 487_601_967,
             Self::LargeV3Turbo => 1_624_555_275,
             Self::LargeV3 => 3_095_033_483,
+            Self::Parakeet => crate::parakeet::DOWNLOAD_BYTES,
         }
     }
 
@@ -86,12 +103,13 @@ impl ModelKind {
                 "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
             }
             Self::LargeV3 => "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+            Self::Parakeet => "",
         }
     }
 
     pub const fn rank(self) -> u8 {
         match self {
-            Self::Small => 0,
+            Self::Small | Self::Parakeet => 0,
             Self::LargeV3Turbo => 1,
             Self::LargeV3 => 2,
         }
@@ -102,10 +120,16 @@ impl ModelKind {
     }
 
     pub fn path(self) -> Result<PathBuf> {
+        if self.is_parakeet() {
+            return crate::parakeet::bundle_dir();
+        }
         Ok(app_dirs::data_dir()?.join("models").join(self.file_name()))
     }
 
     pub fn is_present(self) -> bool {
+        if self.is_parakeet() {
+            return crate::parakeet::is_present();
+        }
         self.path()
             .ok()
             .and_then(|path| fs::metadata(path).ok())
@@ -113,6 +137,9 @@ impl ModelKind {
     }
 
     pub fn remove(self) -> Result<()> {
+        if self.is_parakeet() {
+            return crate::parakeet::remove();
+        }
         let path = self.path()?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -120,6 +147,19 @@ impl ModelKind {
             Err(error) => Err(error).with_context(|| format!("無法刪除 {}", path.display())),
         }
     }
+}
+
+pub fn load_parakeet_audit() -> bool {
+    let saved = app_dirs::config_dir()
+        .and_then(|dir| fs::read_to_string(dir.join(PARAKEET_AUDIT_CONFIG)));
+    match saved {
+        Ok(raw) => !matches!(raw.trim(), "0" | "false" | "off"),
+        Err(_) => true,
+    }
+}
+
+pub fn save_parakeet_audit(enabled: bool) -> io::Result<()> {
+    app_dirs::write_config(PARAKEET_AUDIT_CONFIG, if enabled { "1" } else { "0" })
 }
 
 pub fn load_preferred(recommended: ModelKind) -> ModelKind {
@@ -151,6 +191,9 @@ pub enum Check {
 }
 
 pub fn check(kind: ModelKind) -> Result<Check> {
+    if kind.is_parakeet() {
+        return crate::parakeet::check();
+    }
     let path = kind.path()?;
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -169,6 +212,9 @@ pub fn check(kind: ModelKind) -> Result<Check> {
 }
 
 pub fn download(kind: ModelKind, mut progress: impl FnMut(u64)) -> Result<PathBuf> {
+    if kind.is_parakeet() {
+        return crate::parakeet::download(progress);
+    }
     let path = kind.path()?;
     let parent = path.parent().context("找不到模型目錄")?;
     fs::create_dir_all(parent).with_context(|| format!("無法建立 {}", parent.display()))?;
@@ -240,7 +286,9 @@ mod tests {
     fn round_trips_model_kind_ids() {
         for kind in ModelKind::ALL {
             assert_eq!(ModelKind::from_id(kind.id()), Some(kind));
-            assert_eq!(kind.sha256().len(), 64);
+            if kind.is_whisper() {
+                assert_eq!(kind.sha256().len(), 64);
+            }
         }
     }
 }

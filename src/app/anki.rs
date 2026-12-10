@@ -974,6 +974,7 @@ mod tests {
             start: Duration::from_millis(ms),
             end: Duration::from_millis(ms + 250),
             confidence: None,
+            alternative: None,
         }
     }
 

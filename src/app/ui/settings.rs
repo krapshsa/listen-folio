@@ -274,8 +274,13 @@ impl Workspace {
                 }
             }
             SettingsTab::Environment => {
-                let model_attention =
-                    matches!(self.model, Model::Missing | Model::Invalid | Model::Error);
+                let model_attention = matches!(
+                    self.aggregate_model_status(),
+                    Model::Missing | Model::Invalid | Model::Error
+                ) || self
+                    .models
+                    .iter()
+                    .any(|state| matches!(state, Model::Invalid | Model::Error));
                 let tools_attention = self.import_tools.iter().any(|s| {
                     matches!(
                         s,

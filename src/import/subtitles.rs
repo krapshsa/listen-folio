@@ -353,6 +353,7 @@ fn build_timed_words(
                 start: Duration::from_millis(start),
                 end: Duration::from_millis(end),
                 confidence: None,
+                alternative: None,
             }
         })
         .collect()
@@ -571,6 +572,7 @@ mod tests {
             start: Duration::from_millis(start_ms),
             end: Duration::from_millis(end_ms),
             confidence: Some(0.5),
+            alternative: None,
         }
     }
 

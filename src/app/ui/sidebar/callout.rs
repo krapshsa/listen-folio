@@ -155,7 +155,8 @@ impl Workspace {
         {
             return None;
         }
-        let callout = resolve_setup_callout(&self.model, &self.import_tools)?;
+        let model_status = self.aggregate_model_status();
+        let callout = resolve_setup_callout(&model_status, &self.import_tools)?;
         (!self.sidebar_status.dismissed_callouts[callout.index()]).then_some(callout)
     }
 

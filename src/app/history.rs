@@ -8,7 +8,7 @@ use crate::i18n::{Locale, Text};
 use crate::import::{Audio, Format, Source, SourceLink};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui::{Context, FocusHandle, Pixels, Point, Window, px};
-use listenfolio_transcription::transcript::Transcript;
+use listenfolio_transcription::transcript::{Transcript, TranscriptionHints};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::HashSet,
@@ -48,6 +48,8 @@ struct Metadata {
     media_type: String,
     duration: Duration,
     created_at: Duration,
+    #[serde(default, skip_serializing_if = "TranscriptionHints::is_empty")]
+    hints: TranscriptionHints,
 }
 
 #[derive(Clone)]
@@ -96,7 +98,7 @@ impl Entry {
             .into_iter()
             .map(|name| self.folder.join(name))
             .find(|path| path.is_file());
-        Audio::from_archive(self.audio_path(), video)
+        Audio::from_archive(self.audio_path(), video, self.metadata.hints.clone())
     }
 
     pub(super) fn load_document(&self) -> Result<Document> {
@@ -337,7 +339,7 @@ fn store(root: &Path, source: &Source, audio: &Audio, transcript: &Transcript) -
     copy_media(&audio.path, &folder.path().join(AUDIO))?;
     copy_original(source, audio.video.as_deref(), folder.path())?;
     write_json(&folder.path().join(TRANSCRIPT), transcript)?;
-    let metadata = Metadata::new(source, transcript.duration);
+    let metadata = Metadata::new(source, transcript.duration, audio.hints.clone());
     // A concurrent scan can discover the entry only after all of its files are ready.
     write_json(&folder.path().join(METADATA), &metadata)?;
     Ok(Entry {
@@ -347,7 +349,7 @@ fn store(root: &Path, source: &Source, audio: &Audio, transcript: &Transcript) -
 }
 
 fn copy_original(source: &Source, video: Option<&Path>, folder: &Path) -> Result<()> {
-    if let Source::Local(path) = source {
+    if let Source::Local { path, .. } = source {
         let original = match Format::from_path(path) {
             Some(Format::Mp4) => Some("source.mp4"),
             Some(Format::M4a) => Some("source.m4a"),
@@ -371,7 +373,7 @@ impl Metadata {
             .unwrap_or(&self.title)
     }
 
-    fn new(source: &Source, duration: Duration) -> Self {
+    fn new(source: &Source, duration: Duration, hints: TranscriptionHints) -> Self {
         Self {
             title: source.stem(Locale::default()).to_owned(),
             pending_title: None,
@@ -382,6 +384,7 @@ impl Metadata {
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
+            hints,
         }
     }
 }
@@ -987,7 +990,10 @@ mod tests {
         let audio = sandbox.path().join("extracted.mp3");
         fs::write(&original, b"original video")?;
         fs::write(&audio, b"playback audio")?;
-        let source = Source::Local(original.clone());
+        let source = Source::Local {
+            path: original.clone(),
+            title: None,
+        };
         let duration = Duration::from_secs(3);
         let word_start = Duration::from_millis(480);
         let transcript = Transcript {
@@ -1001,6 +1007,7 @@ mod tests {
                     start: word_start,
                     end: duration,
                     confidence: Some(0.9),
+                    alternative: None,
                 }],
             }],
         };
@@ -1046,7 +1053,7 @@ mod tests {
                 id: "jNQXAC9IVRw".into(),
                 options: Default::default(),
             },
-            &Audio::from_archive(audio, Some(video)),
+            &Audio::from_archive(audio, Some(video), TranscriptionHints::default()),
             &Transcript {
                 duration: Duration::ZERO,
                 segments: Vec::new(),
@@ -1063,7 +1070,10 @@ mod tests {
     fn missing_original_leaves_no_history_entry_after_copying_playback_audio() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let root = sandbox.path().join("history");
-        let source = Source::Local(sandbox.path().join("missing.m4a"));
+        let source = Source::Local {
+            path: sandbox.path().join("missing.m4a"),
+            title: None,
+        };
         let audio = sandbox.path().join("extracted.mp3");
         fs::write(&audio, b"playback audio")?;
         let transcript = Transcript {
@@ -1188,7 +1198,10 @@ mod tests {
         };
         let entry = store(
             root,
-            &Source::Local(source),
+            &Source::Local {
+                path: source,
+                title: None,
+            },
             &Audio::from_path(audio),
             &transcript,
         )?;
@@ -1236,6 +1249,7 @@ mod tests {
                 media_type: "音訊".into(),
                 duration: Duration::from_secs(10),
                 created_at: Duration::from_secs(created_secs),
+                hints: TranscriptionHints::default(),
             },
         };
         let mut history = vec![entry("oldest", 10), entry("same-b", 20)];
@@ -1347,6 +1361,7 @@ mod tests {
             start: Duration::from_millis(start),
             end: Duration::from_millis(end),
             confidence: None,
+            alternative: None,
         };
         let transcript = Transcript {
             duration: Duration::from_secs(3),
@@ -1363,7 +1378,10 @@ mod tests {
         };
         let entry = store(
             &root,
-            &Source::Local(original),
+            &Source::Local {
+                path: original,
+                title: None,
+            },
             &Audio::from_path(audio),
             &transcript,
         )?;
@@ -1397,6 +1415,47 @@ mod tests {
         assert_eq!(reloaded_vocab.len(), 1);
         assert_eq!(reloaded_vocab[0].position(), (0, 2));
         assert_eq!(reloaded_vocab[0].text(), "chips.");
+        Ok(())
+    }
+
+    #[test]
+    fn stores_and_reloads_transcription_hints_and_reads_legacy_metadata() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let audio_file = sandbox.path().join("clip.mp3");
+        fs::write(&audio_file, b"mp3")?;
+        let hints = TranscriptionHints {
+            terms: vec!["Nvidia".into(), "Jensen Huang".into()],
+            phrases: vec!["Live from New York it's Saturday Night".into()],
+        };
+        let audio = Audio::from_archive(audio_file, None, hints.clone());
+        let transcript = Transcript {
+            duration: Duration::from_secs(5),
+            segments: Vec::new(),
+        };
+
+        let entry = store(
+            sandbox.path(),
+            &Source::Local {
+                path: PathBuf::from("clip.mp3"),
+                title: None,
+            },
+            &audio,
+            &transcript,
+        )?;
+        let reloaded = scan(sandbox.path())?;
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].folder, entry.folder);
+        assert_eq!(reloaded[0].media().hints, hints);
+
+        // Legacy metadata JSON without `hints` still loads cleanly.
+        let legacy: Metadata = serde_json::from_value(serde_json::json!({
+            "title": "Legacy",
+            "source_name": "legacy.mp3",
+            "media_type": "MP3",
+            "duration": {"secs": 10, "nanos": 0},
+            "created_at": {"secs": 1, "nanos": 0}
+        }))?;
+        assert!(legacy.hints.is_empty());
         Ok(())
     }
 }

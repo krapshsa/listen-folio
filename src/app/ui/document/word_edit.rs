@@ -9,6 +9,7 @@ use gpui::{prelude::*, *};
 const POPOVER_WIDTH: Pixels = px(284.);
 const POPOVER_MIN_WIDTH: Pixels = px(160.);
 const POPOVER_HEIGHT: Pixels = px(38.);
+const POPOVER_WITH_ALT_HEIGHT: Pixels = px(74.);
 const POPOVER_GAP: Pixels = px(6.);
 const POPOVER_MARGIN: Pixels = px(8.);
 const POPOVER_TOP_MARGIN: Pixels = px(52.);
@@ -18,20 +19,29 @@ pub(super) fn popover_bounds(
     line_height: Pixels,
     viewport: Size<Pixels>,
 ) -> Bounds<Pixels> {
+    popover_bounds_with_height(anchor, line_height, POPOVER_HEIGHT, viewport)
+}
+
+fn popover_bounds_with_height(
+    anchor: Point<Pixels>,
+    line_height: Pixels,
+    height: Pixels,
+    viewport: Size<Pixels>,
+) -> Bounds<Pixels> {
     let width = POPOVER_WIDTH.min((viewport.width - POPOVER_MARGIN * 2.).max(POPOVER_MIN_WIDTH));
     let max_x = (viewport.width - width - POPOVER_MARGIN).max(POPOVER_MARGIN);
     let x = (anchor.x - width / 2.)
         .clamp(POPOVER_MARGIN, max_x)
         .round();
-    let above_y = anchor.y - POPOVER_HEIGHT - POPOVER_GAP;
-    let max_y = (viewport.height - POPOVER_HEIGHT - POPOVER_MARGIN).max(POPOVER_MARGIN);
+    let above_y = anchor.y - height - POPOVER_GAP;
+    let max_y = (viewport.height - height - POPOVER_MARGIN).max(POPOVER_MARGIN);
     let y = if above_y >= POPOVER_TOP_MARGIN {
         above_y
     } else {
         (anchor.y + line_height + POPOVER_GAP).min(max_y)
     }
     .round();
-    Bounds::new(point(x, y), size(width, POPOVER_HEIGHT))
+    Bounds::new(point(x, y), size(width, height))
 }
 
 impl Workspace {
@@ -42,7 +52,18 @@ impl Workspace {
     ) -> Option<impl IntoElement> {
         let edit = self.editing_word?;
         let palette = self.palette();
-        let bounds = popover_bounds(edit.anchor, edit.line_height, window.viewport_size());
+        let alternative = self
+            .transcript
+            .as_ref()
+            .and_then(|document| document.alternative_for(edit.span))
+            .map(str::to_owned);
+        let height = if alternative.is_some() {
+            POPOVER_WITH_ALT_HEIGHT
+        } else {
+            POPOVER_HEIGHT
+        };
+        let bounds =
+            popover_bounds_with_height(edit.anchor, edit.line_height, height, window.viewport_size());
         let saving = self.saving_document;
 
         Some(
@@ -61,7 +82,8 @@ impl Workspace {
                         .bg(rgb(palette.surface))
                         .shadow(Theme::radial_shadows_for_darkness(self.theme_darkness()))
                         .flex()
-                        .items_center()
+                        .flex_col()
+                        .justify_center()
                         .gap_1()
                         .occlude()
                         .on_mouse_down_out(cx.listener(|view, _, window, cx| {
@@ -71,22 +93,92 @@ impl Workspace {
                             }
                         }))
                         .on_key_down(cx.listener(Self::handle_word_edit_key_down))
-                        .child(self.word_edit_expand_button(
-                            WordEditExpand::Previous,
-                            !saving && edit.can_expand_left(),
-                            palette,
-                            cx,
-                        ))
-                        .child(self.word_edit_input_box(palette, cx))
-                        .child(self.word_edit_expand_button(
-                            WordEditExpand::Next,
-                            !saving && edit.can_expand_right(),
-                            palette,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(self.word_edit_expand_button(
+                                    WordEditExpand::Previous,
+                                    !saving && edit.can_expand_left(),
+                                    palette,
+                                    cx,
+                                ))
+                                .child(self.word_edit_input_box(palette, cx))
+                                .child(self.word_edit_expand_button(
+                                    WordEditExpand::Next,
+                                    !saving && edit.can_expand_right(),
+                                    palette,
+                                    cx,
+                                )),
+                        )
+                        .when_some(alternative, |popover, suggestion| {
+                            popover
+                                .child(div().h(px(1.)).mx_1().bg(rgb(palette.line)))
+                                .child(self.word_edit_alternative_row(
+                                    suggestion,
+                                    !saving,
+                                    palette,
+                                    cx,
+                                ))
+                        }),
                 ),
             )),
         )
+    }
+
+    fn word_edit_alternative_row(
+        &self,
+        suggestion: String,
+        enabled: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let label = self.locale.text(Text::AlternativeSuggestion);
+        let display = suggestion.clone();
+        div()
+            .w_full()
+            .px_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.muted))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id("word-edit-apply-alternative")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(palette.outline))
+                    .bg(rgb(palette.panel))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.ink))
+                    .cursor_default()
+                    .when(enabled, |btn| {
+                        btn.tab_index(0)
+                            .hover(move |style| style.bg(rgb(palette.hover)))
+                            .active(move |style| style.bg(rgb(palette.highlight)))
+                            .focus(move |style| style.border_color(rgb(palette.ink)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.apply_word_edit_suggestion(suggestion.clone(), cx);
+                            }))
+                    })
+                    .when(!enabled, |btn| btn.opacity(0.45))
+                    .child(div().min_w_0().truncate().child(display)),
+            )
     }
 
     fn handle_word_edit_key_down(

@@ -116,6 +116,7 @@ impl VideoSize {
     }
 }
 
+#[derive(Clone)]
 enum Model {
     Checking,
     Missing,
@@ -202,6 +203,7 @@ enum Message {
     Preparing(import::Preparation),
     MediaPrepared(anyhow::Result<(import::Audio, Option<Duration>)>),
     TranscriptionStarted,
+    AuditStarted,
     GpuChecked(anyhow::Result<gpu::ProbedGpu>),
     GpuFallback(String),
     Transcribed(anyhow::Result<CompletedTranscription>),
@@ -234,6 +236,7 @@ enum TranscriptionPhase {
     LoadingModel,
     PreparingAudio(import::Preparation),
     Recognizing,
+    AuditingWithParakeet,
 }
 
 struct CompletedTranscription {
@@ -361,6 +364,14 @@ enum UrlPreview {
         control: Arc<TranscriptionControl>,
     },
     Ready(Box<LoadedPreview>),
+    LocalReady(LocalPreview),
+}
+
+struct LocalPreview {
+    path: PathBuf,
+    format: import::Format,
+    duration: Option<Duration>,
+    default_title: String,
 }
 
 struct LoadedPreview {
@@ -417,9 +428,9 @@ pub struct Workspace {
     focus: FocusHandle,
     hardware: Hardware,
     selected_model: ModelKind,
-    model: Model,
-    model_present: [bool; ModelKind::ALL.len()],
-    model_check_generation: u64,
+    parakeet_audit: bool,
+    models: [Model; ModelKind::ALL.len()],
+    model_check_generation: [u64; ModelKind::ALL.len()],
     import_tools: [ToolStatus; Tool::ALL.len()],
     tool_check_generation: [u64; Tool::ALL.len()],
     sidebar_status: ui::SidebarStatus,
@@ -501,7 +512,7 @@ pub struct Workspace {
     terminal: bool,
     terminal_list: ListState,
     error: Option<Text>,
-    model_error: Option<Text>,
+    model_errors: [Option<Text>; ModelKind::ALL.len()],
     player: Option<Player>,
     playback_speed: f32,
     speed_menu_open: bool,
@@ -536,9 +547,10 @@ impl Workspace {
         let hardware = Hardware::detect();
         let gpu_worker = gpu::worker();
         let selected_model = model::load_preferred(hardware.recommended_model(gpu_worker.is_some()));
+        let parakeet_audit = model::load_parakeet_audit();
         log::info!(
             target: "App",
-            "ListenFolio 已啟動，正在檢查 {}。",
+            "ListenFolio 已啟動，正在檢查語音辨識模型（預設 {}）。",
             selected_model.label()
         );
         let (sender, receiver) = async_channel::unbounded();
@@ -555,11 +567,16 @@ impl Workspace {
             .detach();
         executor
             .spawn(async move {
-                let _ = check_sender.try_send(Message::Checked(
-                    selected_model,
-                    0,
-                    model::check(selected_model),
-                ));
+                let mut order = Vec::with_capacity(ModelKind::ALL.len());
+                order.push(selected_model);
+                for kind in ModelKind::ALL {
+                    if kind != selected_model {
+                        order.push(kind);
+                    }
+                }
+                for kind in order {
+                    let _ = check_sender.try_send(Message::Checked(kind, 0, model::check(kind)));
+                }
             })
             .detach();
         let history_sender = sender.clone();
@@ -720,15 +737,14 @@ impl Workspace {
             view.commit_anki_deck_name(cx);
         })
         .detach();
-        let model_present = ModelKind::ALL.map(ModelKind::is_present);
         let video_size = load_video_size();
         Self {
             focus,
             hardware,
             selected_model,
-            model: Model::Checking,
-            model_present,
-            model_check_generation: 0,
+            parakeet_audit,
+            models: std::array::from_fn(|_| Model::Checking),
+            model_check_generation: [0; ModelKind::ALL.len()],
             import_tools: [ToolStatus::Checking; Tool::ALL.len()],
             tool_check_generation,
             sidebar_status: ui::SidebarStatus::new(cx),
@@ -811,7 +827,7 @@ impl Workspace {
             terminal: false,
             terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
             error: None,
-            model_error: None,
+            model_errors: [None; ModelKind::ALL.len()],
             player: None,
             playback_speed: 1.0,
             speed_menu_open: false,
@@ -964,7 +980,10 @@ impl Workspace {
 
     fn can_apply_app_update(&self) -> bool {
         self.can_switch_history()
-            && !matches!(self.model, Model::Downloading(_))
+            && !self
+                .models
+                .iter()
+                .any(|state| matches!(state, Model::Downloading(_)))
             && !self.import_tools.iter().any(|status| status.is_downloading())
             && !self
                 .dictionary_packs
@@ -1163,11 +1182,34 @@ impl Workspace {
             self.import_error(Text::OneMediaFile, cx);
             return;
         };
-        if import::Format::from_path(path).is_none() {
+        let Some(format) = import::Format::from_path(path) else {
             self.import_error(Text::UnsupportedFile, cx);
             return;
-        }
-        self.accept_source(import::Source::Local(path.clone()), cx);
+        };
+        self.cancel_url_preview_inner();
+        self.error = None;
+        self.url_error = None;
+        self.stopped = false;
+        self.source = None;
+        self.audio = None;
+        let duration = matches!(format, import::Format::Mp3)
+            .then(|| listenfolio_transcription::audio::duration(path).ok().flatten())
+            .flatten();
+        let default_title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(self.locale.text(Text::MediaFile))
+            .to_owned();
+        self.preview_title_input
+            .update(cx, |input, cx| input.edit_text(&default_title, cx));
+        self.url_preview = Some(UrlPreview::LocalReady(LocalPreview {
+            path: path.clone(),
+            format,
+            duration,
+            default_title,
+        }));
+        cx.notify();
     }
 
     fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
@@ -1276,33 +1318,55 @@ impl Workspace {
     }
 
     fn confirm_url_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(UrlPreview::Ready(loaded)) = self.url_preview.take() else {
+        let Some(model_kind) = self.effective_selected_model() else {
             return;
         };
-        let Some(item) = loaded.current_item() else {
-            cx.notify();
+        self.selected_model = model_kind;
+        let Some(preview) = self.url_preview.take() else {
             return;
         };
         let typed_title = self.preview_title_input.read(cx).text().trim().to_owned();
-        let title = if typed_title.is_empty() {
-            item.title.clone()
-        } else {
-            typed_title
-        };
-        let subtitle_lang = if loaded.use_source_subtitles {
-            loaded
-                .selected_subtitle
-                .and_then(|idx| item.subtitles.get(idx))
-                .map(|track| track.lang.clone())
-        } else {
-            None
-        };
-        let options = import::RemoteOptions {
-            title: Some(title),
-            subtitle_lang,
-        };
-        let source = loaded.preview.source.with_preview_options(item, options);
-        self.accept_source(source, cx);
+        match preview {
+            UrlPreview::Ready(loaded) => {
+                let Some(item) = loaded.current_item() else {
+                    cx.notify();
+                    return;
+                };
+                let title = if typed_title.is_empty() {
+                    item.title.clone()
+                } else {
+                    typed_title
+                };
+                let subtitle_lang = if loaded.use_source_subtitles {
+                    loaded
+                        .selected_subtitle
+                        .and_then(|idx| item.subtitles.get(idx))
+                        .map(|track| track.lang.clone())
+                } else {
+                    None
+                };
+                let options = import::RemoteOptions {
+                    title: Some(title),
+                    subtitle_lang,
+                    hints: (!item.hints.is_empty()).then(|| Box::new(item.hints.clone())),
+                };
+                let source = loaded.preview.source.with_preview_options(item, options);
+                self.accept_source(source, cx);
+            }
+            UrlPreview::LocalReady(local) => {
+                let title = (!typed_title.is_empty()).then_some(typed_title);
+                self.accept_source(
+                    import::Source::Local {
+                        path: local.path,
+                        title,
+                    },
+                    cx,
+                );
+            }
+            UrlPreview::Loading { .. } => {
+                cx.notify();
+            }
+        }
     }
 
     fn accept_source(&mut self, source: import::Source, cx: &mut Context<Self>) {
@@ -1384,55 +1448,133 @@ impl Workspace {
         }
     }
 
-    fn select_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
-        if kind == self.selected_model
-            || self.transcribing.is_some()
-            || matches!(self.model, Model::Downloading(_))
+    pub(in crate::app) fn aggregate_model_status(&self) -> Model {
+        if let Some(downloading) = self
+            .models
+            .iter()
+            .find(|state| matches!(state, Model::Downloading(_)))
         {
+            return downloading.clone();
+        }
+        if let Some(ready) = self
+            .models
+            .iter()
+            .find(|state| matches!(state, Model::Ready(_)))
+        {
+            return ready.clone();
+        }
+        if self
+            .models
+            .iter()
+            .any(|state| matches!(state, Model::Checking))
+        {
+            return Model::Checking;
+        }
+        if self
+            .models
+            .iter()
+            .any(|state| matches!(state, Model::Invalid))
+        {
+            return Model::Invalid;
+        }
+        if self
+            .models
+            .iter()
+            .any(|state| matches!(state, Model::Error))
+        {
+            return Model::Error;
+        }
+        Model::Missing
+    }
+
+    pub(in crate::app) fn ready_models(&self) -> Vec<ModelKind> {
+        ModelKind::ALL
+            .into_iter()
+            .filter(|&kind| matches!(self.models[kind as usize], Model::Ready(_)))
+            .collect()
+    }
+
+    pub(in crate::app) fn effective_selected_model(&self) -> Option<ModelKind> {
+        if matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
+            return Some(self.selected_model);
+        }
+        self.ready_models().into_iter().next()
+    }
+
+    pub(in crate::app) fn parakeet_ready(&self) -> bool {
+        matches!(self.models[ModelKind::Parakeet as usize], Model::Ready(_))
+    }
+
+    fn parakeet_paths(&self) -> Option<crate::parakeet::ParakeetPaths> {
+        match &self.models[ModelKind::Parakeet as usize] {
+            Model::Ready(dir) => Some(crate::parakeet::ParakeetPaths::from_dir(dir)),
+            _ => None,
+        }
+    }
+
+    fn select_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        if kind == self.selected_model || self.transcribing.is_some() {
+            return;
+        }
+        if !matches!(self.models[kind as usize], Model::Ready(_)) {
             return;
         }
         self.selected_model = kind;
-        self.model_check_generation = self.model_check_generation.wrapping_add(1);
-        let generation = self.model_check_generation;
         if let Err(error) = model::save_preferred(kind) {
             log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
         }
-        self.model = Model::Checking;
-        self.model_error = None;
         self.log(format!("切換語音模型為 {}。", kind.label()));
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = sender.try_send(Message::Checked(kind, generation, model::check(kind)));
-            })
-            .detach();
+        cx.notify();
+    }
+
+    fn set_parakeet_audit(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.parakeet_audit == enabled {
+            return;
+        }
+        self.parakeet_audit = enabled;
+        if let Err(error) = model::save_parakeet_audit(enabled) {
+            log::warn!(target: "Parakeet", "無法儲存英文複檢設定：{error}");
+        }
         cx.notify();
     }
 
     fn delete_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
-        if kind == self.selected_model || self.transcribing.is_some() {
+        if self.transcribing.is_some()
+            || !matches!(self.models[kind as usize], Model::Ready(_))
+        {
             return;
         }
         match kind.remove() {
             Ok(()) => {
-                self.model_present[kind as usize] = false;
-                self.log(format!("已移除未使用的模型 {}。", kind.label()));
+                self.model_check_generation[kind as usize] =
+                    self.model_check_generation[kind as usize].wrapping_add(1);
+                self.models[kind as usize] = Model::Missing;
+                self.model_errors[kind as usize] = None;
+                if kind == self.selected_model
+                    && let Some(fallback) = self.ready_models().into_iter().next()
+                {
+                    self.selected_model = fallback;
+                    if let Err(error) = model::save_preferred(fallback) {
+                        log::warn!(target: "Whisper", "無法儲存模型偏好：{error}");
+                    }
+                }
+                self.log(format!("已移除模型 {}。", kind.label()));
             }
             Err(error) => log::warn!(target: "Whisper", "{error:#}"),
         }
         cx.notify();
     }
 
-    fn download_model(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.model, Model::Missing | Model::Invalid | Model::Error) {
+    fn download_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        let idx = kind as usize;
+        if !matches!(self.models[idx], Model::Missing | Model::Invalid | Model::Error) {
             return;
         }
-        let kind = self.selected_model;
-        self.model_check_generation = self.model_check_generation.wrapping_add(1);
-        let generation = self.model_check_generation;
-        self.model_error = None;
+        self.model_check_generation[idx] = self.model_check_generation[idx].wrapping_add(1);
+        let generation = self.model_check_generation[idx];
+        self.model_errors[idx] = None;
         self.log(format!("正在下載 {}。", kind.label()));
-        self.model = Model::Downloading(0);
+        self.models[idx] = Model::Downloading(0);
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
@@ -1459,12 +1601,16 @@ impl Workspace {
             self.prepare_media(source.clone(), cx);
             return;
         };
-        let Model::Ready(model) = &self.model else {
+        let Some(model_kind) = self.effective_selected_model() else {
+            return;
+        };
+        let Model::Ready(model) = &self.models[model_kind as usize] else {
             return;
         };
         if matches!(self.gpu, GpuState::Checking) {
             return;
         }
+        self.selected_model = model_kind;
         self.error = None;
         self.stopped = false;
         let control = Arc::new(TranscriptionControl::default());
@@ -1473,22 +1619,30 @@ impl Workspace {
             _ => None,
         };
         let using_gpu = gpu_worker.is_some();
+        let parakeet_audit = if model_kind.is_whisper() && self.parakeet_audit {
+            self.parakeet_paths()
+        } else {
+            None
+        };
         self.transcribing = Some(Transcription {
             control: Arc::clone(&control),
             phase: TranscriptionPhase::LoadingModel,
             progress: 0,
             using_gpu,
         });
-        self.log(if using_gpu {
+        self.log(if model_kind.is_parakeet() {
+            "準備使用 Parakeet 轉錄。"
+        } else if using_gpu {
             "準備使用 Vulkan GPU 轉錄。"
         } else {
             "準備使用 CPU 轉錄。"
         });
         let request = TranscriptionRequest {
             audio: Arc::clone(audio),
-            model_kind: self.selected_model,
+            model_kind,
             model_path: model.clone(),
             gpu_worker,
+            parakeet_audit,
             control,
         };
         let sender = self.sender.clone();
@@ -1515,7 +1669,7 @@ impl Workspace {
                     downloaded: 0,
                     total: None,
                 },
-                import::Source::Local(_) => import::Preparation::Extracting {
+                import::Source::Local { .. } => import::Preparation::Extracting {
                     processed: Duration::ZERO,
                     total: None,
                 },
@@ -1900,42 +2054,44 @@ impl Workspace {
                 }
             }
             Message::Checked(kind, generation, Ok(model::Check::Missing))
-                if kind == self.selected_model && generation == self.model_check_generation =>
+                if generation == self.model_check_generation[kind as usize] =>
             {
-                self.model_present[kind as usize] = false;
-                self.model = Model::Missing;
-                self.log(format!("尚未下載 {}。", kind.label()));
+                self.models[kind as usize] = Model::Missing;
+                self.model_errors[kind as usize] = None;
             }
             Message::Checked(kind, generation, Ok(model::Check::Invalid))
-                if kind == self.selected_model && generation == self.model_check_generation =>
+                if generation == self.model_check_generation[kind as usize] =>
             {
-                self.model_present[kind as usize] = false;
-                self.model = Model::Invalid;
+                self.models[kind as usize] = Model::Invalid;
+                self.model_errors[kind as usize] = None;
                 log::warn!(target: "Whisper", "{} 未通過校驗。", kind.label());
             }
             Message::Checked(kind, generation, Err(error))
             | Message::Downloaded(kind, generation, Err(error))
-                if kind == self.selected_model && generation == self.model_check_generation =>
+                if generation == self.model_check_generation[kind as usize] =>
             {
-                self.model = Model::Error;
-                self.model_error = Some(Text::ModelFailed);
+                self.models[kind as usize] = Model::Error;
+                self.model_errors[kind as usize] = Some(Text::ModelFailed);
                 log::error!(target: "Whisper", "{error:#}");
             }
             Message::Checked(kind, generation, Ok(model::Check::Verified(path)))
             | Message::Downloaded(kind, generation, Ok(path))
-                if kind == self.selected_model && generation == self.model_check_generation =>
+                if generation == self.model_check_generation[kind as usize] =>
             {
-                self.model_present[kind as usize] = true;
-                self.model = Model::Ready(path);
+                self.models[kind as usize] = Model::Ready(path);
+                self.model_errors[kind as usize] = None;
+                if !matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
+                    self.selected_model = kind;
+                }
                 self.log(format!("{} 已通過校驗。", kind.label()));
                 if !self.stopped && self.error.is_none() {
                     self.start_transcription(cx);
                 }
             }
             Message::DownloadedBytes(kind, generation, bytes)
-                if kind == self.selected_model && generation == self.model_check_generation =>
+                if generation == self.model_check_generation[kind as usize] =>
             {
-                self.model = Model::Downloading(bytes);
+                self.models[kind as usize] = Model::Downloading(bytes);
             }
             Message::Checked(..) | Message::Downloaded(..) | Message::DownloadedBytes(..) => {}
             Message::Picked(result) => {
@@ -2026,7 +2182,12 @@ impl Workspace {
                 if let Some(job) = &mut self.transcribing {
                     job.phase = TranscriptionPhase::Recognizing;
                 }
-                self.log("Whisper 已載入模型，開始辨識。");
+                self.log("模型已載入，開始辨識。");
+            }
+            Message::AuditStarted => {
+                if let Some(job) = &mut self.transcribing {
+                    job.phase = TranscriptionPhase::AuditingWithParakeet;
+                }
             }
             Message::GpuChecked(Ok(probed)) => {
                 self.gpu = GpuState::Ready(probed);
@@ -2382,7 +2543,7 @@ impl Workspace {
         self.source.as_ref().map(|source| source.name(self.locale))
     }
 
-    fn start_word_edit(&mut self, word: WordEdit, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_word_edit(&mut self, mut word: WordEdit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self
             .transcript
             .as_ref()
@@ -2390,6 +2551,13 @@ impl Workspace {
         else {
             return;
         };
+        if let Some(disagreement) =
+            document.disagreement_span(word.span.row, word.span.start_column)
+            && disagreement.start_column >= word.min_column
+            && disagreement.end_column <= word.max_column
+        {
+            word.span = disagreement;
+        }
         let Some(text) = document.range_text(word.span) else {
             return;
         };
@@ -2400,6 +2568,16 @@ impl Workspace {
         self.editing_word = Some(word);
         self.error = None;
         cx.notify();
+    }
+
+    fn apply_word_edit_suggestion(&mut self, suggestion: String, cx: &mut Context<Self>) {
+        if self.saving_document || self.editing_word.is_none() {
+            return;
+        }
+        self.word_input.update(cx, |input, cx| {
+            input.edit_text(&suggestion, cx);
+        });
+        self.commit_word_edit(cx);
     }
 
     fn expand_word_edit(

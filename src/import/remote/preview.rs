@@ -1,7 +1,9 @@
 use super::{Source, SourcePlatform, classify_web_error, classify_x_download_error};
 use crate::{diagnostics::ChildLog, i18n::Text, import::Tool};
 use anyhow::{Context, Result, bail, ensure};
-use listenfolio_transcription::transcript::TranscriptionControl;
+use listenfolio_transcription::transcript::{
+    MediaMetadata, TranscriptionControl, TranscriptionHints,
+};
 use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -56,6 +58,7 @@ pub struct PreviewItem {
     pub thumbnail: Option<PreviewThumbnail>,
     pub detected_language: Option<String>,
     pub subtitles: Vec<SubtitleTrack>,
+    pub hints: TranscriptionHints,
 }
 
 #[derive(Clone)]
@@ -74,6 +77,12 @@ where
 }
 
 #[derive(Default, Deserialize)]
+struct YtDlpChapter {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
 struct YtDlpInfo {
     #[serde(default)]
     id: Option<String>,
@@ -86,7 +95,15 @@ struct YtDlpInfo {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    tags: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    chapters: Vec<YtDlpChapter>,
     #[serde(default)]
     duration: Option<f64>,
     #[serde(default)]
@@ -381,6 +398,22 @@ fn build_preview_items(
         } else {
             position
         };
+        let channel = entry.channel.as_deref().or(entry.uploader.as_deref());
+        let chapters: Vec<String> = entry
+            .chapters
+            .iter()
+            .filter_map(|chapter| chapter.title.as_deref().map(str::trim))
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let hints = TranscriptionHints::from_metadata(&MediaMetadata {
+            title: entry.title.as_deref().or(Some(title.as_str())),
+            channel,
+            tags: &entry.tags,
+            chapters: &chapters,
+            description: entry.description.as_deref(),
+            filename: None,
+        });
         items.push(PreviewItem {
             index,
             media_id: entry.id,
@@ -389,6 +422,7 @@ fn build_preview_items(
             thumbnail,
             detected_language,
             subtitles,
+            hints,
         });
     }
     Ok(items)
@@ -912,5 +946,32 @@ mod tests {
             Some(ThumbnailFormat::Webp)
         );
         assert_eq!(detect_thumbnail_format(b"<html></html>"), None);
+    }
+
+    #[test]
+    fn builds_transcription_hints_from_yt_dlp_metadata() {
+        let root = YtDlpInfo {
+            title: Some("SNL: Kate McKinnon Makes Surprise Return With Bowen Yang".into()),
+            channel: Some("Entertainment Tonight".into()),
+            description: Some(
+                "Kate McKinnon and Bowen Yang make surprise returns to 'Saturday Night Live,' \
+                to grill Bowen as Nvidia CEO Jensen Huang, breaking Darrell Hammond's record."
+                    .into(),
+            ),
+            tags: vec!["SNL".into(), "news".into()],
+            ..Default::default()
+        };
+        let items = build_preview_items(
+            root,
+            "fallback",
+            SourcePlatform::YouTube,
+            &TranscriptionControl::default(),
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        let hints = &items[0].hints;
+        assert!(hints.terms.contains(&"Nvidia".to_owned()));
+        assert!(hints.terms.contains(&"Jensen Huang".to_owned()));
+        assert!(hints.terms.contains(&"Darrell Hammond".to_owned()));
     }
 }

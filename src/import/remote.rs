@@ -8,7 +8,9 @@ use crate::{
     i18n::{Locale, Text},
 };
 use anyhow::{Context, Result, bail, ensure};
-use listenfolio_transcription::transcript::TranscriptionControl;
+use listenfolio_transcription::transcript::{
+    MediaMetadata, TranscriptionControl, TranscriptionHints,
+};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -95,11 +97,15 @@ impl SourceLink {
 pub struct RemoteOptions {
     pub title: Option<String>,
     pub subtitle_lang: Option<String>,
+    pub hints: Option<Box<TranscriptionHints>>,
 }
 
 #[derive(Clone)]
 pub enum Source {
-    Local(PathBuf),
+    Local {
+        path: PathBuf,
+        title: Option<String>,
+    },
     Mp3 { url: Url, name: String },
     YouTube { id: String, options: RemoteOptions },
     X {
@@ -176,13 +182,45 @@ impl Source {
         }
     }
 
+    pub fn hints(&self) -> TranscriptionHints {
+        match self {
+            Self::Local { path, title } => TranscriptionHints::from_metadata(&MediaMetadata {
+                title: title.as_deref(),
+                filename: path.file_name().and_then(|name| name.to_str()),
+                ..Default::default()
+            }),
+            Self::Mp3 { name, .. } => TranscriptionHints::from_metadata(&MediaMetadata {
+                filename: Some(name),
+                ..Default::default()
+            }),
+            Self::YouTube { options, .. }
+            | Self::X { options, .. }
+            | Self::Web(WebSource { options, .. }) => {
+                if let Some(hints) = options.hints.as_deref().filter(|hints| !hints.is_empty()) {
+                    hints.clone()
+                } else {
+                    TranscriptionHints::from_metadata(&MediaMetadata {
+                        title: options.title.as_deref(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+    }
+
     pub fn name(&self, locale: Locale) -> String {
         match self {
-            Self::Local(path) => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(locale.text(Text::MediaFile))
-                .to_owned(),
+            Self::Local { path, title } => title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(locale.text(Text::MediaFile))
+                        .to_owned()
+                }),
             Self::Mp3 { name, .. } => name.clone(),
             Self::YouTube { id, options } => options
                 .title
@@ -204,10 +242,15 @@ impl Source {
 
     pub fn stem(&self, locale: Locale) -> &str {
         match self {
-            Self::Local(path) => path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or(locale.text(Text::Transcript)),
+            Self::Local { path, title } => title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(locale.text(Text::Transcript))
+                }),
             Self::Mp3 { name, .. } => Path::new(name)
                 .file_stem()
                 .and_then(|name| name.to_str())
@@ -230,7 +273,7 @@ impl Source {
 
     pub fn label(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Local(path) => {
+            Self::Local { path, .. } => {
                 Format::from_path(path).map_or(locale.text(Text::Audio), Format::label)
             }
             Self::Mp3 { .. } => "MP3",
@@ -262,7 +305,7 @@ impl Source {
                 platform: SourcePlatform::Web,
                 url: url.as_str().to_owned(),
             }),
-            Self::Local(_) => None,
+            Self::Local { .. } => None,
         }
     }
 }
@@ -410,6 +453,7 @@ pub(super) fn download_mp3(
         path,
         video: None,
         subtitles: None,
+        hints: TranscriptionHints::default(),
         _directory: Some(directory),
     })
 }

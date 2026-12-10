@@ -6,11 +6,12 @@ use super::{
 };
 use crate::{
     app::{
-        GpuFailure, GpuState, LoadedPreview, Model, Transcription, TranscriptionPhase, UrlPreview,
-        Workspace, theme::Palette,
+        GpuFailure, GpuState, LoadedPreview, LocalPreview, Model, Transcription,
+        TranscriptionPhase, UrlPreview, Workspace, theme::Palette,
     },
     i18n::{Locale, Text},
     import::{Preparation, RemoteStream, Tool},
+    model::ModelKind,
 };
 use gpui::{prelude::*, *};
 use std::{sync::Arc, time::Duration};
@@ -23,7 +24,11 @@ impl Workspace {
             self.locale.text(Text::NewTranscript)
         };
 
-        let needs_model = !matches!(self.model, Model::Ready(_) | Model::Checking);
+        let aggregate_model = self.aggregate_model_status();
+        let needs_model = !matches!(aggregate_model, Model::Ready(_) | Model::Checking);
+        let recommended = self
+            .hardware
+            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
 
         div().flex_1().min_h_0().child(
             div()
@@ -49,7 +54,7 @@ impl Workspace {
                         })
                         .when(self.source.is_some() && needs_model, |page| {
                             page.when_some(
-                                self.model_download_button("import-model-download", cx),
+                                self.model_download_button(recommended, "import-model-download", cx),
                                 |page, button| page.child(div().mt_3().flex().child(button)),
                             )
                         })
@@ -95,6 +100,7 @@ impl Workspace {
         match preview {
             UrlPreview::Loading { source, .. } => self.url_preview_loading(source, cx),
             UrlPreview::Ready(loaded) => self.url_preview_card(loaded, cx),
+            UrlPreview::LocalReady(local) => self.local_preview_card(local, cx),
         }
     }
 
@@ -172,12 +178,364 @@ impl Workspace {
                     .child(self.preview_video_picker(palette, loaded, cx))
             })
             .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_model_section(palette, item.detected_language.as_deref(), cx))
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_subtitle_section(palette, loaded, item, cx))
             .when_some(
                 self.gpu_acceleration_notice(NoticeSurface::Card, cx),
                 |card, notice| card.child(notice),
             )
-            .child(self.preview_actions(palette, cx))
+            .child(self.preview_actions(palette, Text::ChangeUrl, cx))
+    }
+
+    fn local_preview_card(&self, local: &LocalPreview, cx: &Context<Self>) -> Div {
+        let palette = self.palette();
+        let file_name = local
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&local.default_title)
+            .to_owned();
+        let meta_badge = match local.duration {
+            Some(duration) => format!("{} · {}", local.format.label(), timestamp(duration)),
+            None => local.format.label().to_owned(),
+        };
+
+        div()
+            .mt_7()
+            .p_5()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(palette.outline))
+            .bg(rgb(palette.panel))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .h(px(84.))
+                            .flex_shrink_0()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(palette.line))
+                            .bg(rgb(palette.surface))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .text_color(rgb(palette.muted))
+                                    .child(match local.format {
+                                        crate::import::Format::Mp4 => "▶",
+                                        _ => "♫",
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.muted))
+                                    .child(meta_badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(preview_tag(
+                                        palette,
+                                        self.locale.text(Text::LocalMediaLabel),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.muted))
+                                            .truncate()
+                                            .child(file_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .child(self.locale.text(Text::PreviewTitleLabel)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(palette.outline))
+                                    .bg(rgb(palette.surface))
+                                    .child(self.preview_title_input.clone()),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_model_section(palette, None, cx))
+            .when_some(
+                self.gpu_acceleration_notice(NoticeSurface::Card, cx),
+                |card, notice| card.child(notice),
+            )
+            .child(self.preview_actions(palette, Text::ChangeFile, cx))
+    }
+
+    fn preview_model_section(
+        &self,
+        palette: Palette,
+        detected_language: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let ready = self.ready_models();
+        let active_model = self.effective_selected_model();
+        let recommended = self
+            .hardware
+            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
+        let gpu_ready = matches!(self.gpu, GpuState::Ready(_));
+        let slow_warning = active_model
+            .is_some_and(|kind| self.hardware.may_be_slow(kind, gpu_ready));
+        let non_english = detected_language.is_some_and(|lang| !is_english_language_tag(lang));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.muted))
+                    .child(self.locale.text(Text::PreviewModelSection)),
+            )
+            .when(ready.is_empty(), |section| {
+                section.child(self.preview_empty_model_notice(palette, recommended, cx))
+            })
+            .when(!ready.is_empty(), |section| {
+                section
+                    .child(self.preview_model_pills(palette, &ready, active_model, cx))
+                    .when(slow_warning, |section| {
+                        section.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.muted))
+                                .whitespace_normal()
+                                .child(self.locale.text(Text::ModelSlowWarning)),
+                        )
+                    })
+                    .when(
+                        active_model.is_some_and(ModelKind::is_whisper),
+                        |section| {
+                            section.child(self.preview_parakeet_audit_row(
+                                palette,
+                                non_english,
+                                cx,
+                            ))
+                        },
+                    )
+            })
+    }
+
+    fn preview_empty_model_notice(
+        &self,
+        palette: Palette,
+        recommended: ModelKind,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_normal()
+                    .child(self.locale.text(Text::PreviewNoReadyModel)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .when_some(
+                        self.model_download_button(
+                            recommended,
+                            "preview-download-recommended-model",
+                            cx,
+                        ),
+                        |row, btn| row.child(btn),
+                    )
+                    .child(
+                        outline_button(
+                            palette,
+                            "preview-open-model-settings",
+                            self.locale.text(Text::OpenSettings),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_settings(SettingsTab::Environment, None, window, cx);
+                        })),
+                    ),
+            )
+    }
+
+    fn preview_model_pills(
+        &self,
+        palette: Palette,
+        ready: &[ModelKind],
+        active_model: Option<ModelKind>,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1p5()
+            .children(ready.iter().copied().map(|kind| {
+                let selected = active_model == Some(kind);
+                div()
+                    .id(SharedString::from(format!("preview-model-{}", kind.id())))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        palette.ink
+                    } else {
+                        palette.outline
+                    }))
+                    .bg(rgb(if selected {
+                        palette.highlight
+                    } else {
+                        palette.surface
+                    }))
+                    .text_size(px(12.))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(palette.ink))
+                    .cursor_default()
+                    .tab_index(0)
+                    .focus(move |style| style.border_color(rgb(palette.ink)))
+                    .hover(move |style| style.bg(rgb(palette.hover)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_model(kind, cx);
+                    }))
+                    .child(kind.label())
+            }))
+    }
+
+    fn preview_parakeet_audit_row(
+        &self,
+        palette: Palette,
+        non_english: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if !self.parakeet_ready() {
+            return div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .pt_0p5()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .whitespace_normal()
+                        .child(self.locale.text(Text::ParakeetAuditInstallHint)),
+                )
+                .child(
+                    outline_button(
+                        palette,
+                        "preview-install-parakeet",
+                        self.locale.text(Text::InstallParakeet),
+                    )
+                    .h(px(26.))
+                    .px_2p5()
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_settings(SettingsTab::Environment, None, window, cx);
+                    })),
+                )
+                .into_any_element();
+        }
+
+        let checked = self.parakeet_audit && !non_english;
+        let next_enabled = !self.parakeet_audit;
+        let hint = if non_english {
+            self.locale.text(Text::ParakeetAuditEnglishOnly)
+        } else {
+            self.locale.text(Text::ParakeetAuditHint)
+        };
+        div()
+            .id("preview-parakeet-audit-toggle")
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.line))
+            .bg(rgb(palette.surface))
+            .flex()
+            .items_start()
+            .gap_2()
+            .cursor_default()
+            .when(!non_english, |row| {
+                row.tab_index(0)
+                    .focus(move |style| style.border_color(rgb(palette.ink)))
+                    .hover(move |style| style.bg(rgb(palette.hover)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_parakeet_audit(next_enabled, cx);
+                    }))
+            })
+            .when(non_english, |row| row.opacity(0.55))
+            .child(preview_checkbox(palette, checked))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.ink))
+                            .child(self.locale.text(Text::ParakeetAuditLabel)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.muted))
+                            .whitespace_normal()
+                            .child(hint),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn preview_header(
@@ -422,7 +780,8 @@ impl Workspace {
             )
     }
 
-    fn preview_actions(&self, palette: Palette, cx: &Context<Self>) -> Div {
+    fn preview_actions(&self, palette: Palette, cancel_label: Text, cx: &Context<Self>) -> Div {
+        let can_start = self.effective_selected_model().is_some();
         div()
             .pt_1()
             .flex()
@@ -430,7 +789,7 @@ impl Workspace {
             .justify_end()
             .gap_2()
             .child(
-                outline_button(palette, "change-preview-url", self.locale.text(Text::ChangeUrl))
+                outline_button(palette, "change-preview-url", self.locale.text(cancel_label))
                     .tab_index(0)
                     .on_click(cx.listener(|view, _, _, cx| view.cancel_url_preview(cx))),
             )
@@ -441,8 +800,12 @@ impl Workspace {
                     self.locale.text(Text::StartTranscription),
                     true,
                 )
-                .tab_index(0)
-                .on_click(cx.listener(|view, _, _, cx| view.confirm_url_preview(cx))),
+                .tab_stop(can_start)
+                .when(can_start, |btn| {
+                    btn.tab_index(0)
+                        .on_click(cx.listener(|view, _, _, cx| view.confirm_url_preview(cx)))
+                })
+                .when(!can_start, |btn| btn.opacity(0.45)),
             )
     }
 
@@ -544,7 +907,9 @@ impl Workspace {
     fn transcription_processor_badge(&self, job: &Transcription, palette: Palette) -> Option<Div> {
         if !matches!(
             job.phase,
-            TranscriptionPhase::LoadingModel | TranscriptionPhase::Recognizing
+            TranscriptionPhase::LoadingModel
+                | TranscriptionPhase::Recognizing
+                | TranscriptionPhase::AuditingWithParakeet
         ) {
             return None;
         }
@@ -768,7 +1133,7 @@ impl Workspace {
                 .when(
                     file.is_some()
                         && (self.error.is_some() || self.stopped)
-                        && (self.audio.is_none() || matches!(self.model, Model::Ready(_))),
+                        && (self.audio.is_none() || self.effective_selected_model().is_some()),
                     |row| {
                         row.child(
                             button(
@@ -1076,7 +1441,43 @@ fn transcription_stage_display(
             DownloadProgress::Determinate(f32::from(progress) / 100.),
             format!("{progress}%"),
         ),
+        TranscriptionPhase::AuditingWithParakeet => (
+            locale.text(Text::AuditingWithParakeet),
+            DownloadProgress::Indeterminate,
+            locale.text(Text::AuditingWithParakeetDetail).into(),
+        ),
     }
+}
+
+fn is_english_language_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower == "en" || lower.starts_with("en-") || lower.starts_with("en_")
+}
+
+fn preview_checkbox(palette: Palette, checked: bool) -> Div {
+    div()
+        .mt(px(2.))
+        .size(px(15.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if checked {
+            palette.ink
+        } else {
+            palette.outline
+        }))
+        .bg(rgb(if checked {
+            palette.ink
+        } else {
+            palette.panel
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.surface))
+        .when(checked, |box_el| box_el.child("✓"))
 }
 
 fn download_transfer_display(

@@ -1,0 +1,948 @@
+use super::{
+    Segment, Transcript, TranscriptionHints, Word, WordAlternative, needs_joining_space,
+};
+use std::{collections::HashSet, time::Duration};
+
+const MAX_AUTO_INSERT_WORDS: usize = 6;
+const MIN_AUTO_INSERT_CONFIDENCE: f32 = 0.85;
+const MIN_AUTO_INSERT_SPAN_MS: u64 = 200;
+const MAX_TIMING_OVERLAP_MS: u64 = 150;
+const MAX_ALTERNATIVE_PRIMARY_WORDS: usize = 4;
+const MAX_ALTERNATIVE_SECONDARY_WORDS: usize = 5;
+const ALIGNMENT_WINDOW_SECS: f64 = 35.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusionChange {
+    pub original: String,
+    pub replacement: String,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FusionReport {
+    pub auto_resolved: Vec<FusionChange>,
+    pub alternatives_marked: usize,
+}
+
+/// Returns `true` when the transcript is predominantly English (ASCII Latin letters).
+pub fn is_likely_english(transcript: &Transcript) -> bool {
+    let mut alpha = 0usize;
+    let mut ascii_latin = 0usize;
+    for segment in &transcript.segments {
+        for word in &segment.words {
+            for ch in word.text.chars() {
+                if ch.is_alphabetic() {
+                    alpha += 1;
+                    if ch.is_ascii_alphabetic() {
+                        ascii_latin += 1;
+                    }
+                }
+            }
+        }
+    }
+    alpha >= 8 && ascii_latin * 100 >= alpha * 85
+}
+
+#[derive(Clone)]
+struct FlatWord {
+    seg: usize,
+    col: usize,
+    word: Word,
+    norm: String,
+}
+
+#[derive(Clone)]
+struct SecWord {
+    word: Word,
+    norm: String,
+}
+
+struct AlignedContext<'a> {
+    primary: &'a [FlatWord],
+    secondary: &'a [SecWord],
+}
+
+enum EditAction {
+    ReplaceSpan {
+        seg: usize,
+        start_col: usize,
+        end_col: usize,
+        replacement: Vec<Word>,
+        change: FusionChange,
+    },
+    InsertBefore {
+        seg: usize,
+        col: usize,
+        inserted: Vec<Word>,
+        change: FusionChange,
+    },
+    MarkAlternative {
+        seg: usize,
+        start_col: usize,
+        end_col: usize,
+        alternative: String,
+    },
+}
+
+/// Align a primary (Whisper) transcript with a secondary (Parakeet) transcript.
+///
+/// High-confidence deterministic resolutions (metadata votes and clear timeline omissions)
+/// are applied automatically; remaining substantive disagreements are attached as
+/// `WordAlternative` suggestions on the primary words.
+pub fn fuse_secondary(
+    primary: &mut Transcript,
+    secondary: &Transcript,
+    hints: &TranscriptionHints,
+) -> FusionReport {
+    let mut report = FusionReport::default();
+    let flat_primary = flatten_primary(primary);
+    let flat_secondary = flatten_secondary(secondary);
+    if flat_primary.is_empty() || flat_secondary.is_empty() {
+        return report;
+    }
+
+    let hint_terms = collect_hint_terms(hints);
+    let hunks = align_windowed(&flat_primary, &flat_secondary);
+    let aligned = AlignedContext {
+        primary: &flat_primary,
+        secondary: &flat_secondary,
+    };
+    let mut actions = Vec::new();
+
+    for (p_range, s_range) in hunks {
+        let p_slice = &flat_primary[p_range.clone()];
+        let s_slice = &flat_secondary[s_range.clone()];
+        if is_equivalent_span(p_slice, s_slice) {
+            continue;
+        }
+
+        if p_slice.is_empty() {
+            if let Some(action) = maybe_recover_omission(&aligned, p_range.start, s_range) {
+                actions.push(action);
+            }
+            continue;
+        }
+
+        // Parakeet VAD boundaries can occasionally trim a leading word; keep primary quietly.
+        if s_slice.is_empty() {
+            continue;
+        }
+
+        let first_seg = p_slice[0].seg;
+        if p_slice.iter().any(|item| item.seg != first_seg) {
+            continue;
+        }
+        let start_col = p_slice[0].col;
+        let end_col = p_slice[p_slice.len() - 1].col;
+        let p_text = join_words(p_slice.iter().map(|item| &item.word));
+        let s_text = join_words(s_slice.iter().map(|item| &item.word));
+
+        if !hint_terms.is_empty() {
+            let p_hits = matches_hint(&p_text, &hint_terms);
+            let s_hits = matches_hint(&s_text, &hint_terms);
+            if s_hits && !p_hits {
+                let replacement = build_replacement_words(p_slice, s_slice);
+                actions.push(EditAction::ReplaceSpan {
+                    seg: first_seg,
+                    start_col,
+                    end_col,
+                    replacement,
+                    change: FusionChange {
+                        original: p_text,
+                        replacement: s_text,
+                        reason: "dual-metadata",
+                    },
+                });
+                continue;
+            }
+            if p_hits && !s_hits {
+                continue;
+            }
+        }
+
+        // Skip pure filler/stutter substitutions (e.g. "it" vs "uh, it").
+        if is_pure_filler_diff(p_slice, s_slice) {
+            continue;
+        }
+
+        if p_slice.len() <= MAX_ALTERNATIVE_PRIMARY_WORDS
+            && s_slice.len() <= MAX_ALTERNATIVE_SECONDARY_WORDS
+        {
+            actions.push(EditAction::MarkAlternative {
+                seg: first_seg,
+                start_col,
+                end_col,
+                alternative: s_text,
+            });
+        }
+    }
+
+    apply_actions(primary, actions, &mut report);
+    report
+}
+
+fn flatten_primary(transcript: &Transcript) -> Vec<FlatWord> {
+    let mut out = Vec::new();
+    for (seg, segment) in transcript.segments.iter().enumerate() {
+        for (col, word) in segment.words.iter().enumerate() {
+            out.push(FlatWord {
+                seg,
+                col,
+                word: word.clone(),
+                norm: normalize_word(&word.text),
+            });
+        }
+    }
+    out
+}
+
+fn flatten_secondary(transcript: &Transcript) -> Vec<SecWord> {
+    let mut out = Vec::new();
+    for segment in &transcript.segments {
+        for word in &segment.words {
+            out.push(SecWord {
+                word: word.clone(),
+                norm: normalize_word(&word.text),
+            });
+        }
+    }
+    out
+}
+
+/// Align two word sequences in overlapping time chunks so even multi-hour podcasts stay O(N).
+fn align_windowed(
+    primary: &[FlatWord],
+    secondary: &[SecWord],
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let total_p = primary.len();
+    let total_s = secondary.len();
+    if total_p * total_s <= 400_000 {
+        return lcs_diff_hunks(primary, 0..total_p, secondary, 0..total_s);
+    }
+
+    let mut hunks = Vec::new();
+    let mut p_cursor = 0;
+    let mut s_cursor = 0;
+    let mut window_end = ALIGNMENT_WINDOW_SECS;
+
+    while p_cursor < total_p || s_cursor < total_s {
+        let p_end = primary[p_cursor..]
+            .partition_point(|w| w.word.start.as_secs_f64() < window_end)
+            + p_cursor;
+        let s_end = secondary[s_cursor..]
+            .partition_point(|w| w.word.start.as_secs_f64() < window_end)
+            + s_cursor;
+
+        let p_end = if p_end == p_cursor && p_cursor < total_p {
+            (p_cursor + 200).min(total_p)
+        } else {
+            p_end
+        };
+        let s_end = if s_end == s_cursor && s_cursor < total_s {
+            (s_cursor + 200).min(total_s)
+        } else {
+            s_end
+        };
+
+        hunks.extend(lcs_diff_hunks(
+            primary,
+            p_cursor..p_end,
+            secondary,
+            s_cursor..s_end,
+        ));
+        p_cursor = p_end;
+        s_cursor = s_end;
+        window_end += ALIGNMENT_WINDOW_SECS;
+    }
+    hunks
+}
+
+fn lcs_diff_hunks(
+    primary: &[FlatWord],
+    p_range: std::ops::Range<usize>,
+    secondary: &[SecWord],
+    s_range: std::ops::Range<usize>,
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let n = p_range.len();
+    let m = s_range.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    if n == 0 || m == 0 {
+        return vec![(p_range, s_range)];
+    }
+
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        let p_norm = &primary[p_range.start + i].norm;
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if !p_norm.is_empty() && p_norm == &secondary[s_range.start + j].norm
+            {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut hunks = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < n || j < m {
+        if i < n
+            && j < m
+            && !primary[p_range.start + i].norm.is_empty()
+            && primary[p_range.start + i].norm == secondary[s_range.start + j].norm
+        {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let i0 = i;
+        let j0 = j;
+        while (i < n || j < m)
+            && !(i < n
+                && j < m
+                && !primary[p_range.start + i].norm.is_empty()
+                && primary[p_range.start + i].norm == secondary[s_range.start + j].norm)
+        {
+            if i < n && (j == m || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        hunks.push((
+            (p_range.start + i0)..(p_range.start + i),
+            (s_range.start + j0)..(s_range.start + j),
+        ));
+    }
+    hunks
+}
+
+fn maybe_recover_omission(
+    aligned: &AlignedContext<'_>,
+    insert_idx: usize,
+    s_range: std::ops::Range<usize>,
+) -> Option<EditAction> {
+    let s_slice = &aligned.secondary[s_range.clone()];
+    if s_slice.is_empty() || s_slice.len() > MAX_AUTO_INSERT_WORDS {
+        return None;
+    }
+    if is_stutter_or_filler_insertion(aligned, insert_idx, s_range) {
+        return None;
+    }
+
+    let conf_sum: f32 = s_slice
+        .iter()
+        .map(|w| w.word.confidence.unwrap_or(0.0))
+        .sum();
+    let avg_conf = conf_sum / s_slice.len() as f32;
+    if avg_conf < MIN_AUTO_INSERT_CONFIDENCE {
+        return None;
+    }
+
+    let first_start = s_slice[0].word.start;
+    let last_end = s_slice[s_slice.len() - 1].word.end;
+    if last_end.saturating_sub(first_start) < Duration::from_millis(MIN_AUTO_INSERT_SPAN_MS) {
+        return None;
+    }
+
+    // Verify that the secondary span fits into a genuine gap in primary's timeline.
+    if let Some(prev) = insert_idx
+        .checked_sub(1)
+        .and_then(|i| aligned.primary.get(i))
+        && prev.word.end > first_start + Duration::from_millis(MAX_TIMING_OVERLAP_MS)
+    {
+        return None;
+    }
+    if let Some(next) = aligned.primary.get(insert_idx)
+        && last_end > next.word.start + Duration::from_millis(MAX_TIMING_OVERLAP_MS)
+    {
+        return None;
+    }
+
+    let (seg, col) = if let Some(next) = aligned.primary.get(insert_idx) {
+        (next.seg, next.col)
+    } else {
+        let prev = insert_idx
+            .checked_sub(1)
+            .and_then(|i| aligned.primary.get(i))?;
+        (prev.seg, prev.col + 1)
+    };
+
+    let inserted: Vec<Word> = s_slice
+        .iter()
+        .map(|item| Word {
+            alternative: None,
+            ..item.word.clone()
+        })
+        .collect();
+    let replacement = join_words(inserted.iter());
+    Some(EditAction::InsertBefore {
+        seg,
+        col,
+        inserted,
+        change: FusionChange {
+            original: String::new(),
+            replacement,
+            reason: "dual-omission",
+        },
+    })
+}
+
+fn is_stutter_or_filler_insertion(
+    aligned: &AlignedContext<'_>,
+    insert_idx: usize,
+    s_range: std::ops::Range<usize>,
+) -> bool {
+    const FILLERS: &[&str] = &["uh", "um", "ah", "oh", "hmm", "er", "mm", "yeah", "uhh"];
+    let s_slice = &aligned.secondary[s_range.clone()];
+    let s_start = s_range.start;
+    if s_slice
+        .iter()
+        .all(|w| w.norm.is_empty() || FILLERS.contains(&w.norm.as_str()))
+    {
+        return true;
+    }
+
+    // Single-word or two-word immediate stutter (e.g. "one [one]", "and [and]", "[one of] I think one of").
+    let prev_norm = insert_idx
+        .checked_sub(1)
+        .and_then(|i| aligned.primary.get(i))
+        .map(|w| w.norm.as_str());
+    let next_norm = aligned.primary.get(insert_idx).map(|w| w.norm.as_str());
+    if s_slice.len() == 1 {
+        let cur = s_slice[0].norm.as_str();
+        if Some(cur) == prev_norm || Some(cur) == next_norm {
+            return true;
+        }
+    }
+
+    // Check if the inserted phrase is an immediate echo of the preceding or following words in secondary.
+    if s_slice.len() <= 2 {
+        let norms: Vec<&str> = s_slice.iter().map(|w| w.norm.as_str()).collect();
+        if s_start >= norms.len() {
+            let before: Vec<&str> = aligned.secondary[(s_start - norms.len())..s_start]
+                .iter()
+                .map(|w| w.norm.as_str())
+                .collect();
+            if before == norms {
+                return true;
+            }
+        }
+        let after_start = s_start + s_slice.len();
+        if after_start + norms.len() <= aligned.secondary.len() {
+            let after: Vec<&str> = aligned.secondary[after_start..(after_start + norms.len())]
+                .iter()
+                .map(|w| w.norm.as_str())
+                .collect();
+            if after == norms {
+                return true;
+            }
+        }
+    }
+
+    // Reject single short stop-words like "it." at the end of a clip or stray articles.
+    s_slice.len() == 1 && s_slice[0].norm.len() <= 2
+}
+
+fn is_pure_filler_diff(p_slice: &[FlatWord], s_slice: &[SecWord]) -> bool {
+    const FILLERS: &[&str] = &["uh", "um", "ah", "oh", "hmm", "er", "mm"];
+    let p_core: Vec<&str> = p_slice
+        .iter()
+        .map(|w| w.norm.as_str())
+        .filter(|w| !w.is_empty() && !FILLERS.contains(w))
+        .collect();
+    let s_core: Vec<&str> = s_slice
+        .iter()
+        .map(|w| w.norm.as_str())
+        .filter(|w| !w.is_empty() && !FILLERS.contains(w))
+        .collect();
+    p_core == s_core
+}
+
+fn is_equivalent_span(p_slice: &[FlatWord], s_slice: &[SecWord]) -> bool {
+    if p_slice.is_empty() && s_slice.is_empty() {
+        return true;
+    }
+    if p_slice.is_empty() || s_slice.is_empty() {
+        return false;
+    }
+    let p_joined = join_alnum(p_slice.iter().map(|w| w.norm.as_str()));
+    let s_joined = join_alnum(s_slice.iter().map(|w| w.norm.as_str()));
+    if p_joined == s_joined {
+        return true;
+    }
+    let p_num = canonicalize_spoken_numbers(p_slice.iter().map(|w| w.norm.as_str()));
+    let s_num = canonicalize_spoken_numbers(s_slice.iter().map(|w| w.norm.as_str()));
+    p_num == s_num
+}
+
+fn join_alnum<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for token in tokens {
+        for ch in token.chars() {
+            if ch.is_alphanumeric() {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Converts spoken English numbers into compact canonical digits so `"19"` matches `"nineteen"`,
+/// `"2023"` matches `"twenty twenty three"`, `"MI6"` matches `"MI six"`, and `"16s"` matches `"sixteens"`.
+fn canonicalize_spoken_numbers<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
+    let raw: Vec<String> = tokens
+        .map(|t| t.replace('\'', ""))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut idx = 0;
+
+    while idx < raw.len() {
+        if let Some((num_str, consumed)) = parse_number_run(&raw[idx..]) {
+            out.push(num_str);
+            idx += consumed;
+        } else {
+            out.push(raw[idx].clone());
+            idx += 1;
+        }
+    }
+    out.concat()
+}
+
+fn parse_number_run(tokens: &[String]) -> Option<(String, usize)> {
+    // Handle year patterns like "twenty twenty three" -> "2023" or "twenty fourteen" -> "2014".
+    if tokens.len() >= 2 && matches!(tokens[0].as_str(), "nineteen" | "twenty") {
+        let century = if tokens[0] == "twenty" { 20 } else { 19 };
+        if let Some((tens_or_teen, used)) = parse_small_number(&tokens[1..])
+            && (10..100).contains(&tens_or_teen)
+        {
+            return Some((format!("{}{:02}", century, tens_or_teen), 1 + used));
+        }
+    }
+
+    // Handle pluralized age/decade forms like "sixteens" -> "16s".
+    if let Some(stem) = tokens[0].strip_suffix('s')
+        && let Some((val, 1)) = parse_small_number(&[stem.to_owned()])
+    {
+        return Some((format!("{val}s"), 1));
+    }
+
+    if let Some((val, used)) = parse_small_number(tokens) {
+        return Some((val.to_string(), used));
+    }
+    None
+}
+
+fn parse_small_number(tokens: &[String]) -> Option<(u32, usize)> {
+    let first = tokens.first()?.as_str();
+    if let Some(tens) = tens_value(first) {
+        if let Some(second) = tokens.get(1)
+            && let Some(ones) = ones_value(second)
+            && ones < 10
+        {
+            return Some((tens + ones, 2));
+        }
+        return Some((tens, 1));
+    }
+    if let Some(ones) = ones_value(first) {
+        return Some((ones, 1));
+    }
+    None
+}
+
+fn ones_value(token: &str) -> Option<u32> {
+    Some(match token {
+        "zero" => 0,
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        "eleven" => 11,
+        "twelve" => 12,
+        "thirteen" => 13,
+        "fourteen" => 14,
+        "fifteen" => 15,
+        "sixteen" => 16,
+        "seventeen" => 17,
+        "eighteen" => 18,
+        "nineteen" => 19,
+        _ => return None,
+    })
+}
+
+fn tens_value(token: &str) -> Option<u32> {
+    Some(match token {
+        "twenty" => 20,
+        "thirty" => 30,
+        "forty" => 40,
+        "fifty" => 50,
+        "sixty" => 60,
+        "seventy" => 70,
+        "eighty" => 80,
+        "ninety" => 90,
+        _ => return None,
+    })
+}
+
+fn collect_hint_terms(hints: &TranscriptionHints) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for term in hints.terms.iter().chain(hints.phrases.iter()) {
+        let normalized = normalize_phrase(term);
+        if !normalized.is_empty() {
+            set.insert(normalized);
+        }
+        for part in term.split_whitespace() {
+            let norm_part = normalize_word(part);
+            if norm_part.len() >= 3 {
+                set.insert(norm_part);
+            }
+        }
+    }
+    set
+}
+
+fn matches_hint(text: &str, hint_terms: &HashSet<String>) -> bool {
+    let phrase = normalize_phrase(text);
+    if !phrase.is_empty() && hint_terms.contains(&phrase) {
+        return true;
+    }
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words.is_empty() && words.iter().all(|w| hint_terms.contains(w))
+}
+
+fn build_replacement_words(p_slice: &[FlatWord], s_slice: &[SecWord]) -> Vec<Word> {
+    let first_space = p_slice[0].word.space_before;
+    let span_start = p_slice[0].word.start;
+    let span_end = p_slice[p_slice.len() - 1].word.end.max(span_start);
+    let count = s_slice.len();
+    let mut out = Vec::with_capacity(count);
+    for (idx, sec) in s_slice.iter().enumerate() {
+        let start = if idx == 0 {
+            span_start
+        } else {
+            sec.word.start.clamp(span_start, span_end)
+        };
+        let end = if idx + 1 == count {
+            span_end
+        } else {
+            sec.word.end.clamp(start, span_end)
+        };
+        out.push(Word {
+            text: sec.word.text.clone(),
+            space_before: if idx == 0 {
+                first_space
+            } else {
+                needs_joining_space(&s_slice[idx - 1].word.text, &sec.word.text)
+            },
+            start,
+            end,
+            confidence: sec.word.confidence,
+            alternative: None,
+        });
+    }
+    out
+}
+
+fn apply_actions(transcript: &mut Transcript, mut actions: Vec<EditAction>, report: &mut FusionReport) {
+    // Apply from back to front so earlier segment/column indices remain valid!
+    actions.sort_by_key(|action| match action {
+        EditAction::ReplaceSpan { seg, start_col, .. } => (*seg, *start_col, 2u8),
+        EditAction::InsertBefore { seg, col, .. } => (*seg, *col, 1u8),
+        EditAction::MarkAlternative { seg, start_col, .. } => (*seg, *start_col, 0u8),
+    });
+    actions.reverse();
+
+    for action in actions {
+        match action {
+            EditAction::MarkAlternative {
+                seg,
+                start_col,
+                end_col,
+                alternative,
+            } => {
+                let Some(segment) = transcript.segments.get_mut(seg) else {
+                    continue;
+                };
+                if end_col >= segment.words.len() || start_col > end_col {
+                    continue;
+                }
+                let span_len = end_col - start_col + 1;
+                for (offset, col) in (start_col..=end_col).enumerate() {
+                    segment.words[col].alternative = Some(WordAlternative {
+                        text: alternative.clone(),
+                        span_len,
+                        span_offset: offset,
+                    });
+                }
+                report.alternatives_marked += 1;
+            }
+            EditAction::ReplaceSpan {
+                seg,
+                start_col,
+                end_col,
+                replacement,
+                change,
+            } => {
+                let Some(segment) = transcript.segments.get_mut(seg) else {
+                    continue;
+                };
+                if end_col >= segment.words.len() || start_col > end_col {
+                    continue;
+                }
+                segment
+                    .words
+                    .splice(start_col..=end_col, replacement);
+                refresh_segment_bounds(segment);
+                report.auto_resolved.push(change);
+            }
+            EditAction::InsertBefore {
+                seg,
+                col,
+                mut inserted,
+                change,
+            } => {
+                let Some(segment) = transcript.segments.get_mut(seg) else {
+                    continue;
+                };
+                if col > segment.words.len() || inserted.is_empty() {
+                    continue;
+                }
+                if col == 0 {
+                    inserted[0].space_before = false;
+                } else {
+                    let prev_text = &segment.words[col - 1].text;
+                    inserted[0].space_before = needs_joining_space(prev_text, &inserted[0].text);
+                }
+                for i in 1..inserted.len() {
+                    inserted[i].space_before =
+                        needs_joining_space(&inserted[i - 1].text, &inserted[i].text);
+                }
+                if let Some(next_word) = segment.words.get_mut(col) {
+                    let last_inserted = &inserted[inserted.len() - 1].text;
+                    next_word.space_before = needs_joining_space(last_inserted, &next_word.text);
+                }
+                segment.words.splice(col..col, inserted);
+                refresh_segment_bounds(segment);
+                report.auto_resolved.push(change);
+            }
+        }
+    }
+    report.auto_resolved.reverse();
+}
+
+fn refresh_segment_bounds(segment: &mut Segment) {
+    if let (Some(first), Some(last)) = (segment.words.first(), segment.words.last()) {
+        segment.start = first.start;
+        segment.end = last.end.max(first.start);
+    }
+}
+
+fn normalize_word(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric() || *ch == '\'')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn normalize_phrase(text: &str) -> String {
+    text.split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn join_words<'a>(words: impl Iterator<Item = &'a Word>) -> String {
+    let mut out = String::new();
+    for (idx, word) in words.enumerate() {
+        if idx > 0 && word.space_before {
+            out.push(' ');
+        }
+        out.push_str(&word.text);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_word(text: &str, start_ms: u64, end_ms: u64, conf: Option<f32>) -> Word {
+        Word {
+            text: text.to_owned(),
+            space_before: true,
+            start: Duration::from_millis(start_ms),
+            end: Duration::from_millis(end_ms),
+            confidence: conf,
+            alternative: None,
+        }
+    }
+
+    fn mk_transcript(mut words: Vec<Word>) -> Transcript {
+        if let Some(first) = words.first_mut() {
+            first.space_before = false;
+        }
+        let start = words.first().map_or(Duration::ZERO, |w| w.start);
+        let end = words.last().map_or(Duration::ZERO, |w| w.end);
+        Transcript {
+            duration: end.max(Duration::from_secs(10)),
+            segments: vec![Segment { start, end, words }],
+        }
+    }
+
+    #[test]
+    fn detects_english_vs_cjk_transcripts() {
+        let en = mk_transcript(vec![
+            mk_word("Character", 0, 500, Some(1.0)),
+            mk_word("comes", 500, 900, Some(1.0)),
+            mk_word("from", 900, 1200, Some(1.0)),
+        ]);
+        assert!(is_likely_english(&en));
+
+        let zh = mk_transcript(vec![
+            mk_word("今天", 0, 500, Some(1.0)),
+            mk_word("我們", 500, 900, Some(1.0)),
+            mk_word("測試", 900, 1200, Some(1.0)),
+            mk_word("語音", 1200, 1600, Some(1.0)),
+        ]);
+        assert!(!is_likely_english(&zh));
+    }
+
+    #[test]
+    fn ignores_number_spelling_differences() {
+        let mut primary = mk_transcript(vec![
+            mk_word("included", 0, 400, Some(1.0)),
+            mk_word("19", 400, 800, Some(1.0)),
+            mk_word("million", 800, 1200, Some(1.0)),
+            mk_word("in", 1200, 1400, Some(1.0)),
+            mk_word("2023.", 1400, 2000, Some(1.0)),
+            mk_word("MI6", 2000, 2500, Some(1.0)),
+            mk_word("under-16s", 2500, 3100, Some(1.0)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("included", 0, 400, Some(1.0)),
+            mk_word("nineteen", 400, 800, Some(1.0)),
+            mk_word("million", 800, 1200, Some(1.0)),
+            mk_word("in", 1200, 1400, Some(1.0)),
+            mk_word("twenty", 1400, 1600, Some(1.0)),
+            mk_word("twenty", 1600, 1800, Some(1.0)),
+            mk_word("three.", 1800, 2000, Some(1.0)),
+            mk_word("MI", 2000, 2200, Some(1.0)),
+            mk_word("Six", 2200, 2500, Some(1.0)),
+            mk_word("under", 2500, 2800, Some(1.0)),
+            mk_word("sixteens", 2800, 3100, Some(1.0)),
+        ]);
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        assert!(report.auto_resolved.is_empty());
+        assert_eq!(report.alternatives_marked, 0);
+    }
+
+    #[test]
+    fn marks_semantic_disagreement_as_multi_word_alternative() {
+        let mut primary = mk_transcript(vec![
+            mk_word("character", 83000, 83600, Some(1.0)),
+            mk_word("is", 83600, 83900, Some(1.0)),
+            mk_word("informed", 83900, 84500, Some(0.96)),
+            mk_word("out", 84500, 84800, Some(0.80)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("character", 83000, 83600, Some(1.0)),
+            mk_word("isn't", 83600, 83950, Some(1.0)),
+            mk_word("formed", 83950, 84500, Some(1.0)),
+            mk_word("out", 84500, 84800, Some(1.0)),
+        ]);
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        assert_eq!(report.alternatives_marked, 1);
+        let words = &primary.segments[0].words;
+        assert!(words[1].needs_review());
+        assert!(words[2].needs_review());
+        assert_eq!(
+            words[1].alternative.as_ref(),
+            Some(&WordAlternative {
+                text: "isn't formed".to_owned(),
+                span_len: 2,
+                span_offset: 0,
+            })
+        );
+        assert_eq!(
+            words[2].alternative.as_ref(),
+            Some(&WordAlternative {
+                text: "isn't formed".to_owned(),
+                span_len: 2,
+                span_offset: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn auto_recovers_timeline_omission_and_ignores_stutters() {
+        let mut primary = mk_transcript(vec![
+            mk_word("One", 300, 600, Some(1.0)),
+            mk_word("of", 1000, 1200, Some(1.0)),
+            mk_word("you", 74000, 74200, Some(1.0)),
+            mk_word("want", 74200, 74500, Some(1.0)),
+            mk_word("to", 74500, 74700, Some(1.0)),
+            mk_word("refine", 76200, 76700, Some(0.71)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("One", 300, 600, Some(0.96)),
+            mk_word("one", 640, 800, Some(0.99)), // stutter -> must be ignored
+            mk_word("of", 1000, 1200, Some(0.96)),
+            mk_word("you", 74000, 74200, Some(0.90)),
+            mk_word("want", 74200, 74500, Some(0.92)),
+            mk_word("to", 74500, 74700, Some(1.0)),
+            mk_word("train,", 74800, 75200, Some(0.93)),
+            mk_word("you", 75300, 75500, Some(1.0)),
+            mk_word("want", 75500, 75800, Some(0.98)),
+            mk_word("to", 75800, 76000, Some(1.0)),
+            mk_word("refine", 76200, 76700, Some(1.0)),
+        ]);
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        assert_eq!(report.auto_resolved.len(), 1);
+        assert_eq!(report.auto_resolved[0].replacement, "train, you want to");
+        let text = join_words(primary.segments[0].words.iter());
+        assert_eq!(text, "One of you want to train, you want to refine");
+    }
+
+    #[test]
+    fn resolves_disagreement_using_metadata_vote() {
+        let mut primary = mk_transcript(vec![
+            mk_word("Bowen", 1000, 1400, Some(0.94)),
+            mk_word("Yang", 1400, 1800, Some(0.59)),
+            mk_word("and", 1800, 2000, Some(1.0)),
+            mk_word("Mr.", 2000, 2200, Some(1.0)),
+            mk_word("Wong.", 2200, 2600, Some(0.90)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("Bowen", 1000, 1400, Some(0.94)),
+            mk_word("Ying", 1400, 1800, Some(0.76)),
+            mk_word("and", 1800, 2000, Some(1.0)),
+            mk_word("Mr.", 2000, 2200, Some(1.0)),
+            mk_word("Huang.", 2200, 2600, Some(0.78)),
+        ]);
+        let hints = TranscriptionHints {
+            terms: vec!["Bowen Yang".into(), "Jensen Huang".into()],
+            phrases: vec![],
+        };
+        let report = fuse_secondary(&mut primary, &secondary, &hints);
+        assert_eq!(report.auto_resolved.len(), 1);
+        assert_eq!(report.alternatives_marked, 0);
+        let text = join_words(primary.segments[0].words.iter());
+        assert_eq!(text, "Bowen Yang and Mr. Huang.");
+    }
+}

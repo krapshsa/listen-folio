@@ -215,6 +215,28 @@ impl Document {
         Some(text)
     }
 
+    pub(super) fn disagreement_span(&self, row: usize, column: usize) -> Option<WordSpan> {
+        let segment = self.transcript.segments.get(row)?;
+        let alt = segment.words.get(column)?.alternative.as_ref()?;
+        let start_column = column.checked_sub(alt.span_offset)?;
+        let end_column = start_column
+            .saturating_add(alt.span_len.max(1) - 1)
+            .min(segment.words.len().checked_sub(1)?);
+        (start_column <= end_column).then_some(WordSpan {
+            row,
+            start_column,
+            end_column,
+        })
+    }
+
+    pub(super) fn alternative_for(&self, span: WordSpan) -> Option<&str> {
+        let words = self.transcript.segments.get(span.row)?.words.as_slice();
+        let word = words.get(span.start_column)?;
+        let alt = word.alternative.as_ref()?;
+        let expected = self.disagreement_span(span.row, span.start_column)?;
+        (expected == span).then_some(alt.text.as_str())
+    }
+
     pub(super) fn replace_word_range(&mut self, span: WordSpan, replacement: String) -> bool {
         let Some(segment) = self.transcript.segments.get_mut(span.row) else {
             return false;
@@ -225,12 +247,30 @@ impl Document {
         let Some(paragraph) = self.paragraphs.get_mut(span.row) else {
             return false;
         };
+        // Clear any multi-word disagreement metadata overlapping the edited range so no stale
+        // sibling span_offset/span_len survives a partial edit.
+        let mut clear_ranges = Vec::new();
+        for col in span.start_column..=span.end_column {
+            if let Some(alt) = &segment.words[col].alternative {
+                let start = col.saturating_sub(alt.span_offset);
+                let end = start
+                    .saturating_add(alt.span_len.max(1) - 1)
+                    .min(segment.words.len() - 1);
+                clear_ranges.push(start..=end);
+            }
+        }
+        for range in clear_ranges {
+            for col in range {
+                segment.words[col].alternative = None;
+            }
+        }
         let first_start = segment.words[span.start_column].start;
         let last_end = segment.words[span.end_column].end.max(first_start);
         let merged = &mut segment.words[span.start_column];
         merged.text = replacement;
         merged.end = last_end;
         merged.confidence = None;
+        merged.alternative = None;
         if span.is_merged() {
             segment
                 .words
@@ -256,6 +296,7 @@ mod tests {
             start: Duration::from_millis(start),
             end: Duration::from_millis(end),
             confidence: None,
+            alternative: None,
         };
         let document = Document::new(Transcript {
             duration: Duration::from_secs(5),
@@ -314,6 +355,7 @@ mod tests {
             start: Duration::from_millis(start),
             end: Duration::from_millis(end),
             confidence: None,
+            alternative: None,
         };
         let document = Document::from_paragraphs(Transcript {
             duration: Duration::from_secs(6),
@@ -353,6 +395,7 @@ mod tests {
             start: Duration::from_millis(start),
             end: Duration::from_millis(end),
             confidence,
+            alternative: None,
         };
         let mut document = Document::from_paragraphs(Transcript {
             duration: Duration::from_secs(4),
@@ -414,5 +457,57 @@ mod tests {
             },
             "invalid".to_owned(),
         ));
+    }
+
+    #[test]
+    fn resolves_and_clears_multi_word_disagreement_alternatives() {
+        use listenfolio_transcription::transcript::WordAlternative;
+        let mut document = Document::from_paragraphs(Transcript {
+            duration: Duration::from_secs(3),
+            segments: vec![Segment {
+                start: Duration::from_millis(100),
+                end: Duration::from_millis(1500),
+                words: vec![
+                    Word {
+                        text: "is".to_owned(),
+                        space_before: false,
+                        start: Duration::from_millis(100),
+                        end: Duration::from_millis(400),
+                        confidence: Some(1.0),
+                        alternative: Some(WordAlternative {
+                            text: "isn't formed".to_owned(),
+                            span_len: 2,
+                            span_offset: 0,
+                        }),
+                    },
+                    Word {
+                        text: "informed".to_owned(),
+                        space_before: true,
+                        start: Duration::from_millis(400),
+                        end: Duration::from_millis(900),
+                        confidence: Some(0.96),
+                        alternative: Some(WordAlternative {
+                            text: "isn't formed".to_owned(),
+                            span_len: 2,
+                            span_offset: 1,
+                        }),
+                    },
+                ],
+            }],
+        });
+
+        let expected = WordSpan {
+            row: 0,
+            start_column: 0,
+            end_column: 1,
+        };
+        assert_eq!(document.disagreement_span(0, 0), Some(expected));
+        assert_eq!(document.disagreement_span(0, 1), Some(expected));
+        assert_eq!(document.alternative_for(expected), Some("isn't formed"));
+        assert_eq!(document.alternative_for(WordSpan::single(0, 0)), None);
+
+        assert!(document.replace_word_range(WordSpan::single(0, 0), "isn't".to_owned()));
+        assert_eq!(document.disagreement_span(0, 1), None);
+        assert!(!document.transcript.segments[0].words[1].needs_review());
     }
 }

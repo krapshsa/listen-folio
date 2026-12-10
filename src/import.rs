@@ -1,6 +1,8 @@
 use crate::diagnostics::ChildLog;
 use anyhow::{Context, Result, bail, ensure};
-use listenfolio_transcription::transcript::TranscriptionControl;
+use listenfolio_transcription::transcript::{
+    MediaMetadata, TranscriptionControl, TranscriptionHints,
+};
 use std::{
     path::{Path, PathBuf},
     process::{Child, ExitStatus},
@@ -99,6 +101,7 @@ pub struct Audio {
     pub path: PathBuf,
     pub video: Option<PathBuf>,
     pub subtitles: Option<Vec<subtitles::SubtitleCue>>,
+    pub hints: TranscriptionHints,
     _directory: Option<tempfile::TempDir>,
 }
 
@@ -108,13 +111,19 @@ impl Audio {
             path,
             video: None,
             subtitles: None,
+            hints: TranscriptionHints::default(),
             _directory: None,
         }
     }
 
-    pub fn from_archive(path: PathBuf, video: Option<PathBuf>) -> Self {
+    pub fn from_archive(
+        path: PathBuf,
+        video: Option<PathBuf>,
+        hints: TranscriptionHints,
+    ) -> Self {
         Self {
             video,
+            hints,
             ..Self::from_path(path)
         }
     }
@@ -125,38 +134,50 @@ pub fn prepare(
     control: &TranscriptionControl,
     on_stage: impl Fn(Preparation),
 ) -> Result<Audio> {
+    let source_hints = source.hints();
     let path = match source {
-        Source::Local(path) => path,
+        Source::Local { path, .. } => path,
         Source::Mp3 { url, .. } => {
             on_stage(Preparation::Downloading {
                 downloaded: 0,
                 total: None,
             });
-            return remote::download_mp3(url, control, &on_stage);
+            let mut audio = remote::download_mp3(url, control, &on_stage)?;
+            audio.hints = source_hints;
+            return Ok(audio);
         }
         Source::YouTube { id, options } => {
-            return prepare_remote_video(control, &on_stage, |dir| {
+            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
                 remote::download_youtube(id, options, dir, control, &on_stage)
-            });
+            })?;
+            audio.hints = source_hints;
+            return Ok(audio);
         }
         Source::X {
             id,
             video_index,
             options,
         } => {
-            return prepare_remote_video(control, &on_stage, |dir| {
+            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
                 remote::download_x(id, *video_index, options, dir, control, &on_stage)
-            });
+            })?;
+            audio.hints = source_hints;
+            return Ok(audio);
         }
         Source::Web(web) => {
-            return prepare_remote_video(control, &on_stage, |dir| {
+            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
                 web.download(dir, control, &on_stage)
-            });
+            })?;
+            audio.hints = source_hints;
+            return Ok(audio);
         }
     };
     ensure!(!control.cancelled(), "轉錄已停止");
     match Format::from_path(path).context("僅支援 MP3、MP4 和 M4A")? {
-        Format::Mp3 => Ok(Audio::from_path(path.into())),
+        Format::Mp3 => Ok(Audio {
+            hints: source_hints,
+            ..Audio::from_path(path.into())
+        }),
         format @ (Format::Mp4 | Format::M4a) => {
             on_stage(Preparation::Extracting {
                 processed: Duration::ZERO,
@@ -164,7 +185,7 @@ pub fn prepare(
             });
             let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
             let video = matches!(format, Format::Mp4).then(|| path.clone());
-            extract_audio(
+            let mut audio = extract_audio(
                 AudioInput {
                     path,
                     video,
@@ -173,7 +194,11 @@ pub fn prepare(
                 directory,
                 control,
                 &on_stage,
-            )
+            )?;
+            if !source_hints.is_empty() {
+                audio.hints = merge_hints(source_hints, audio.hints);
+            }
+            Ok(audio)
         }
     }
 }
@@ -240,7 +265,18 @@ fn extract_audio(
     command.arg(&output);
     let mut total_duration = None;
     let mut last_report: Option<Instant> = None;
+    let mut meta_title: Option<String> = None;
+    let mut meta_artist: Option<String> = None;
     let status = run_ffmpeg(&mut command, control, &mut output_log, |line| {
+        if meta_title.is_none()
+            && let Some(value) = parse_ffmpeg_metadata(line, "title")
+        {
+            meta_title = Some(value);
+        } else if meta_artist.is_none()
+            && let Some(value) = parse_ffmpeg_metadata(line, "artist")
+        {
+            meta_artist = Some(value);
+        }
         if total_duration.is_none()
             && let Some(duration) = parse_ffmpeg_duration(line)
         {
@@ -271,10 +307,16 @@ fn extract_audio(
             bail!("無法擷取音訊軌：{details}");
         }
     }
+    let hints = TranscriptionHints::from_metadata(&MediaMetadata {
+        title: meta_title.as_deref(),
+        channel: meta_artist.as_deref(),
+        ..Default::default()
+    });
     Ok(Audio {
         path: output,
         video,
         subtitles,
+        hints,
         _directory: Some(directory),
     })
 }
@@ -387,6 +429,38 @@ fn wait_for_audio_tool(
 ) -> Result<ExitStatus> {
     crate::child_process::wait_with_log(child, output, || control.cancelled(), on_line)?
         .context("轉錄已停止")
+}
+
+fn parse_ffmpeg_metadata(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let (field, value) = trimmed.split_once(':')?;
+    if !field.trim().eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn merge_hints(mut primary: TranscriptionHints, secondary: TranscriptionHints) -> TranscriptionHints {
+    for term in secondary.terms {
+        if !primary
+            .terms
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&term))
+        {
+            primary.terms.push(term);
+        }
+    }
+    for phrase in secondary.phrases {
+        if !primary
+            .phrases
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&phrase))
+        {
+            primary.phrases.push(phrase);
+        }
+    }
+    primary
 }
 
 fn parse_ffmpeg_duration(line: &str) -> Option<Duration> {

@@ -13,9 +13,15 @@ use whisper_rs::{
     WhisperContextParameters, WhisperSysContext, WhisperSysState,
 };
 
+mod fusion;
+mod hints;
 mod paragraphs;
+mod refine;
 mod timing;
+pub use fusion::{FusionChange, FusionReport, fuse_secondary, is_likely_english};
+pub use hints::{MediaMetadata, TranscriptionHints};
 pub use paragraphs::needs_joining_space;
+pub use refine::{RefineChange, RefineReport, refine};
 use timing::{DtwToken, TimedToken, boundary_time, dtw_intervals};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -31,6 +37,19 @@ pub struct Segment {
     pub words: Vec<Word>,
 }
 
+fn default_span_len() -> usize {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordAlternative {
+    pub text: String,
+    #[serde(default = "default_span_len")]
+    pub span_len: usize,
+    #[serde(default)]
+    pub span_offset: usize,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,
@@ -39,11 +58,13 @@ pub struct Word {
     pub end: Duration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<WordAlternative>,
 }
 
 impl Word {
     pub fn needs_review(&self) -> bool {
-        self.confidence.is_some_and(|score| score < 0.65)
+        self.alternative.is_some() || self.confidence.is_some_and(|score| score < 0.65)
     }
 }
 
@@ -136,11 +157,21 @@ impl DtwPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecodingMode {
+    #[default]
+    Greedy,
+    BeamSearch {
+        beam_size: u8,
+    },
+}
+
 pub struct TranscribeJob<'a> {
     pub model: &'a Path,
     pub input: &'a Path,
     pub gpu_device: Option<i32>,
     pub dtw_preset: DtwPreset,
+    pub decoding: DecodingMode,
 }
 
 pub fn transcribe(
@@ -173,7 +204,14 @@ pub fn transcribe(
     let mut state = context.create_state().context("無法初始化 Whisper")?;
     let threads = std::thread::available_parallelism()
         .map_or(1, |count| count.get().saturating_sub(1).clamp(1, 8));
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    let strategy = match job.decoding {
+        DecodingMode::Greedy => SamplingStrategy::Greedy { best_of: 1 },
+        DecodingMode::BeamSearch { beam_size } => SamplingStrategy::BeamSearch {
+            beam_size: i32::from(beam_size.clamp(2, 8)),
+            patience: -1.0,
+        },
+    };
+    let mut params = FullParams::new(strategy);
     params.set_n_threads(threads as i32);
     params.set_language(None);
     // Decode each audio window independently so a repeated phrase cannot seed later windows.
@@ -341,6 +379,7 @@ fn split_words(
                 start: Duration::from_millis(from),
                 end: Duration::from_millis(to.max(from)),
                 confidence: (count > 0).then(|| sum / count as f32),
+                alternative: None,
             }
         })
         .collect()

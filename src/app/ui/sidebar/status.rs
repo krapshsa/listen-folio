@@ -3,7 +3,7 @@ use crate::{
     app::{
         GpuFailure, GpuState, Model,
         theme::Palette,
-        ui::{DownloadProgress, button, download_progress, format_mb_pair, outline_button, radio_dot},
+        ui::{DownloadProgress, button, download_progress, format_mb_pair, outline_button},
     },
     i18n::{Locale, Text},
     import::{Tool, ToolStatus},
@@ -11,16 +11,10 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-#[derive(Clone, Copy)]
-struct ModelOptionState {
-    selected: bool,
-    recommended: bool,
-    cached: bool,
-}
-
 impl Workspace {
     pub(super) fn environment_summary(&self) -> (SharedString, Tone) {
-        let (text, tone) = environment_status(&self.model, &self.import_tools);
+        let model_status = self.aggregate_model_status();
+        let (text, tone) = environment_status(&model_status, &self.import_tools);
         (self.locale.text(text).into(), tone)
     }
 
@@ -30,19 +24,16 @@ impl Workspace {
 
     pub(in crate::app::ui) fn model_download_button(
         &self,
+        kind: ModelKind,
         id: &'static str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let label: SharedString = match self.model {
+        let label: SharedString = match self.models[kind as usize] {
             Model::Missing => self
                 .locale
                 .with_value(
                     Text::DownloadSelectedModel,
-                    format_args!(
-                        "{} · {}",
-                        self.selected_model.short_label(),
-                        self.selected_model.size_label()
-                    ),
+                    format_args!("{} · {}", kind.short_label(), kind.size_label()),
                 )
                 .into(),
             Model::Invalid => self.locale.text(Text::DownloadAgain).into(),
@@ -51,7 +42,7 @@ impl Workspace {
         };
         Some(
             outline_button(self.palette(), id, label)
-                .on_click(cx.listener(|view, _, _, cx| view.download_model(cx))),
+                .on_click(cx.listener(move |view, _, _, cx| view.download_model(kind, cx))),
         )
     }
 
@@ -84,133 +75,159 @@ impl Workspace {
     }
 
     pub(in crate::app::ui) fn model_details(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette();
-        let (status, tone, progress) = self.model_status();
-        let gpu_ready = matches!(self.gpu, GpuState::Ready(_));
-        let slow = self.hardware.may_be_slow(self.selected_model, gpu_ready);
-        let status_row = match progress {
-            Some(state) => {
-                labeled_progress_row(palette, self.selected_model.label(), status, state)
-            }
-            None => div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.muted))
-                        .child(self.selected_model.label()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(tone.color(palette))
-                        .child(status),
-                ),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.settings_model_picker(cx))
-            .when(slow, |row| {
-                row.child(detail_note(palette, self.locale.text(Text::ModelSlowWarning)))
-            })
-            .child(status_row)
-            .when_some(self.model_error, |row, error| {
-                row.child(detail_note(palette, self.locale.text(error)))
-            })
-            .when_some(
-                self.model_download_button("settings-model-download", cx),
-                |row, button| row.child(div().flex().child(button)),
-            )
-    }
-
-    fn settings_model_picker(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette();
-        let can_switch = self.transcribing.is_none() && !matches!(self.model, Model::Downloading(_));
         let recommended = self
             .hardware
             .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
+        div().children(
+            ModelKind::ALL
+                .into_iter()
+                .map(|kind| self.model_row(kind, kind == recommended, cx)),
+        )
+    }
+
+    fn model_row(&self, kind: ModelKind, recommended: bool, cx: &Context<Self>) -> Div {
+        let palette = self.palette();
+        let state = &self.models[kind as usize];
+        let (status_label, tone, progress) = self.model_row_status(kind, state);
+        let header_status = progress.is_none().then_some(status_label.as_str());
+        let action = self.model_row_action(kind, state, cx);
+        let error = self.model_errors[kind as usize];
         div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .children(ModelKind::ALL.into_iter().map(|kind| {
-                let selected = kind == self.selected_model;
-                let present = self.model_present[kind as usize];
-                let show_remove = !selected && present && self.transcribing.is_none();
-                let id = SharedString::from(format!("settings-model-{}", kind.id()));
-                let mut row = div()
-                    .id(id)
-                    .px_3()
+            .border_b_1()
+            .border_color(rgb(palette.line))
+            .child(
+                div()
                     .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if selected {
-                        palette.outline
-                    } else {
-                        palette.line
-                    }))
-                    .when(selected, |row| row.bg(rgb(palette.panel)))
-                    .cursor_default()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(model_option_summary(
-                        palette,
-                        self.locale,
-                        kind,
-                        ModelOptionState {
-                            selected,
-                            recommended: kind == recommended,
-                            cached: present && !selected,
-                        },
-                    ));
-                if can_switch && !selected {
-                    row = row
-                        .tab_index(0)
-                        .hover(|style| style.bg(rgb(palette.hover)))
-                        .on_click(cx.listener(move |view, _, _, cx| view.select_model(kind, cx)));
-                } else if !selected {
-                    row = row.opacity(0.5);
-                }
-                row.when(show_remove, |row| {
-                    let remove_id = SharedString::from(format!("remove-model-{}", kind.id()));
-                    row.child(
-                        button(
-                            palette,
-                            remove_id,
-                            self.locale.text(Text::RemoveModel),
-                            false,
-                        )
-                        .h(px(24.))
-                        .px_2()
-                        .cursor_default()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.danger))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.stop_propagation();
-                            view.delete_model(kind, cx);
-                        })),
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(kind.label())
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.muted))
+                                            .child(format!("· {}", kind.size_label())),
+                                    )
+                                    .when(recommended, |row| {
+                                        row.child(model_tag(
+                                            self.locale.text(Text::Recommended),
+                                            Tone::Ready,
+                                            palette,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .mt_0p5()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .whitespace_normal()
+                                    .child(self.locale.text(model_tier_description(kind))),
+                            ),
                     )
-                })
-            }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when_some(header_status, |trailing, status| {
+                                trailing.child(
+                                    div()
+                                        .text_color(tone.color(palette))
+                                        .text_size(px(12.))
+                                        .child(status.to_owned()),
+                                )
+                            })
+                            .when_some(action, |trailing, button| trailing.child(button)),
+                    ),
+            )
+            .when_some(progress, |row, progress_state| {
+                row.child(labeled_progress_row(
+                    palette,
+                    kind.label(),
+                    status_label,
+                    progress_state,
+                ))
+            })
+            .when_some(error, |row, err| {
+                row.child(detail_note(palette, self.locale.text(err)))
+            })
     }
 
-    fn model_status(&self) -> (String, Tone, Option<DownloadProgress>) {
-        let (status, tone) = match self.model {
+    fn model_row_action(
+        &self,
+        kind: ModelKind,
+        state: &Model,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let palette = self.palette();
+        match state {
+            Model::Ready(_) => {
+                let enabled = self.transcribing.is_none();
+                let id = SharedString::from(format!("settings-remove-model-{}", kind.id()));
+                Some(
+                    button(palette, id, self.locale.text(Text::RemoveModel), false)
+                        .h(px(28.))
+                        .px_3()
+                        .cursor_default()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.danger))
+                        .tab_stop(enabled)
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.delete_model(kind, cx);
+                            }))
+                        })
+                        .when(!enabled, |btn| btn.opacity(0.5)),
+                )
+            }
+            Model::Missing | Model::Invalid | Model::Error => {
+                let label = match state {
+                    Model::Missing => Text::DownloadModel,
+                    Model::Invalid => Text::DownloadAgain,
+                    Model::Error => Text::RetryDownload,
+                    _ => unreachable!(),
+                };
+                let id = SharedString::from(format!("settings-download-model-{}", kind.id()));
+                Some(
+                    outline_button(palette, id, self.locale.text(label))
+                        .h(px(28.))
+                        .px_3()
+                        .text_size(px(12.))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.download_model(kind, cx);
+                        })),
+                )
+            }
+            Model::Checking | Model::Downloading(_) => None,
+        }
+    }
+
+    fn model_row_status(
+        &self,
+        kind: ModelKind,
+        state: &Model,
+    ) -> (String, Tone, Option<DownloadProgress>) {
+        let (status, tone) = match state {
             Model::Checking => (Text::Checking, Tone::Neutral),
-            Model::Missing => (Text::ModelMissing, Tone::Attention),
+            Model::Missing => (Text::ModelNotDownloaded, Tone::Neutral),
             Model::Invalid => (Text::VerificationFailed, Tone::Attention),
             Model::Ready(_) => (Text::Ready, Tone::Ready),
             Model::Error => (Text::PreparingFailed, Tone::Attention),
             Model::Downloading(bytes) => {
                 let (label, progress) =
-                    format_transfer(self.locale, bytes, Some(self.selected_model.byte_len()));
+                    format_transfer(self.locale, *bytes, Some(kind.byte_len()));
                 return (label, Tone::Neutral, Some(progress));
             }
         };
@@ -477,62 +494,8 @@ fn model_tier_description(kind: ModelKind) -> Text {
         ModelKind::Small => Text::ModelSmallDesc,
         ModelKind::LargeV3Turbo => Text::ModelTurboDesc,
         ModelKind::LargeV3 => Text::ModelLargeDesc,
+        ModelKind::Parakeet => Text::ModelParakeetDesc,
     }
-}
-
-fn model_option_summary(
-    palette: Palette,
-    locale: Locale,
-    kind: ModelKind,
-    state: ModelOptionState,
-) -> Div {
-    div()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(radio_dot(palette, state.selected))
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.ink))
-                                .child(format!("{} · {}", kind.short_label(), kind.size_label())),
-                        )
-                        .when(state.recommended, |row| {
-                            row.child(model_tag(
-                                locale.text(Text::Recommended),
-                                Tone::Ready,
-                                palette,
-                            ))
-                        })
-                        .when(state.cached, |row| {
-                            row.child(model_tag(
-                                locale.text(Text::Downloaded),
-                                Tone::Neutral,
-                                palette,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.muted))
-                        .whitespace_normal()
-                        .child(locale.text(model_tier_description(kind))),
-                ),
-        )
 }
 
 fn model_tag(label: &'static str, tone: Tone, palette: Palette) -> Div {

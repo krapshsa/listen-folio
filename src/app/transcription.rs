@@ -1,16 +1,23 @@
 use super::{CompletedTranscription, Message};
-use crate::{gpu, import, model::ModelKind};
+use crate::{
+    gpu, import,
+    model::ModelKind,
+    parakeet::{self, ParakeetPaths},
+};
 use async_channel::Sender;
 use listenfolio_transcription::transcript::{
-    self, DtwPreset, TranscribeJob, Transcript, TranscriptionControl,
+    self, DecodingMode, DtwPreset, TranscribeJob, Transcript, TranscriptionControl,
 };
 use std::{path::PathBuf, sync::Arc};
+
+const GPU_BEAM_SIZE: u8 = 3;
 
 pub(super) struct TranscriptionRequest {
     pub audio: Arc<import::Audio>,
     pub model_kind: ModelKind,
     pub model_path: PathBuf,
     pub gpu_worker: Option<gpu::Worker>,
+    pub parakeet_audit: Option<ParakeetPaths>,
     pub control: Arc<TranscriptionControl>,
 }
 
@@ -26,14 +33,67 @@ impl TranscriptionRequest {
             Some(cues) => {
                 log::info!(
                     target: "轉錄",
-                    "已將來源字幕對齊至 Whisper 單字時間軸（{} 句）。",
+                    "已將來源字幕對齊至語音單字時間軸（{} 句）。",
                     cues.len()
                 );
                 import::subtitles::align_with_transcript(cues, &transcript)
             }
-            None => transcript,
+            None => self.post_process(transcript, sender),
         };
         Ok(CompletedTranscription { transcript, gpu })
+    }
+
+    fn post_process(&self, transcript: Transcript, sender: &Sender<Message>) -> Transcript {
+        let mut transcript = transcript.into_readable_paragraphs();
+
+        if self.model_kind.is_whisper()
+            && !self.control.cancelled()
+            && let Some(paths) = &self.parakeet_audit
+            && transcript::is_likely_english(&transcript)
+        {
+            let _ = sender.try_send(Message::AuditStarted);
+            log::info!(target: "轉錄", "偵測為英文內容，啟動 Parakeet 聲學複檢。");
+            match parakeet::transcribe(paths, &self.audio.path, &self.control, || {}) {
+                Ok(secondary) if !self.control.cancelled() => {
+                    let report =
+                        transcript::fuse_secondary(&mut transcript, &secondary, &self.audio.hints);
+                    if !report.auto_resolved.is_empty() || report.alternatives_marked > 0 {
+                        log::info!(
+                            target: "轉錄",
+                            "Parakeet 英文複檢完成：自動修補 {} 處、標記 {} 處分歧詞。",
+                            report.auto_resolved.len(),
+                            report.alternatives_marked
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(target: "轉錄", "Parakeet 英文複檢失敗，保留 Whisper 主稿：{error:#}");
+                }
+            }
+        }
+
+        let report = transcript::refine(&mut transcript, &self.audio.hints);
+        if !report.changes.is_empty() {
+            let preview: Vec<String> = report
+                .changes
+                .iter()
+                .take(5)
+                .map(|change| {
+                    format!(
+                        "{} -> {} [{}]",
+                        change.original, change.replacement, change.reason
+                    )
+                })
+                .collect();
+            log::info!(
+                target: "轉錄",
+                "已自動修正 {} 處專有名詞或短語（{}）。",
+                report.changes.len(),
+                preview.join("、")
+            );
+        }
+        transcript
     }
 
     fn recognize(&self, sender: &Sender<Message>) -> anyhow::Result<(Transcript, bool)> {
@@ -41,8 +101,24 @@ impl TranscriptionRequest {
             let _ = sender.try_send(Message::TranscriptionStarted);
         };
         let path = &self.audio.path;
+        if self.model_kind.is_parakeet() {
+            let paths = ParakeetPaths::from_dir(&self.model_path);
+            let transcript = parakeet::transcribe(&paths, path, &self.control, ready)?;
+            return Ok((transcript, self.gpu_worker.is_some()));
+        }
         if let Some(worker) = &self.gpu_worker {
-            match gpu::transcribe(worker, &self.model_path, path, &self.control, ready) {
+            match gpu::transcribe(
+                worker,
+                gpu::TranscribeOptions {
+                    model: &self.model_path,
+                    input: path,
+                    decoding: DecodingMode::BeamSearch {
+                        beam_size: GPU_BEAM_SIZE,
+                    },
+                },
+                &self.control,
+                ready,
+            ) {
                 Ok(transcript) => return Ok((transcript, true)),
                 Err(error) if self.control.cancelled() => return Err(error),
                 Err(error) => {
@@ -54,7 +130,7 @@ impl TranscriptionRequest {
         let dtw_preset = match self.model_kind {
             ModelKind::Small => DtwPreset::Small,
             ModelKind::LargeV3Turbo => DtwPreset::LargeV3Turbo,
-            ModelKind::LargeV3 => DtwPreset::LargeV3,
+            ModelKind::LargeV3 | ModelKind::Parakeet => DtwPreset::LargeV3,
         };
         let transcript = transcript::transcribe(
             TranscribeJob {
@@ -62,6 +138,7 @@ impl TranscriptionRequest {
                 input: path,
                 gpu_device: None,
                 dtw_preset,
+                decoding: DecodingMode::Greedy,
             },
             &self.control,
             ready,

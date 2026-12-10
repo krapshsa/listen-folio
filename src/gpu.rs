@@ -1,8 +1,8 @@
 use crate::diagnostics::ChildLog;
 use anyhow::{Context, Result, bail, ensure};
 use listenfolio_transcription::{
-    transcript::{Transcript, TranscriptionControl},
-    worker_protocol::{Event, PROBE_ARGUMENT, ProbeResponse, WORKER_VERSION},
+    transcript::{DecodingMode, Transcript, TranscriptionControl},
+    worker_protocol::{Event, JOB_ARGUMENT, PROBE_ARGUMENT, ProbeResponse, WORKER_VERSION, WorkerJob},
 };
 use std::{
     fs::File,
@@ -114,10 +114,15 @@ fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
     bail!("Vulkan 程序執行失敗 ({status})：{detail}")
 }
 
+pub struct TranscribeOptions<'a> {
+    pub model: &'a Path,
+    pub input: &'a Path,
+    pub decoding: DecodingMode,
+}
+
 pub fn transcribe(
     worker: &Worker,
-    model: &Path,
-    input: &Path,
+    options: TranscribeOptions<'_>,
     control: &TranscriptionControl,
     on_ready: impl FnOnce() + Send,
 ) -> Result<Transcript> {
@@ -125,10 +130,18 @@ pub fn transcribe(
     let output = tempfile::tempdir()?;
     let result_file = output.path().join("transcript.json");
     let mut logs = ChildLog::new("Vulkan", output.path())?;
+    let job_file = output.path().join("job.json");
+    let job = WorkerJob {
+        model: options.model.to_path_buf(),
+        input: options.input.to_path_buf(),
+        output: result_file.clone(),
+        decoding: options.decoding,
+    };
+    let writer = File::create(&job_file).context("無法建立 Vulkan 工作設定檔")?;
+    serde_json::to_writer(writer, &job).context("無法寫入 Vulkan 工作設定檔")?;
     let mut child = command(worker)
-        .arg(model)
-        .arg(input)
-        .arg(&result_file)
+        .arg(JOB_ARGUMENT)
+        .arg(&job_file)
         .stdout(Stdio::piped())
         .stderr(logs.writer()?)
         .spawn()
@@ -195,8 +208,11 @@ mod tests {
         let probed = probe(&worker)?;
         let transcript = transcribe(
             &probed.worker,
-            Path::new(&model),
-            Path::new(&audio),
+            TranscribeOptions {
+                model: Path::new(&model),
+                input: Path::new(&audio),
+                decoding: DecodingMode::BeamSearch { beam_size: 3 },
+            },
             &TranscriptionControl::default(),
             || {},
         )?;

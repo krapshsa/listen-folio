@@ -123,6 +123,7 @@ mod tests {
                     start: Duration::from_millis(start),
                     end: Duration::from_millis(end),
                     confidence: None,
+                    alternative: None,
                 })
                 .collect(),
         }
