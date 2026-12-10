@@ -266,6 +266,15 @@ struct ParakeetWord {
     conf: Option<f32>,
 }
 
+fn clamp_seconds(seconds: f64, limit: Duration) -> Duration {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(seconds)
+        .unwrap_or(limit)
+        .min(limit)
+}
+
 fn build_transcript(output: ParakeetOutput, duration: Duration) -> Transcript {
     let mut words: Vec<Word> = Vec::with_capacity(output.words.len());
     for entry in output.words {
@@ -273,9 +282,10 @@ fn build_transcript(output: ParakeetOutput, duration: Duration) -> Transcript {
         if text.is_empty() {
             continue;
         }
-        let start = Duration::from_secs_f64(entry.start.max(0.0)).min(duration);
+        let prev_start = words.last().map_or(Duration::ZERO, |word| word.start);
+        let start = clamp_seconds(entry.start, duration).max(prev_start);
         let min_end = (start + Duration::from_millis(1)).min(duration);
-        let end = Duration::from_secs_f64(entry.end.max(0.0))
+        let end = clamp_seconds(entry.end, duration)
             .max(min_end)
             .min(duration);
         let space_before = words
@@ -286,7 +296,10 @@ fn build_transcript(output: ParakeetOutput, duration: Duration) -> Transcript {
             space_before,
             start,
             end,
-            confidence: entry.conf.map(|score| score.clamp(0.0, 1.0)),
+            confidence: entry
+                .conf
+                .filter(|score| score.is_finite())
+                .map(|score| score.clamp(0.0, 1.0)),
             alternative: None,
         });
     }
@@ -379,7 +392,7 @@ async fn extract_cli_from_zip(archive: File, output: &mut File) -> Result<()> {
         .context("Parakeet 壓縮檔中找不到 parakeet-cli.exe")?;
 
     let mut entry_reader = zip.reader_with_entry(entry_index).await?;
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut written = 0u64;
     loop {
         let count = entry_reader.read(&mut buffer).await?;
@@ -485,6 +498,32 @@ mod tests {
         assert_eq!(words[1].start, Duration::from_millis(1520));
         assert_eq!(words[2].text, "formed.");
         assert_eq!(words[2].confidence, Some(0.95));
+    }
+
+    #[test]
+    fn build_transcript_clamps_extreme_floats_and_enforces_monotonic_starts() {
+        let raw = r#"{
+            "text": "a b c d",
+            "words": [
+                {"w": "a", "start": -5.0, "end": 2.0, "conf": 0.9},
+                {"w": "b", "start": 5.0, "end": 5.5, "conf": 0.8},
+                {"w": "c", "start": 3.0, "end": 4.0, "conf": 0.7},
+                {"w": "d", "start": 1e30, "end": 1e30, "conf": 1.5}
+            ]
+        }"#;
+        let parsed: ParakeetOutput = serde_json::from_str(raw).unwrap();
+        let duration = Duration::from_secs(10);
+        let transcript = build_transcript(parsed, duration);
+        let words = &transcript.segments[0].words;
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].start, Duration::ZERO);
+        assert_eq!(words[2].start, Duration::from_secs(5));
+        assert_eq!(words[3].start, duration);
+        assert_eq!(words[3].end, duration);
+        assert_eq!(words[3].confidence, Some(1.0));
+        for pair in words.windows(2) {
+            assert!(pair[0].start <= pair[1].start);
+        }
     }
 
     #[test]
