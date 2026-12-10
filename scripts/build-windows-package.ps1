@@ -47,10 +47,27 @@ $runtime = @($runtimeNames | ForEach-Object {
     Get-Item -LiteralPath (Join-Path $runtimeDirectory.FullName $_)
 })
 
-cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --release --locked -p listenfolio --target-dir $target
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$buildEnv = [ordered]@{
+    'GGML_NATIVE' = 'OFF'
+    'GGML_AVX2'   = 'ON'
+}
+$previousEnv = @{}
+foreach ($name in $buildEnv.Keys) {
+    $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    [Environment]::SetEnvironmentVariable($name, $buildEnv[$name], 'Process')
+}
+try {
+    cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --release --locked -p listenfolio --target x86_64-pc-windows-msvc --target-dir $target
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    foreach ($name in $previousEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previousEnv[$name], 'Process')
+    }
+}
 
+$builtExecutable = Join-Path $target 'x86_64-pc-windows-msvc\release\listenfolio.exe'
 $executable = Join-Path $release 'listenfolio.exe'
+Copy-Item -LiteralPath $builtExecutable -Destination $executable -Force
 Copy-Item -LiteralPath $runtime.FullName -Destination $release -Force
 $files = @($executable, $vulkanWorker) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
