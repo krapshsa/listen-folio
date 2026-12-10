@@ -506,12 +506,15 @@ impl Workspace {
     pub(super) fn cancel_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = self.take_confirming_history_delete() {
             window.focus(&target.return_focus);
+            self.save_vocabulary(cx);
             cx.notify();
         }
     }
 
     pub(super) fn accept_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.take_confirming_history_delete() {
+        if let Some(target) =
+            take_confirming_delete(&mut self.history_deletion, self.vocabulary_sync.in_flight)
+        {
             self.delete_history(target, window, cx);
         }
     }
@@ -540,13 +543,7 @@ impl Workspace {
     }
 
     fn take_confirming_history_delete(&mut self) -> Option<HistoryTarget> {
-        if matches!(self.history_deletion, Some(HistoryDeletion::Confirming(_)))
-            && let Some(HistoryDeletion::Confirming(target)) = self.history_deletion.take()
-        {
-            Some(*target)
-        } else {
-            None
-        }
+        take_confirming_delete(&mut self.history_deletion, false)
     }
 
     fn delete_history(
@@ -611,9 +608,7 @@ impl Workspace {
                 }
             }
         }
-        if self.is_active_history(folder) {
-            self.save_vocabulary(cx);
-        }
+        self.save_vocabulary(cx);
         cx.notify();
     }
 
@@ -778,9 +773,9 @@ impl Workspace {
         }
         if active {
             self.restore_history_media(resume_at, cx);
-            if self.history_rename.is_none() {
-                self.save_vocabulary(cx);
-            }
+        }
+        if self.history_rename.is_none() {
+            self.save_vocabulary(cx);
         }
         cx.notify();
     }
@@ -1008,6 +1003,22 @@ fn merge_history(history: &mut Vec<Entry>, entries: Vec<Entry>) {
             .then_with(|| left.folder.cmp(&right.folder))
     });
     history.dedup_by(|left, right| left.folder == right.folder);
+}
+
+fn take_confirming_delete<T>(
+    slot: &mut Option<HistoryDeletion<T>>,
+    vocabulary_sync_in_flight: bool,
+) -> Option<T> {
+    if vocabulary_sync_in_flight {
+        return None;
+    }
+    if matches!(slot, Some(HistoryDeletion::Confirming(_)))
+        && let Some(HistoryDeletion::Confirming(target)) = slot.take()
+    {
+        Some(*target)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1544,5 +1555,16 @@ mod tests {
         }))?;
         assert!(legacy.hints.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn accept_history_delete_preserves_confirming_state_while_vocabulary_sync_in_flight() {
+        let mut slot = Some(HistoryDeletion::Confirming(Box::new("target-a")));
+
+        assert_eq!(take_confirming_delete(&mut slot, true), None);
+        assert!(matches!(slot, Some(HistoryDeletion::Confirming(_))));
+
+        assert_eq!(take_confirming_delete(&mut slot, false), Some("target-a"));
+        assert!(slot.is_none());
     }
 }

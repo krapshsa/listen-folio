@@ -333,8 +333,8 @@ struct HistoryRename {
     state: RenameState,
 }
 
-enum HistoryDeletion {
-    Confirming(Box<HistoryTarget>),
+enum HistoryDeletion<T = HistoryTarget> {
+    Confirming(Box<T>),
     Deleting(PathBuf),
 }
 
@@ -2278,7 +2278,6 @@ impl Workspace {
                         self.transcript = Some(Arc::clone(&document));
                         self.editing_word = None;
                         self.apply_vocabulary_after_merge(stored.span, stored.saved_vocabulary);
-                        self.save_vocabulary(cx);
                         self.update_exported_subtitle(document, cx);
                     }
                     Err(error) => {
@@ -2286,6 +2285,7 @@ impl Workspace {
                         self.error = Some(Text::EditSaveFailed);
                     }
                 }
+                self.save_vocabulary(cx);
             }
             Message::Exported(result) => {
                 self.exporting = false;

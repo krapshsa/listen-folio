@@ -133,6 +133,23 @@ struct SyncOutcome {
     removed: Option<(usize, usize)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VocabularySyncGate {
+    in_flight: bool,
+    saving_document: bool,
+    renaming_history: bool,
+    deleting_history: bool,
+}
+
+impl VocabularySyncGate {
+    fn allows_io(self) -> bool {
+        !self.in_flight
+            && !self.saving_document
+            && !self.renaming_history
+            && !self.deleting_history
+    }
+}
+
 impl Workspace {
     pub(super) fn dictionary_word(&self, row: usize, column: usize) -> Option<&str> {
         let text = &self.transcript.as_ref()?.word_at(row, column)?.text;
@@ -214,8 +231,17 @@ impl Workspace {
         self.update_vocabulary(saved, StorageError::Load, None);
     }
 
+    fn vocabulary_sync_gate(&self) -> VocabularySyncGate {
+        VocabularySyncGate {
+            in_flight: self.vocabulary_sync.in_flight,
+            saving_document: self.saving_document,
+            renaming_history: self.history_rename.is_some(),
+            deleting_history: self.history_deletion.is_some(),
+        }
+    }
+
     pub(super) fn load_vocabulary(&mut self, cx: &mut Context<Self>) {
-        if self.vocabulary_sync.in_flight {
+        if !self.vocabulary_sync_gate().allows_io() {
             return;
         }
         let Some(entry) = self.active_entry.clone() else {
@@ -304,11 +330,7 @@ impl Workspace {
     }
 
     fn next_vocabulary_sync(&mut self) -> Option<SyncRequest> {
-        if self.vocabulary_sync.in_flight
-            || self.saving_document
-            || self.history_rename.is_some()
-            || self.history_deletion.is_some()
-        {
+        if self.saving_document || !self.vocabulary_sync_gate().allows_io() {
             return None;
         }
         let entry = self.active_entry.clone()?;
@@ -489,7 +511,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        Lookup, SyncState, WordSpan, adjust_lookups_after_merge, remap_position_after_merge,
+        Lookup, SyncState, VocabularySyncGate, WordSpan, adjust_lookups_after_merge,
+        remap_position_after_merge,
     };
 
     #[test]
@@ -591,5 +614,20 @@ mod tests {
             remap_position_after_merge((0, 2), WordSpan::single(0, 2)),
             Some((0, 2))
         );
+    }
+
+    #[test]
+    fn vocabulary_sync_gate_blocks_all_concurrent_mutations() {
+        let idle = VocabularySyncGate {
+            in_flight: false,
+            saving_document: false,
+            renaming_history: false,
+            deleting_history: false,
+        };
+        assert!(idle.allows_io());
+        assert!(!VocabularySyncGate { in_flight: true, ..idle }.allows_io());
+        assert!(!VocabularySyncGate { saving_document: true, ..idle }.allows_io());
+        assert!(!VocabularySyncGate { renaming_history: true, ..idle }.allows_io());
+        assert!(!VocabularySyncGate { deleting_history: true, ..idle }.allows_io());
     }
 }
