@@ -2734,6 +2734,7 @@ dependencies = [
  "async_zip",
  "embed-resource",
  "ferrous-opencc",
+ "flate2",
  "futures-lite 2.6.1",
  "gpui",
  "icu_normalizer",

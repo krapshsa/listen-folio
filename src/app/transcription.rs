@@ -49,16 +49,28 @@ impl TranscriptionRequest {
         let mut hints = self.audio.hints.clone();
         self.enrich_hints_with_video_ocr(&mut hints, transcript.duration);
 
+        let is_english = transcript::is_likely_english(&transcript);
+        let ngram = if is_english && !self.control.cancelled() {
+            crate::model::ensure_english_ngram()
+        } else {
+            None
+        };
+
         if self.model_kind.is_whisper()
             && !self.control.cancelled()
             && let Some(paths) = &self.parakeet_audit
-            && transcript::is_likely_english(&transcript)
+            && is_english
         {
             let _ = sender.try_send(Message::AuditStarted);
             log::info!(target: "轉錄", "偵測為英文內容，啟動 Parakeet 聲學複檢。");
             match parakeet::transcribe(paths, &self.audio.path, &self.control, || {}) {
                 Ok(secondary) if !self.control.cancelled() => {
-                    let report = transcript::fuse_secondary(&mut transcript, &secondary, &hints);
+                    let report = transcript::fuse_secondary(
+                        &mut transcript,
+                        &secondary,
+                        &hints,
+                        ngram.as_ref(),
+                    );
                     if !report.auto_resolved.is_empty() || report.alternatives_marked > 0 {
                         log::info!(
                             target: "轉錄",
@@ -72,6 +84,23 @@ impl TranscriptionRequest {
                 Err(error) => {
                     log::warn!(target: "轉錄", "Parakeet 英文複檢失敗，保留 Whisper 主稿：{error:#}");
                 }
+            }
+        }
+
+        if let Some(scorer) = &ngram {
+            let ngram_changes = transcript::ngram::refine_minimal_pairs(&mut transcript, &hints, scorer);
+            if !ngram_changes.is_empty() {
+                let preview: Vec<String> = ngram_changes
+                    .iter()
+                    .take(5)
+                    .map(|change| format!("{} -> {}", change.original, change.replacement))
+                    .collect();
+                log::info!(
+                    target: "N-gram",
+                    "已依英文 3-gram 語境修正 {} 處混淆音單字（{}）。",
+                    ngram_changes.len(),
+                    preview.join("、")
+                );
             }
         }
 

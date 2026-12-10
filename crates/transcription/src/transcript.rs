@@ -15,12 +15,14 @@ use whisper_rs::{
 
 mod fusion;
 mod hints;
+pub mod ngram;
 mod paragraphs;
 mod refine;
 mod timing;
 mod vad;
 pub use fusion::{FusionChange, FusionReport, fuse_secondary, is_likely_english};
 pub use hints::{MediaMetadata, TranscriptionHints};
+pub use ngram::NgramScorer;
 pub use paragraphs::needs_joining_space;
 pub use refine::{RefineChange, RefineReport, refine};
 use timing::{DtwToken, TimedToken, boundary_time, dtw_intervals};

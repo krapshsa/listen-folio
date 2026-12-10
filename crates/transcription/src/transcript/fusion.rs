@@ -1,5 +1,10 @@
 use super::{
     Segment, Transcript, TranscriptionHints, Word, WordAlternative, needs_joining_space,
+    ngram::{
+        CollocationQuery, MIN_COLLOCATION_LOG10_GAIN, MIN_COLLOCATION_TOTAL_DELTA, NgramScorer,
+        match_word_casing, ngram_token, sentence_context_tokens, split_word_affixes,
+    },
+    refine::{levenshtein, normalized_similarity, phonetic_code},
 };
 use std::{collections::HashSet, time::Duration};
 
@@ -14,6 +19,10 @@ const MAX_TIMING_OVERLAP_MS: u64 = 150;
 const MAX_ALTERNATIVE_PRIMARY_WORDS: usize = 4;
 const MAX_ALTERNATIVE_SECONDARY_WORDS: usize = 5;
 const ALIGNMENT_WINDOW_SECS: f64 = 35.0;
+const MAX_NGRAM_TIEBREAK_WORDS: usize = 2;
+const MIN_DUAL_NGRAM_LOG10_MARGIN: f32 = 1.2;
+const MAX_NEAR_PHONETIC_PRIMARY_CONF: f32 = 0.90;
+const MAX_EXACT_HOMOPHONE_PRIMARY_CONF: f32 = 0.98;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FusionChange {
@@ -97,6 +106,7 @@ pub fn fuse_secondary(
     primary: &mut Transcript,
     secondary: &Transcript,
     hints: &TranscriptionHints,
+    ngram: Option<&NgramScorer>,
 ) -> FusionReport {
     let mut report = FusionReport::default();
     let flat_primary = flatten_primary(primary);
@@ -166,6 +176,18 @@ pub fn fuse_secondary(
 
         // Skip pure filler/stutter substitutions (e.g. "it" vs "uh, it").
         if is_pure_filler_diff(p_slice, s_slice) {
+            continue;
+        }
+
+        if let Some(scorer) = ngram
+            && let Some(action) = maybe_resolve_with_ngram(
+                &primary.segments[first_seg],
+                p_slice,
+                s_slice,
+                scorer,
+            )
+        {
+            actions.push(action);
             continue;
         }
 
@@ -682,6 +704,170 @@ fn matches_hint(text: &str, hint_terms: &HashSet<String>) -> bool {
     !words.is_empty() && words.iter().all(|w| hint_terms.contains(w))
 }
 
+struct NgramPairTokens {
+    primary: Vec<String>,
+    secondary: Vec<String>,
+}
+
+fn extract_ngram_pair_tokens(
+    segment: &Segment,
+    p_slice: &[FlatWord],
+    s_slice: &[SecWord],
+) -> Option<NgramPairTokens> {
+    if p_slice.len() != s_slice.len()
+        || p_slice.is_empty()
+        || p_slice.len() > MAX_NGRAM_TIEBREAK_WORDS
+    {
+        return None;
+    }
+
+    let mut primary = Vec::with_capacity(p_slice.len());
+    let mut secondary = Vec::with_capacity(s_slice.len());
+    let mut all_exact_homophones = true;
+    let mut min_primary_conf = 1.0f32;
+
+    for (pw, sw) in p_slice.iter().zip(s_slice) {
+        let p_tok = ngram_token(&pw.word.text);
+        let s_tok = ngram_token(&sw.word.text);
+        if p_tok.is_empty()
+            || s_tok.is_empty()
+            || is_mid_sentence_capitalized(segment, pw.col, &pw.word.text)
+            || is_mid_sentence_capitalized(segment, pw.col, &sw.word.text)
+        {
+            return None;
+        }
+        if p_tok != s_tok {
+            if phonetic_relation(&p_tok, &s_tok)? != PhoneticRelation::Exact {
+                all_exact_homophones = false;
+            }
+            if let Some(conf) = pw.word.confidence {
+                min_primary_conf = min_primary_conf.min(conf);
+            }
+        }
+        primary.push(p_tok);
+        secondary.push(s_tok);
+    }
+
+    let max_conf = if all_exact_homophones {
+        MAX_EXACT_HOMOPHONE_PRIMARY_CONF
+    } else {
+        MAX_NEAR_PHONETIC_PRIMARY_CONF
+    };
+    (min_primary_conf < max_conf).then_some(NgramPairTokens { primary, secondary })
+}
+
+fn maybe_resolve_with_ngram(
+    segment: &Segment,
+    p_slice: &[FlatWord],
+    s_slice: &[SecWord],
+    scorer: &NgramScorer,
+) -> Option<EditAction> {
+    let tokens = extract_ngram_pair_tokens(segment, p_slice, s_slice)?;
+    let start_col = p_slice[0].col;
+    let end_col = p_slice[p_slice.len() - 1].col;
+    let (left_owned, right_owned) = sentence_context_tokens(&segment.words, start_col, end_col + 1);
+    let left: Vec<&str> = left_owned.iter().map(String::as_str).collect();
+    let right: Vec<&str> = right_owned.iter().map(String::as_str).collect();
+    let p_refs: Vec<&str> = tokens.primary.iter().map(String::as_str).collect();
+    let s_refs: Vec<&str> = tokens.secondary.iter().map(String::as_str).collect();
+
+    let p_score = scorer.score_candidate(&left, &p_refs, &right);
+    let s_score = scorer.score_candidate(&left, &s_refs, &right);
+    if !p_score.all_in_vocab || !s_score.all_in_vocab || s_score.context_hits == 0 {
+        return None;
+    }
+
+    let delta = s_score.log10_prob - p_score.log10_prob;
+    let colloc_gain = if p_refs.len() == 1 {
+        scorer.content_collocation_gain(CollocationQuery {
+            left: left.last().copied(),
+            orig: p_refs[0],
+            cand: s_refs[0],
+            right: right.first().copied(),
+        })
+    } else {
+        0.0
+    };
+    let passes = delta >= MIN_DUAL_NGRAM_LOG10_MARGIN
+        || (colloc_gain >= MIN_COLLOCATION_LOG10_GAIN && delta >= MIN_COLLOCATION_TOTAL_DELTA);
+    if !passes {
+        return None;
+    }
+
+    let replacement = build_ngram_replacement_words(p_slice, &tokens.secondary);
+    let original = join_words(p_slice.iter().map(|item| &item.word));
+    let replacement_text = join_words(replacement.iter());
+    Some(EditAction::ReplaceSpan {
+        seg: p_slice[0].seg,
+        start_col,
+        end_col,
+        replacement,
+        change: FusionChange {
+            original,
+            replacement: replacement_text,
+            reason: "dual-ngram",
+        },
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhoneticRelation {
+    Exact,
+    Close,
+}
+
+fn phonetic_relation(a: &str, b: &str) -> Option<PhoneticRelation> {
+    let code_a = phonetic_code(a);
+    let code_b = phonetic_code(b);
+    if code_a.is_empty() || code_b.is_empty() {
+        return None;
+    }
+    if code_a == code_b {
+        return Some(PhoneticRelation::Exact);
+    }
+    if code_a.len() >= 3
+        && code_b.len() >= 3
+        && levenshtein(&code_a, &code_b) <= 1
+        && normalized_similarity(a, b) >= 0.65
+    {
+        return Some(PhoneticRelation::Close);
+    }
+    None
+}
+
+fn is_mid_sentence_capitalized(segment: &Segment, col: usize, text: &str) -> bool {
+    let (_, core, _) = split_word_affixes(text);
+    if !core.chars().next().is_some_and(char::is_uppercase) {
+        return false;
+    }
+    let lower = core.to_ascii_lowercase();
+    if matches!(lower.as_str(), "i" | "i'm" | "i'll" | "i've" | "i'd") {
+        return false;
+    }
+    if col == 0 || text.starts_with(['-', '—', '–']) {
+        return false;
+    }
+    let prev = segment.words[col - 1]
+        .text
+        .trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+    !prev.ends_with(['.', '?', '!'])
+}
+
+fn build_ngram_replacement_words(p_slice: &[FlatWord], s_tokens: &[String]) -> Vec<Word> {
+    p_slice
+        .iter()
+        .zip(s_tokens)
+        .map(|(pw, s_tok)| {
+            let (prefix, core, suffix) = split_word_affixes(&pw.word.text);
+            let styled = match_word_casing(core, s_tok);
+            let mut word = pw.word.clone();
+            word.text = format!("{prefix}{styled}{suffix}");
+            word.alternative = None;
+            word
+        })
+        .collect()
+}
+
 fn build_replacement_words(p_slice: &[FlatWord], s_slice: &[SecWord]) -> Vec<Word> {
     let first_space = p_slice[0].word.space_before;
     let span_start = p_slice[0].word.start;
@@ -918,7 +1104,7 @@ mod tests {
             mk_word("under", 2500, 2800, Some(1.0)),
             mk_word("sixteens", 2800, 3100, Some(1.0)),
         ]);
-        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default(), None);
         assert!(report.auto_resolved.is_empty());
         assert_eq!(report.alternatives_marked, 0);
     }
@@ -937,7 +1123,7 @@ mod tests {
             mk_word("formed", 83950, 84500, Some(1.0)),
             mk_word("out", 84500, 84800, Some(1.0)),
         ]);
-        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default(), None);
         assert_eq!(report.alternatives_marked, 1);
         let words = &primary.segments[0].words;
         assert!(words[1].needs_review());
@@ -983,7 +1169,7 @@ mod tests {
             mk_word("to", 75800, 76000, Some(1.0)),
             mk_word("refine", 76200, 76700, Some(1.0)),
         ]);
-        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default(), None);
         assert_eq!(report.auto_resolved.len(), 1);
         assert_eq!(report.auto_resolved[0].replacement, "train, you want to");
         let text = join_words(primary.segments[0].words.iter());
@@ -1010,7 +1196,7 @@ mod tests {
             terms: vec!["Bowen Yang".into(), "Jensen Huang".into()],
             phrases: vec![],
         };
-        let report = fuse_secondary(&mut primary, &secondary, &hints);
+        let report = fuse_secondary(&mut primary, &secondary, &hints, None);
         assert_eq!(report.auto_resolved.len(), 1);
         assert_eq!(report.alternatives_marked, 0);
         let text = join_words(primary.segments[0].words.iter());
@@ -1042,7 +1228,7 @@ mod tests {
             mk_word("It", 54620, 54700, Some(0.99)),
             mk_word("was.", 54700, 54780, Some(0.60)),
         ]);
-        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default());
+        let report = fuse_secondary(&mut primary, &secondary, &TranscriptionHints::default(), None);
         assert_eq!(report.auto_resolved.len(), 1);
         assert_eq!(report.auto_resolved[0].replacement, "Viking accident.");
         let words = &primary.segments[0].words;
@@ -1056,5 +1242,106 @@ mod tests {
         }
         // Low-confidence recovered word remains marked for user review.
         assert!(words[7].needs_review());
+    }
+
+    #[test]
+    fn resolves_phonetic_disagreement_with_ngram_context_and_protects_opposite_context() {
+        let mini_arpa = r#"
+\data\
+ngram 1=9
+ngram 2=4
+ngram 3=2
+
+\1-grams:
+-99	<s>	-0.5
+-1.1	</s>
+-1.6	a	-0.4
+-4.2	accident	-0.1
+-5.3	biking	-0.3
+-3.0	fought	-0.2
+-3.0	like	-0.2
+-5.8	viking	-0.15
+-2.0	was	-0.25
+
+\2-grams:
+-1.2	was a	-0.1
+-2.75	biking accident
+-1.5	like a	-0.2
+-4.5	a viking
+
+\3-grams:
+-2.1	like a viking
+-2.0	was a biking
+
+\end\
+"#;
+        let dir = std::env::temp_dir().join("listenfolio-fusion-ngram-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let index = dir.join("fusion-3gram.bin");
+        crate::transcript::ngram::compile_arpa(std::io::Cursor::new(mini_arpa.as_bytes()), &index)
+            .unwrap();
+        let scorer = NgramScorer::open(&index).unwrap();
+
+        let mut primary = mk_transcript(vec![
+            mk_word("was", 0, 200, Some(1.0)),
+            mk_word("a", 200, 300, Some(1.0)),
+            mk_word("viking", 300, 700, Some(0.77)),
+            mk_word("accident.", 700, 1200, Some(0.95)),
+        ]);
+        let secondary = mk_transcript(vec![
+            mk_word("was", 0, 200, Some(1.0)),
+            mk_word("a", 200, 300, Some(1.0)),
+            mk_word("biking", 300, 700, Some(0.94)),
+            mk_word("accident.", 700, 1200, Some(0.95)),
+        ]);
+        let report = fuse_secondary(
+            &mut primary,
+            &secondary,
+            &TranscriptionHints::default(),
+            Some(&scorer),
+        );
+        assert_eq!(report.auto_resolved.len(), 1);
+        assert_eq!(report.auto_resolved[0].reason, "dual-ngram");
+        assert_eq!(join_words(primary.segments[0].words.iter()), "was a biking accident.");
+
+        // Opposite context (`like a viking`) must NOT be overwritten to `biking`.
+        let mut viking_ctx = mk_transcript(vec![
+            mk_word("fought", 0, 300, Some(1.0)),
+            mk_word("like", 300, 500, Some(1.0)),
+            mk_word("a", 500, 600, Some(1.0)),
+            mk_word("viking.", 600, 1000, Some(0.77)),
+        ]);
+        let wrong_secondary = mk_transcript(vec![
+            mk_word("fought", 0, 300, Some(1.0)),
+            mk_word("like", 300, 500, Some(1.0)),
+            mk_word("a", 500, 600, Some(1.0)),
+            mk_word("biking.", 600, 1000, Some(0.90)),
+        ]);
+        let report2 = fuse_secondary(
+            &mut viking_ctx,
+            &wrong_secondary,
+            &TranscriptionHints::default(),
+            Some(&scorer),
+        );
+        assert!(report2.auto_resolved.is_empty());
+        assert_eq!(join_words(viking_ctx.segments[0].words.iter()), "fought like a viking.");
+
+        // Single-engine minimal-pair refinement also fixes `viking accident.` -> `biking accident.`
+        let mut solo = mk_transcript(vec![
+            mk_word("was", 0, 200, Some(1.0)),
+            mk_word("a", 200, 300, Some(1.0)),
+            mk_word("viking", 300, 700, Some(0.77)),
+            mk_word("accident.", 700, 1200, Some(0.95)),
+        ]);
+        let changes = crate::transcript::ngram::refine_minimal_pairs(
+            &mut solo,
+            &TranscriptionHints::default(),
+            &scorer,
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].replacement, "biking");
+        assert_eq!(join_words(solo.segments[0].words.iter()), "was a biking accident.");
+
+        let _ = std::fs::remove_file(&index);
     }
 }
