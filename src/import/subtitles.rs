@@ -173,11 +173,16 @@ fn find_window(
     (start, end)
 }
 
+const MAX_ALIGNMENT_CELLS: usize = 100_000;
+
 fn align_cue_to_window(
     cue: &[CueWord],
     window: &[TimedWhisperWord],
 ) -> (Vec<Option<(u64, u64)>>, Option<usize>) {
-    if cue.is_empty() || window.is_empty() {
+    if cue.is_empty()
+        || window.is_empty()
+        || cue.len().saturating_mul(window.len()) > MAX_ALIGNMENT_CELLS
+    {
         return (vec![None; cue.len()], None);
     }
     let (scores, trace) = fill_alignment_tables(cue, window);
@@ -662,5 +667,28 @@ mod tests {
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].text, "「你好」世界");
         assert_eq!(cues[1].text, "x < 5 &lt; ok");
+    }
+
+    #[test]
+    fn oversized_cue_alignment_falls_back_without_large_dp_allocation() {
+        let cue: Vec<CueWord> = (0..1_000)
+            .map(|i| CueWord {
+                text: format!("w{i}"),
+                space_before: i > 0,
+                norm: format!("w{i}"),
+                weight: 1,
+            })
+            .collect();
+        let window: Vec<TimedWhisperWord> = (0..200)
+            .map(|i| TimedWhisperWord {
+                norm: format!("w{i}"),
+                start_ms: i as u64 * 100,
+                end_ms: i as u64 * 100 + 80,
+            })
+            .collect();
+        let (matched, last_idx) = align_cue_to_window(&cue, &window);
+        assert_eq!(matched.len(), 1_000);
+        assert!(matched.iter().all(Option::is_none));
+        assert!(last_idx.is_none());
     }
 }

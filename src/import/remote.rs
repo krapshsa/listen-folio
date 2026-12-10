@@ -404,6 +404,9 @@ fn parse_x_url(url: &Url) -> Option<Source> {
     })
 }
 
+const MAX_MP3_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SUBTITLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(super) fn download_mp3(
     url: &Url,
     control: &TranscriptionControl,
@@ -424,6 +427,9 @@ pub(super) fn download_mp3(
         .header("Content-Length")
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&bytes| bytes > 0);
+    if let Some(expected) = total {
+        ensure!(expected <= MAX_MP3_DOWNLOAD_BYTES, "MP3 檔案超出下載大小上限");
+    }
     on_stage(Preparation::Downloading {
         downloaded: 0,
         total,
@@ -439,9 +445,13 @@ pub(super) fn download_mp3(
         if bytes == 0 {
             break;
         }
+        downloaded = downloaded.saturating_add(bytes as u64);
+        ensure!(
+            downloaded <= MAX_MP3_DOWNLOAD_BYTES,
+            "MP3 檔案超出下載大小上限"
+        );
         file.write_all(&buffer[..bytes])
             .context("無法寫入 MP3 暫存檔")?;
-        downloaded = downloaded.saturating_add(bytes as u64);
         if last_report.elapsed() >= Duration::from_millis(120) {
             last_report = Instant::now();
             on_stage(Preparation::Downloading { downloaded, total });
@@ -449,6 +459,9 @@ pub(super) fn download_mp3(
     }
     on_stage(Preparation::Downloading { downloaded, total });
     ensure!(downloaded > 0, "MP3 網址回傳空檔案");
+    if let Some(expected) = total {
+        ensure!(downloaded == expected, "MP3 下載不完整");
+    }
     Ok(Audio {
         path,
         video: None,
@@ -698,13 +711,17 @@ fn load_downloaded_subtitles(
         log::warn!(target: "匯入", "未下載到語系 {lang} 的來源字幕，將直接使用 Whisper 辨識。");
         return None;
     };
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            log::warn!(target: "匯入", "無法讀取來源字幕檔：{error}");
-            return None;
-        }
-    };
+    let mut bytes = Vec::new();
+    let read_result = File::open(&path)
+        .and_then(|file| file.take(MAX_SUBTITLE_FILE_BYTES + 1).read_to_end(&mut bytes));
+    if let Err(error) = read_result {
+        log::warn!(target: "匯入", "無法讀取來源字幕檔：{error}");
+        return None;
+    }
+    if bytes.len() as u64 > MAX_SUBTITLE_FILE_BYTES {
+        log::warn!(target: "匯入", "來源字幕檔超出大小上限，將直接使用 Whisper 辨識。");
+        return None;
+    }
     let content = String::from_utf8_lossy(&bytes);
     let cues = parse_subtitles(&content);
     if cues.is_empty() {

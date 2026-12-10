@@ -463,8 +463,9 @@ fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<ureq::Resp
 fn validate_content_range(header: Option<&str>, expected_offset: u64) -> Result<()> {
     let expected_prefix = format!("bytes {expected_offset}-");
     let valid = header.is_some_and(|value| {
-        value.len() >= expected_prefix.len()
-            && value[..expected_prefix.len()].eq_ignore_ascii_case(&expected_prefix)
+        value
+            .get(..expected_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&expected_prefix))
     });
     ensure!(valid, "伺服器回傳的續傳區間不符預期");
     Ok(())
@@ -709,5 +710,14 @@ mod tests {
         assert!(error.to_string().contains("超出預期"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn validate_content_range_handles_non_ascii_headers_without_panicking() {
+        assert!(validate_content_range(Some("bytes 10-99/100"), 10).is_ok());
+        assert!(validate_content_range(Some("BYTES 10-99/100"), 10).is_ok());
+        assert!(validate_content_range(Some("中文標頭測試文字內容"), 10).is_err());
+        assert!(validate_content_range(Some("bytes 10中文"), 10).is_err());
+        assert!(validate_content_range(None, 10).is_err());
     }
 }
