@@ -1611,6 +1611,9 @@ impl Workspace {
     }
 
     fn start_transcription(&mut self, cx: &mut Context<Self>) {
+        if !self.can_import() {
+            return;
+        }
         let Some(source) = &self.source else {
             return;
         };

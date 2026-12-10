@@ -54,16 +54,26 @@ impl Render for Workspace {
         let root = div()
             .id("workspace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|view, _: &FocusNext, window, _| {
+            .on_action(cx.listener(|view, _: &FocusNext, window, cx| {
                 if view.is_confirming_history_delete() {
                     view.focus_next_history_delete_action(window);
+                } else if let Some(modal_focus) = view.active_modal_focus() {
+                    window.focus_next();
+                    if !modal_focus.contains_focused(window, cx) {
+                        window.focus(&modal_focus);
+                    }
                 } else {
                     window.focus_next();
                 }
             }))
-            .on_action(cx.listener(|view, _: &FocusPrevious, window, _| {
+            .on_action(cx.listener(|view, _: &FocusPrevious, window, cx| {
                 if view.is_confirming_history_delete() {
                     view.focus_previous_history_delete_action(window);
+                } else if let Some(modal_focus) = view.active_modal_focus() {
+                    window.focus_prev();
+                    if !modal_focus.contains_focused(window, cx) {
+                        window.focus(&modal_focus);
+                    }
                 } else {
                     window.focus_prev();
                 }
@@ -102,7 +112,13 @@ impl Render for Workspace {
                     } else if view.speed_menu_open {
                         view.close_speed_menu(window, cx);
                         cx.stop_propagation();
-                    } else if view.editing_word.is_none() && view.is_fullscreen_video() {
+                    } else if view.editing_word.is_some() {
+                        view.cancel_word_edit(window, cx);
+                        cx.stop_propagation();
+                    } else if view.history_rename.is_some() {
+                        view.cancel_history_rename(window, cx);
+                        cx.stop_propagation();
+                    } else if view.is_fullscreen_video() {
                         view.exit_fullscreen_video(window, cx);
                         cx.stop_propagation();
                     }
@@ -193,6 +209,16 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    fn active_modal_focus(&self) -> Option<FocusHandle> {
+        if let Some(modal) = &self.anki_export_modal {
+            return Some(modal.focus.clone());
+        }
+        if self.sidebar_status.active_tab().is_some() {
+            return Some(self.sidebar_status.panel_focus().clone());
+        }
+        None
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         div()

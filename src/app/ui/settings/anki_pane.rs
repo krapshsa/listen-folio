@@ -68,6 +68,7 @@ impl Workspace {
                                 .px_3()
                                 .text_size(px(12.))
                                 .on_click(cx.listener(|view, _, window, cx| {
+                                    view.commit_anki_deck_name(cx);
                                     view.close_settings(window, cx);
                                     view.open_anki_export_modal(
                                         Some(view.settings_button_focus.clone()),
@@ -87,12 +88,13 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .gap_5()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(260.))
                             .flex()
                             .flex_col()
                             .gap_5()

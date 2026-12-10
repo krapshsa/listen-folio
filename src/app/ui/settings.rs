@@ -128,7 +128,7 @@ impl Workspace {
                     .child(self.settings_nav(active_tab, palette, cx))
                     .child(
                         div()
-                            .id("settings-content")
+                            .id(("settings-content", active_tab as usize))
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()

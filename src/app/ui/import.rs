@@ -70,6 +70,17 @@ impl Workspace {
                         .when(self.transcribing.is_none() && self.url_preview.is_none(), |page| {
                             page.child(self.url_bar(cx))
                         })
+                        .when(self.url_preview.is_some(), |page| {
+                            page.when_some(self.url_error, |page, error| {
+                                page.child(
+                                    div()
+                                        .mt_3()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(self.palette().danger))
+                                        .child(self.locale.text(error)),
+                                )
+                            })
+                        })
                         .when_some(self.error, |page, error| {
                             page.child(self.import_error_banner(error, cx))
                         }),
@@ -1136,6 +1147,11 @@ impl Workspace {
                         && (self.error.is_some() || self.stopped)
                         && (self.audio.is_none() || self.effective_selected_model().is_some()),
                     |row| {
+                        let retry_enabled = can_retry_transcription(
+                            self.can_import(),
+                            self.audio.is_some(),
+                            &self.gpu,
+                        );
                         row.child(
                             button(
                                 palette,
@@ -1143,7 +1159,17 @@ impl Workspace {
                                 self.locale.text(Text::RetryTranscription),
                                 true,
                             )
-                            .on_click(cx.listener(|view, _, _, cx| view.start_transcription(cx))),
+                            .border_2()
+                            .border_color(transparent_black())
+                            .tab_index(0)
+                            .tab_stop(retry_enabled)
+                            .focus(move |style| style.border_color(rgb(palette.muted)))
+                            .when(!retry_enabled, |btn| btn.opacity(0.5).cursor_default())
+                            .when(retry_enabled, |btn| {
+                                btn.on_click(cx.listener(|view, _, _, cx| {
+                                    view.start_transcription(cx);
+                                }))
+                            }),
                         )
                     },
                 ),
@@ -1584,11 +1610,15 @@ fn transcription_processor_status(
     }
 }
 
+fn can_retry_transcription(can_import: bool, has_audio: bool, gpu: &GpuState) -> bool {
+    can_import && !(has_audio && matches!(gpu, GpuState::Checking))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ActiveProcessor, GpuAttentionNotice, GpuFailure, GpuNotice, GpuState, Locale, Tone,
-        resolve_gpu_notice, transcription_processor_status,
+        can_retry_transcription, resolve_gpu_notice, transcription_processor_status,
     };
 
     #[test]
@@ -1632,5 +1662,13 @@ mod tests {
         );
         assert_eq!(cpu_label.as_ref(), "Using CPU");
         assert!(matches!(tone, Tone::Neutral));
+    }
+
+    #[test]
+    fn retry_transcription_requires_can_import_and_settled_gpu() {
+        assert!(!can_retry_transcription(false, false, &GpuState::Unavailable));
+        assert!(!can_retry_transcription(true, true, &GpuState::Checking));
+        assert!(can_retry_transcription(true, false, &GpuState::Checking));
+        assert!(can_retry_transcription(true, true, &GpuState::Unavailable));
     }
 }

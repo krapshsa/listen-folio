@@ -152,6 +152,7 @@ impl Workspace {
             || self.history_rename.is_some()
             || self.history_deletion.is_some()
             || self.anki_export_modal.is_some()
+            || self.terminal
         {
             return None;
         }
