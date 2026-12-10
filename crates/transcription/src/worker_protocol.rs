@@ -34,9 +34,17 @@ pub struct ProbeResponse {
 
 impl ProbeResponse {
     pub fn parse(output: &str) -> Option<Self> {
-        let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
-        let version = lines.next()?.to_owned();
-        let device_name = lines.next().map(str::to_owned);
+        let lines: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("listenfolio-vulkan/"))
+            .unwrap_or(0);
+        let version = (*lines.get(start)?).to_owned();
+        let device_name = lines.get(start + 1).map(|&line| line.to_owned());
         Some(Self {
             version,
             device_name,
@@ -154,6 +162,13 @@ mod tests {
             })
         );
         assert_eq!(ProbeResponse::parse("   \n"), None);
+        assert_eq!(
+            ProbeResponse::parse("vkLayer: warning\nlistenfolio-vulkan/2\nRTX 4090\n"),
+            Some(ProbeResponse {
+                version: WORKER_VERSION.into(),
+                device_name: Some("RTX 4090".into()),
+            })
+        );
     }
 
     #[test]

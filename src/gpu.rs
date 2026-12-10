@@ -88,9 +88,7 @@ pub fn probe(worker: &Worker) -> Result<ProbedGpu> {
     .context("Vulkan 初始化逾時")?;
     check_exit(status, &logs)?;
     output.rewind()?;
-    let mut raw = String::new();
-    output.take(512).read_to_string(&mut raw)?;
-    let response = ProbeResponse::parse(&raw).context("Vulkan 加速程式回應格式無效")?;
+    let response = parse_probe_stdout(output).context("Vulkan 加速程式回應格式無效")?;
     ensure!(response.version == WORKER_VERSION, "Vulkan 加速程式版本不相容");
     if let Some(device) = &response.device_name {
         log::info!(target: "Vulkan", "GPU 初始化成功（{} · {device}）。", response.version);
@@ -148,7 +146,7 @@ pub fn transcribe(
         .stderr(logs.writer()?)
         .spawn()
         .context("無法啟動 Vulkan 轉錄")?;
-    let _job = crate::child_process::bind_child_to_parent(&mut child)?;
+    let job_handle = crate::child_process::bind_child_to_parent(&mut child)?;
     let stdout = child.stdout.take().context("無法取得 Vulkan 轉錄輸出")?;
     let status = thread::scope(|scope| {
         scope.spawn(move || {
@@ -159,11 +157,51 @@ pub fn transcribe(
                 }
             });
         });
-        wait(&mut child, || control.cancelled(), &mut logs)
+        let result = wait(&mut child, || control.cancelled(), &mut logs);
+        drop(job_handle);
+        result
     })?;
     check_exit(status, &logs)?;
     confirm_vulkan_backend(logs.reader()?)?;
     read_transcript(&result_file, control)
+}
+
+const MAX_PROBE_STDOUT_BYTES: u64 = 16 * 1024;
+const MAX_WORKER_LINE_BYTES: usize = 16 * 1024;
+
+fn parse_probe_stdout(reader: impl Read) -> Result<ProbeResponse> {
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_PROBE_STDOUT_BYTES)
+        .read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    ProbeResponse::parse(&text).context("Vulkan 加速程式回應格式無效")
+}
+
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let chunk_len = newline.map_or(available.len(), |idx| idx + 1);
+        let remaining_cap = cap.saturating_sub(buf.len());
+        if remaining_cap > 0 {
+            buf.extend_from_slice(&available[..chunk_len.min(remaining_cap)]);
+        }
+        reader.consume(chunk_len);
+        total += chunk_len;
+        if newline.is_some() {
+            return Ok(total);
+        }
+    }
 }
 
 fn drain_worker_stdout(
@@ -173,8 +211,7 @@ fn drain_worker_stdout(
 ) {
     let mut raw = Vec::new();
     loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
+        match read_capped_line(&mut reader, &mut raw, MAX_WORKER_LINE_BYTES) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&raw);
@@ -195,8 +232,7 @@ fn confirm_vulkan_backend(reader: impl Read) -> Result<()> {
     let mut used_vulkan = false;
     let mut failed_vulkan = false;
     loop {
-        raw.clear();
-        if reader.read_until(b'\n', &mut raw)? == 0 {
+        if read_capped_line(&mut reader, &mut raw, MAX_WORKER_LINE_BYTES)? == 0 {
             break;
         }
         let line = String::from_utf8_lossy(&raw);
@@ -292,5 +328,20 @@ mod tests {
 
         stderr_bytes.extend_from_slice(b"whisper: failed to initialize Vulkan\n");
         assert!(confirm_vulkan_backend(std::io::Cursor::new(stderr_bytes)).is_err());
+    }
+
+    #[test]
+    fn probe_stdout_survives_non_utf8_driver_noise_and_caps_line_reads() {
+        let probe_bytes = b"ICD noise \xff\xfe\nlistenfolio-vulkan/2\nAMD Radeon RX 7900\n";
+        let response = parse_probe_stdout(std::io::Cursor::new(probe_bytes)).unwrap();
+        assert_eq!(response.version, WORKER_VERSION);
+        assert_eq!(response.device_name.as_deref(), Some("AMD Radeon RX 7900"));
+
+        let huge_line = vec![b'x'; MAX_WORKER_LINE_BYTES * 3];
+        let mut reader = BufReader::new(std::io::Cursor::new(huge_line));
+        let mut buf = Vec::new();
+        let consumed = read_capped_line(&mut reader, &mut buf, MAX_WORKER_LINE_BYTES).unwrap();
+        assert_eq!(consumed, MAX_WORKER_LINE_BYTES * 3);
+        assert_eq!(buf.len(), MAX_WORKER_LINE_BYTES);
     }
 }
