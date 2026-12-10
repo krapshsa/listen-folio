@@ -85,6 +85,17 @@ impl Render for Workspace {
                     } else if view.anki_export_modal.is_some() {
                         view.close_anki_export_modal(window, cx);
                         cx.stop_propagation();
+                    } else if view.sidebar_status.active_tab().is_some() {
+                        view.close_settings(window, cx);
+                        cx.stop_propagation();
+                    } else if view.history_menu.is_some() {
+                        view.close_history_menu(window, cx);
+                        cx.stop_propagation();
+                    } else if view.export_menu_open {
+                        view.export_menu_open = false;
+                        window.focus(&view.export_button_focus);
+                        cx.stop_propagation();
+                        cx.notify();
                     } else if view.word_menu.is_some() || view.word_gesture.is_some() {
                         view.dismiss_word_radial(window, cx);
                         cx.stop_propagation();

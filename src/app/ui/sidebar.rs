@@ -139,8 +139,8 @@ impl SidebarStatus {
             open_tab: None,
             return_focus: None,
             dismissed_callouts: [false; callout::COUNT],
-            environment_focus: cx.focus_handle(),
-            acceleration_focus: cx.focus_handle(),
+            environment_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            acceleration_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             panel_focus: cx.focus_handle(),
         }
     }
@@ -312,7 +312,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(in crate::app::ui) fn close_settings(
+    pub(in crate::app) fn close_settings(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

@@ -737,6 +737,14 @@ impl Workspace {
             view.commit_anki_deck_name(cx);
         })
         .detach();
+        cx.subscribe_in(
+            &anki_deck_input,
+            window,
+            |view, _, _: &text_input::Cancelled, window, cx| {
+                view.close_settings(window, cx);
+            },
+        )
+        .detach();
         let video_size = load_video_size();
         Self {
             focus,
@@ -759,7 +767,7 @@ impl Workspace {
             app_update_generation: 0,
             auto_check_updates,
             auto_check_updates_save_failed: false,
-            settings_button_focus: cx.focus_handle(),
+            settings_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             url_input,
             preview_title_input,
             preview_request: 0,
@@ -779,7 +787,7 @@ impl Workspace {
             vocabulary_error: None,
             vocabulary_sync: vocabulary::SyncState::default(),
             vocabulary_selection: None,
-            vocabulary_toggle_focus: cx.focus_handle(),
+            vocabulary_toggle_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             anki_settings,
             anki_settings_save_failed: false,
             anki_deck_input,
@@ -805,8 +813,8 @@ impl Workspace {
             active_entry: None,
             history_menu: None,
             history_menu_focus: cx.focus_handle(),
-            history_navigation_focus: cx.focus_handle(),
-            document_title_focus: cx.focus_handle(),
+            history_navigation_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            document_title_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             history_rename: None,
             rename_input,
             history_deletion: None,
@@ -815,7 +823,7 @@ impl Workspace {
             storage_error: None,
             url_error: None,
             export_menu_open: false,
-            export_button_focus: cx.focus_handle(),
+            export_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             export_menu_focus: cx.focus_handle(),
             exporting: false,
             export_notice: None,

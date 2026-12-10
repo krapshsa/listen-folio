@@ -183,11 +183,13 @@ impl Workspace {
                         .cursor_default()
                         .text_size(px(12.))
                         .text_color(rgb(palette.danger))
+                        .tab_index(0)
                         .tab_stop(enabled)
                         .when(enabled, |btn| {
-                            btn.on_click(cx.listener(move |view, _, _, cx| {
-                                view.delete_model(kind, cx);
-                            }))
+                            btn.focus(move |style| style.border_1().border_color(rgb(palette.ink)))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.delete_model(kind, cx);
+                                }))
                         })
                         .when(!enabled, |btn| btn.opacity(0.5)),
                 )
