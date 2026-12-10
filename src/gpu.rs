@@ -153,35 +153,65 @@ pub fn transcribe(
     let status = thread::scope(|scope| {
         scope.spawn(move || {
             let mut ready = Some(on_ready);
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                match Event::parse(&line) {
-                    Some(Event::Ready) => {
-                        if let Some(ready) = ready.take() {
-                            ready();
-                        }
-                    }
-                    Some(Event::Progress(percent)) => control.set_progress(percent),
-                    None => log::info!(target: "Vulkan", "{line}"),
+            drain_worker_stdout(BufReader::new(stdout), control, || {
+                if let Some(ready) = ready.take() {
+                    ready();
                 }
-            }
+            });
         });
         wait(&mut child, || control.cancelled(), &mut logs)
     })?;
     check_exit(status, &logs)?;
-    let mut gpu_log = String::new();
-    logs.reader()?
-        .take(64 * 1024)
-        .read_to_string(&mut gpu_log)?;
+    confirm_vulkan_backend(logs.reader()?)?;
+    read_transcript(&result_file, control)
+}
+
+fn drain_worker_stdout(
+    mut reader: impl BufRead,
+    control: &TranscriptionControl,
+    mut on_ready: impl FnMut(),
+) {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&raw);
+                let line = text.trim_end_matches(['\r', '\n']);
+                match Event::parse(line) {
+                    Some(Event::Ready) => on_ready(),
+                    Some(Event::Progress(percent)) => control.set_progress(percent),
+                    None => log::info!(target: "Vulkan", "{line}"),
+                }
+            }
+        }
+    }
+}
+
+fn confirm_vulkan_backend(reader: impl Read) -> Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    let mut used_vulkan = false;
+    let mut failed_vulkan = false;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        if line.contains("using Vulkan") && line.contains("backend") {
+            used_vulkan = true;
+        }
+        if line.contains("failed to initialize Vulkan") {
+            failed_vulkan = true;
+        }
+    }
     ensure!(
-        gpu_log
-            .lines()
-            .any(|line| line.contains("using Vulkan") && line.contains("backend"))
-            && !gpu_log
-                .lines()
-                .any(|line| line.contains("failed to initialize Vulkan")),
+        used_vulkan && !failed_vulkan,
         "Whisper 未確認使用 Vulkan 後端"
     );
-    read_transcript(&result_file, control)
+    Ok(())
 }
 
 fn read_transcript(path: &Path, control: &TranscriptionControl) -> Result<Transcript> {
@@ -239,5 +269,28 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&transcript).unwrap()).unwrap();
         read_transcript(&path, &control).unwrap();
         assert_eq!(control.progress(), 100);
+    }
+
+    #[test]
+    fn worker_stdout_survives_non_utf8_and_stderr_confirms_vulkan_past_64kib() {
+        let mut stdout_bytes = Vec::new();
+        stdout_bytes.extend_from_slice(b"driver noise \xff\xfe bytes\n");
+        stdout_bytes.extend_from_slice(b"ready\n");
+        stdout_bytes.extend_from_slice(b"80\n");
+        let control = TranscriptionControl::default();
+        let mut saw_ready = false;
+        drain_worker_stdout(std::io::Cursor::new(stdout_bytes), &control, || {
+            saw_ready = true;
+        });
+        assert!(saw_ready);
+        assert_eq!(control.progress(), 80);
+
+        let mut stderr_bytes = "載入中繼資料與驅動日誌\n".repeat(2_500).into_bytes();
+        stderr_bytes.extend_from_slice(b"non-utf8 \xff\xfe line\n");
+        stderr_bytes.extend_from_slice(b"ggml_vulkan: using Vulkan0 backend\n");
+        assert!(confirm_vulkan_backend(std::io::Cursor::new(stderr_bytes.clone())).is_ok());
+
+        stderr_bytes.extend_from_slice(b"whisper: failed to initialize Vulkan\n");
+        assert!(confirm_vulkan_backend(std::io::Cursor::new(stderr_bytes)).is_err());
     }
 }
