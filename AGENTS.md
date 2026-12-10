@@ -1,8 +1,8 @@
 # ListenFolio
 
 - Use the project-local Rust Best Practices skill for Rust implementation and review.
-- After nontrivial production-code changes, read [Clean Code Guard](skills/clean-code-guard/SKILL.md) and apply its review checklist to the affected code. The copy in this repository comes from [amElnagdy/guard-skills](https://github.com/amElnagdy/guard-skills/tree/95a54f2e366aafa0c2fd5fb7ee7e9c18e6779bee/skills/clean-code-guard).
 - For desktop UI design and UX decisions about feature placement, navigation, or task flows, read [GPUI Kit Design Guides](skills/gpui-kit-design-guides/SKILL.md). Use the user's task, action scope, and frequency to decide which commands stay visible. Apply the design guidance through the project's existing GPUI components and palette. The unmodified guide is credited to [Longbridge GPUI Kit](https://github.com/longbridge/gpui-kit/tree/2092e1c24b8102203af92643f17c15a9798e2819/skills/gpui-kit-design-guides) under its included Apache license. The [design prose](https://gpui-kit.com/docs/design-guides) is also offered under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - Check GPUI calls against the version in `Cargo.lock`, including the Windows behavior of window controls and file dialogs.
 - Follow the [ListenFolio desktop design rules](DESIGN.md) for toolbar controls, icons, theme colors, and interaction states.
+- Use [verify-listenfolio](.agents/skills/verify-listenfolio/SKILL.md) for end-to-end Windows desktop verification, and [verify-vocab-merge-protocol](.agents/skills/verify-vocab-merge-protocol/SKILL.md) when modifying vocabulary sync or word-merge logic.
 - After completing changes, run `cargo build --release --locked -p listenfolio` and verify the Windows release executable before handing off. For this workspace's local Windows release, keep `target/release/listenfolio-vulkan.exe` beside `target/release/listenfolio.exe` so the bundled Vulkan worker is available next to the app.
