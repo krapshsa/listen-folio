@@ -705,7 +705,7 @@ fn stable_guid(created_at: Duration, row: usize, column: usize, word: &str) -> S
 fn sanitize_deck_segment(raw: &str) -> String {
     raw.replace("::", " - ")
         .replace(['\r', '\n', '\t'], " ")
-        .trim()
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == ':')
         .to_owned()
 }
 
@@ -733,6 +733,7 @@ pub(super) fn escape_html(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&#39;"),
+            '\u{001f}' => {}
             other => escaped.push(other),
         }
     }
@@ -914,8 +915,8 @@ fn build_css(settings: &AnkiSettings) -> String {
   font-size: 0.78em;
   color: #6b6b6b;
 }}
-.nightMode .card,
-.night_mode .card {{
+.card.nightMode,
+.card.night_mode {{
   color: #e9e9e9;
   background-color: #191919;
 }}
@@ -1030,8 +1031,23 @@ mod tests {
             settings.deck_for_transcript("A::B\nTalk"),
             "ListenFolio::A - B Talk"
         );
+        settings.deck_name = "English:".to_owned();
+        assert_eq!(
+            settings.deck_for_transcript(":Episode 1:"),
+            "English::Episode 1"
+        );
         settings.subdeck_per_transcript = false;
-        assert_eq!(settings.deck_for_transcript("Anything"), "ListenFolio");
+        assert_eq!(settings.deck_for_transcript("Anything"), "English");
+    }
+
+    #[test]
+    fn night_mode_css_uses_compound_card_selector_and_escape_strips_field_separator() {
+        let (_, _, css) = render_templates(&AnkiSettings::default());
+        assert!(css.contains(".card.nightMode"));
+        assert!(css.contains(".card.night_mode"));
+        assert!(!css.contains(".nightMode .card"));
+        assert!(!css.contains(".night_mode .card"));
+        assert_eq!(escape_html("a\x1fb<c>"), "ab&lt;c&gt;");
     }
 
     #[test]
@@ -1095,6 +1111,45 @@ mod tests {
         assert!(tags.contains("listenfolio"));
         assert!(flds.contains("lf-target"));
         assert!(flds.contains("lf-blank"));
+        assert_eq!(flds.split('\x1f').count(), 8);
+
+        let cloze_output = sandbox.path().join("cloze.apkg");
+        let cloze_settings = AnkiSettings {
+            preset: CardPreset::Cloze,
+            ..AnkiSettings::default()
+        };
+        apkg::write_apkg(&cloze_output, true, &cloze_settings, &cards)?;
+        let read_mid_and_models = |path: &Path| -> Result<(i64, serde_json::Value)> {
+            let bytes = fs::read(path)?;
+            let db_bytes = futures_lite::future::block_on(async {
+                let reader = async_zip::base::read::mem::ZipFileReader::new(bytes).await?;
+                let mut out = Vec::new();
+                for idx in 0..reader.file().entries().len() {
+                    if reader.file().entries()[idx].filename().as_str()? == "collection.anki2" {
+                        reader.reader_with_entry(idx).await?.read_to_end_checked(&mut out).await?;
+                    }
+                }
+                anyhow::Ok(out)
+            })?;
+            let tmp = sandbox.path().join(format!(
+                "check-{}.anki2",
+                path.file_stem().unwrap().to_string_lossy()
+            ));
+            fs::write(&tmp, &db_bytes)?;
+            let conn = rusqlite::Connection::open(&tmp)?;
+            let mid: i64 = conn.query_row("SELECT mid FROM notes LIMIT 1", [], |r| r.get(0))?;
+            let models: String = conn.query_row("SELECT models FROM col LIMIT 1", [], |r| r.get(0))?;
+            Ok((mid, serde_json::from_str(&models)?))
+        };
+        let (word_mid, word_models) = read_mid_and_models(&output)?;
+        let (cloze_mid, cloze_models) = read_mid_and_models(&cloze_output)?;
+        assert_ne!(word_mid, cloze_mid);
+        assert!(word_models.get(word_mid.to_string()).is_some());
+        assert!(cloze_models.get(cloze_mid.to_string()).is_some());
+        assert_ne!(
+            word_models[word_mid.to_string()]["name"],
+            cloze_models[cloze_mid.to_string()]["name"]
+        );
         Ok(())
     }
 }

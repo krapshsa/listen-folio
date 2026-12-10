@@ -1,4 +1,4 @@
-use super::{AnkiSettings, ExportCard, escape_html, render_templates};
+use super::{AnkiSettings, CardPreset, ExportCard, escape_html, render_templates};
 use anyhow::{Context, Result};
 use async_zip::{Compression, ZipEntryBuilder, base::write::ZipFileWriter};
 use rusqlite::{Connection, params};
@@ -11,8 +11,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MODEL_ID: i64 = 1_735_689_600_101;
-const MODEL_NAME: &str = "ListenFolio Vocabulary";
 const FIELD_NAMES: [&str; 8] = [
     "Word",
     "Headword",
@@ -58,9 +56,10 @@ fn build_sqlite_collection(
     create_schema(&conn)?;
 
     let (front, back, css) = render_templates(settings);
-    let models_json = build_models_json(now_secs, &front, &back, &css)?;
+    let (model_id, model_name) = derive_model_identity(settings, &front, &back, &css);
+    let models_json = build_models_json(now_secs, model_id, &model_name, &front, &back, &css)?;
     let decks_json = build_decks_json(now_secs, deck_ids)?;
-    let conf_json = build_conf_json()?;
+    let conf_json = build_conf_json(model_id)?;
     let dconf_json = build_dconf_json(now_secs)?;
 
     let tx = conn.transaction()?;
@@ -102,7 +101,7 @@ fn build_sqlite_collection(
             insert_note.execute(params![
                 note_id,
                 card.guid,
-                MODEL_ID,
+                model_id,
                 now_secs,
                 tags,
                 fields,
@@ -229,7 +228,36 @@ fn stable_deck_id(name: &str) -> i64 {
     1_000_000_000_000 + value as i64
 }
 
-fn build_models_json(now_secs: i64, front: &str, back: &str, css: &str) -> Result<String> {
+fn derive_model_identity(settings: &AnkiSettings, front: &str, back: &str, css: &str) -> (i64, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"listenfolio-model-v2:");
+    hasher.update(front.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(back.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(css.as_bytes());
+    let digest = hasher.finalize();
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&digest[..8]);
+    let value = u64::from_le_bytes(raw) % 899_999_999_999;
+    let id = 1_000_000_000_000 + value as i64;
+    let preset_label = match settings.preset {
+        CardPreset::WordFirst => "Word",
+        CardPreset::SentenceFirst => "Sentence",
+        CardPreset::Cloze => "Cloze",
+    };
+    let short = format!("{:02x}{:02x}", digest[0], digest[1]);
+    (id, format!("ListenFolio Vocabulary ({preset_label} {short})"))
+}
+
+fn build_models_json(
+    now_secs: i64,
+    model_id: i64,
+    model_name: &str,
+    front: &str,
+    back: &str,
+    css: &str,
+) -> Result<String> {
     let fields: Vec<Value> = FIELD_NAMES
         .iter()
         .enumerate()
@@ -247,8 +275,8 @@ fn build_models_json(now_secs: i64, front: &str, back: &str, css: &str) -> Resul
         .collect();
 
     let model = json!({
-        "id": MODEL_ID,
-        "name": MODEL_NAME,
+        "id": model_id,
+        "name": model_name,
         "type": 0,
         "mod": now_secs,
         "usn": -1,
@@ -273,7 +301,7 @@ fn build_models_json(now_secs: i64, front: &str, back: &str, css: &str) -> Resul
     });
 
     let mut map = Map::new();
-    map.insert(MODEL_ID.to_string(), model);
+    map.insert(model_id.to_string(), model);
     serde_json::to_string(&map).context("無法序列化 Anki 卡片模型")
 }
 
@@ -308,7 +336,7 @@ fn deck_entry(id: i64, name: &str, now_secs: i64) -> Value {
     })
 }
 
-fn build_conf_json() -> Result<String> {
+fn build_conf_json(model_id: i64) -> Result<String> {
     serde_json::to_string(&json!({
         "activeDecks": [1],
         "curDeck": 1,
@@ -317,7 +345,7 @@ fn build_conf_json() -> Result<String> {
         "timeLim": 0,
         "estTimes": true,
         "dueCounts": true,
-        "curModel": MODEL_ID.to_string(),
+        "curModel": model_id.to_string(),
         "nextPos": 1,
         "sortType": "noteFld",
         "sortBackwards": false,
