@@ -23,18 +23,17 @@ pub struct RefineReport {
 pub fn refine(transcript: &mut Transcript, hints: &TranscriptionHints) -> RefineReport {
     let mut report = RefineReport::default();
     let pool = CandidatePool::build(transcript, hints);
-    if pool.is_empty() {
-        return report;
+    if !pool.is_empty() {
+        for segment in &mut transcript.segments {
+            refine_phrase_anchors(segment, &pool, &mut report);
+            refine_multi_word_entities(segment, &pool, &mut report);
+            refine_single_and_split_entities(segment, &pool, &mut report);
+            refine_honorific_surnames(segment, &pool, &mut report);
+            refine_exact_casing(segment, &pool, &mut report);
+        }
     }
 
-    for segment in &mut transcript.segments {
-        refine_phrase_anchors(segment, &pool, &mut report);
-        refine_multi_word_entities(segment, &pool, &mut report);
-        refine_single_and_split_entities(segment, &pool, &mut report);
-        refine_honorific_surnames(segment, &pool, &mut report);
-        refine_exact_casing(segment, &pool, &mut report);
-    }
-
+    refine_repeated_phrases(transcript, &mut report);
     report
 }
 
@@ -698,6 +697,255 @@ fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut
             }
         }
     }
+}
+
+const MIN_REPEATED_PHRASE_COUNT: usize = 2;
+const MIN_PHRASE_ANCHOR_CONFIDENCE: f32 = 0.50;
+const MIN_PHRASE_TARGET_CONFIDENCE: f32 = 0.85;
+const MIN_REPAIR_ANCHOR_CONFIDENCE: f32 = 0.70;
+const MAX_REPAIR_TARGET_CONFIDENCE: f32 = 0.72;
+
+struct RepeatedPhraseTarget {
+    display: String,
+    norm: String,
+    phonetic: String,
+}
+
+struct RepeatedPhraseIndex {
+    by_anchor: HashMap<String, Vec<RepeatedPhraseTarget>>,
+    high_conf_pairs: HashSet<(String, String)>,
+}
+
+/// Repairs low-confidence second words of repeated in-document 2-word content
+/// phrases (e.g. `fuck brothers` repeated clearly earlier -> later fast-slurred
+/// `fuck birds.` / `fuck bars,` repaired to `fuck brothers.`).
+fn refine_repeated_phrases(transcript: &mut Transcript, report: &mut RefineReport) {
+    let index = collect_repeated_content_phrases(transcript);
+    if index.by_anchor.is_empty() {
+        return;
+    }
+
+    for segment in &mut transcript.segments {
+        for idx in 0..segment.words.len().saturating_sub(1) {
+            if let Some(change) = repair_repeated_phrase_at(segment, idx, &index) {
+                report.changes.push(change);
+            }
+        }
+    }
+}
+
+fn repair_repeated_phrase_at(
+    segment: &mut Segment,
+    idx: usize,
+    index: &RepeatedPhraseIndex,
+) -> Option<RefineChange> {
+    if ends_sentence(&segment.words[idx].text)
+        || segment.words[idx + 1].text.starts_with(['-', '—', '–'])
+        || segment.words[idx].confidence.unwrap_or(1.0) < MIN_REPAIR_ANCHOR_CONFIDENCE
+    {
+        return None;
+    }
+    let target_conf = segment.words[idx + 1].confidence?;
+    if target_conf >= MAX_REPAIR_TARGET_CONFIDENCE {
+        return None;
+    }
+
+    let anchor_norm = content_phrase_norm(&segment.words[idx].text);
+    let targets = index.by_anchor.get(&anchor_norm)?;
+    let (cand_core, _) = split_core_and_edges(&segment.words[idx + 1].text);
+    if cand_core.chars().next().is_some_and(char::is_uppercase) {
+        return None;
+    }
+    let cand_norm = normalized_letters(cand_core);
+    if cand_norm.len() < 3
+        || targets.iter().any(|target| target.norm == cand_norm)
+        || index
+            .high_conf_pairs
+            .contains(&(anchor_norm, cand_norm.clone()))
+    {
+        return None;
+    }
+
+    let winner = unique_compressed_phonetic_match(&cand_norm, targets)?;
+    let original = segment.words[idx + 1].text.clone();
+    let replacement_word = vec![winner.display.clone()];
+    replace_span(
+        segment,
+        SpanReplacement {
+            start: idx + 1,
+            end: idx + 2,
+            words: &replacement_word,
+            possessive: Possessive::PreserveExisting,
+        },
+    );
+    let replacement = segment.words[idx + 1].text.clone();
+    (original != replacement).then_some(RefineChange {
+        original,
+        replacement,
+        reason: "repeated_phrase",
+    })
+}
+
+fn collect_repeated_content_phrases(transcript: &Transcript) -> RepeatedPhraseIndex {
+    let mut counts: HashMap<(String, String), (String, usize)> = HashMap::new();
+    let mut high_conf_pairs: HashSet<(String, String)> = HashSet::new();
+
+    for segment in &transcript.segments {
+        for idx in 0..segment.words.len().saturating_sub(1) {
+            let anchor_word = &segment.words[idx];
+            let target_word = &segment.words[idx + 1];
+            if ends_sentence(&anchor_word.text) || target_word.text.starts_with(['-', '—', '–']) {
+                continue;
+            }
+            if anchor_word.confidence.unwrap_or(1.0) < MIN_PHRASE_ANCHOR_CONFIDENCE
+                || target_word.confidence.unwrap_or(1.0) < MIN_PHRASE_TARGET_CONFIDENCE
+            {
+                continue;
+            }
+            let anchor_norm = content_phrase_norm(&anchor_word.text);
+            let (target_core, _) = split_core_and_edges(&target_word.text);
+            let target_norm = normalized_letters(target_core);
+            if !is_phrase_content_word(&anchor_norm) || !is_phrase_content_word(&target_norm) {
+                continue;
+            }
+            high_conf_pairs.insert((anchor_norm.clone(), target_norm.clone()));
+            let lower_display = target_core.to_ascii_lowercase();
+            counts
+                .entry((anchor_norm, target_norm))
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((lower_display, 1));
+        }
+    }
+
+    let mut by_anchor: HashMap<String, Vec<RepeatedPhraseTarget>> = HashMap::new();
+    for ((anchor, target_norm), (display, count)) in counts {
+        if count < MIN_REPEATED_PHRASE_COUNT {
+            continue;
+        }
+        let phonetic = phonetic_code(&target_norm);
+        if phonetic.len() >= 3 {
+            by_anchor
+                .entry(anchor)
+                .or_default()
+                .push(RepeatedPhraseTarget {
+                    display,
+                    norm: target_norm,
+                    phonetic,
+                });
+        }
+    }
+    RepeatedPhraseIndex {
+        by_anchor,
+        high_conf_pairs,
+    }
+}
+
+fn content_phrase_norm(text: &str) -> String {
+    let (core, _) = split_core_and_edges(text);
+    normalized_letters(core)
+}
+
+fn is_phrase_content_word(norm: &str) -> bool {
+    norm.len() >= 4
+        && norm.bytes().all(|byte| byte.is_ascii_lowercase())
+        && !is_common_english_word(norm)
+        && !matches!(
+            norm,
+            "very"
+                | "high"
+                | "great"
+                | "good"
+                | "well"
+                | "really"
+                | "actually"
+                | "still"
+                | "never"
+                | "every"
+                | "other"
+                | "others"
+                | "people"
+                | "going"
+                | "want"
+                | "know"
+                | "think"
+                | "mean"
+                | "said"
+                | "make"
+                | "take"
+                | "come"
+                | "give"
+                | "look"
+                | "time"
+                | "year"
+                | "years"
+                | "show"
+                | "part"
+                | "something"
+                | "anything"
+                | "nothing"
+                | "everything"
+                | "someone"
+                | "everyone"
+                | "remember"
+        )
+}
+
+fn unique_compressed_phonetic_match<'a>(
+    cand_norm: &str,
+    targets: &'a [RepeatedPhraseTarget],
+) -> Option<&'a RepeatedPhraseTarget> {
+    let cand_phonetic = phonetic_code(cand_norm);
+    if cand_phonetic.len() < 2 {
+        return None;
+    }
+    let mut matched: Option<&RepeatedPhraseTarget> = None;
+    for target in targets {
+        if !matches_compressed_phonetic(&cand_phonetic, &target.phonetic) {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(target);
+    }
+    matched
+}
+
+fn matches_compressed_phonetic(cand: &str, target: &str) -> bool {
+    let cand_bytes = cand.as_bytes();
+    let target_bytes = target.as_bytes();
+    if cand_bytes.is_empty()
+        || target_bytes.len() < 3
+        || cand_bytes[0] != target_bytes[0]
+        || cand_bytes[cand_bytes.len() - 1] != target_bytes[target_bytes.len() - 1]
+    {
+        return false;
+    }
+    let dist = levenshtein(cand, target);
+    let max_dist = if target_bytes.len() >= 5 { 2 } else { 1 };
+    if dist > max_dist {
+        return false;
+    }
+    if dist == 2 {
+        return cand_bytes.len() >= 3 && common_subsequence_len(cand_bytes, target_bytes) * 5 >= cand_bytes.len() * 3;
+    }
+    true
+}
+
+fn common_subsequence_len(a: &[u8], b: &[u8]) -> usize {
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut curr = vec![0usize; b.len() + 1];
+    for &ca in a {
+        for (j, &cb) in b.iter().enumerate() {
+            curr[j + 1] = if ca == cb {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 fn replace_span(segment: &mut Segment, replacement: SpanReplacement<'_>) {
@@ -1421,6 +1669,78 @@ mod tests {
         assert_eq!(
             join_words(&transcript.segments[2].words),
             "for NVIDIA chips."
+        );
+    }
+
+    #[test]
+    fn repairs_low_confidence_slurred_word_in_repeated_in_document_phrase() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(90),
+            segments: vec![
+                segment_from(vec![
+                    make_word("We", 0, 100, Some(0.99)),
+                    make_word("were", 100, 200, Some(0.99)),
+                    make_word("fuck", 200, 480, Some(0.83)),
+                    make_word("brothers", 480, 740, Some(0.97)),
+                ]),
+                segment_from(vec![
+                    make_word("What's", 1000, 1300, Some(0.95)),
+                    make_word("fuck", 1300, 1800, Some(0.55)),
+                    make_word("brothers?", 1800, 2000, Some(0.97)),
+                ]),
+                segment_from(vec![
+                    make_word("You", 8000, 8100, Some(0.95)),
+                    make_word("don't", 8100, 8300, Some(0.97)),
+                    make_word("kill", 8300, 8500, Some(0.99)),
+                    make_word("fuck", 8500, 8640, Some(0.88)),
+                    make_word("birds.", 8640, 8840, Some(0.45)),
+                    make_word("And", 8900, 9000, Some(0.95)),
+                    make_word("fuck", 9000, 9200, Some(0.84)),
+                    make_word("bars,", 9200, 9400, Some(0.18)),
+                    make_word("not", 9400, 9600, Some(0.95)),
+                    make_word("fuck", 9600, 9800, Some(0.95)),
+                    make_word("boys.", 9800, 10000, Some(0.50)),
+                ]),
+            ],
+        };
+
+        let report = refine(&mut transcript, &TranscriptionHints::default());
+        assert_eq!(report.changes.len(), 2);
+        assert_eq!(report.changes[0].reason, "repeated_phrase");
+        assert_eq!(
+            join_words(&transcript.segments[2].words),
+            "You don't kill fuck brothers. And fuck brothers, not fuck boys."
+        );
+    }
+
+    #[test]
+    fn skips_repeated_phrase_repair_when_confidence_is_high_or_pair_already_clear() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(30),
+            segments: vec![
+                segment_from(vec![
+                    make_word("fuck", 0, 200, Some(0.90)),
+                    make_word("brothers", 200, 500, Some(0.97)),
+                    make_word("and", 500, 600, Some(0.99)),
+                    make_word("fuck", 600, 800, Some(0.90)),
+                    make_word("brothers", 800, 1100, Some(0.97)),
+                ]),
+                segment_from(vec![
+                    make_word("clear", 2000, 2200, Some(0.95)),
+                    make_word("fuck", 2200, 2400, Some(0.90)),
+                    make_word("birds", 2400, 2700, Some(0.92)),
+                    make_word("then", 2700, 2900, Some(0.95)),
+                    make_word("fuck", 2900, 3100, Some(0.90)),
+                    make_word("birds.", 3100, 3400, Some(0.40)),
+                ]),
+            ],
+        };
+
+        let report = refine(&mut transcript, &TranscriptionHints::default());
+        assert!(report.changes.is_empty());
+        assert_eq!(
+            join_words(&transcript.segments[1].words),
+            "clear fuck birds then fuck birds."
         );
     }
 }
