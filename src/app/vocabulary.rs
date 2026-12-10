@@ -7,7 +7,8 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct SyncState {
     generation: u64,
-    in_flight: bool,
+    pub(super) in_flight: bool,
+    in_flight_removal: Option<(usize, usize)>,
     pending_removals: Vec<(usize, usize)>,
 }
 
@@ -15,7 +16,22 @@ impl SyncState {
     pub(super) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = false;
+        self.in_flight_removal = None;
         self.pending_removals.clear();
+    }
+
+    fn queue_removal(&mut self, position: (usize, usize)) -> bool {
+        if self.in_flight_removal == Some(position) || self.pending_removals.contains(&position) {
+            return false;
+        }
+        self.pending_removals.push(position);
+        true
+    }
+
+    fn requeue_failed_removal(&mut self, position: (usize, usize)) {
+        if self.in_flight_removal != Some(position) && !self.pending_removals.contains(&position) {
+            self.pending_removals.insert(0, position);
+        }
     }
 }
 
@@ -132,6 +148,7 @@ impl Workspace {
     ) {
         self.ensure_dictionaries_loaded(cx);
         let position = (row, column);
+        self.vocabulary_sync.pending_removals.retain(|&queued| queued != position);
         if self.card_index(position).is_none() {
             let Some(text) = self.dictionary_word(row, column) else {
                 return;
@@ -205,6 +222,7 @@ impl Workspace {
             return;
         };
         self.vocabulary_sync.in_flight = true;
+        self.vocabulary_sync.in_flight_removal = None;
         let generation = self.vocabulary_sync.generation;
         let task = cx
             .background_executor()
@@ -253,6 +271,9 @@ impl Workspace {
             *position = next;
             true
         });
+        self.vocabulary_sync.generation = self.vocabulary_sync.generation.wrapping_add(1);
+        self.vocabulary_sync.in_flight = false;
+        self.vocabulary_sync.in_flight_removal = None;
         if let Some(saved) = saved_vocabulary {
             self.update_vocabulary(Ok(saved), StorageError::Save, None);
         }
@@ -269,8 +290,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.active_entry.is_some() {
-            if !self.vocabulary_sync.pending_removals.contains(&position) {
-                self.vocabulary_sync.pending_removals.push(position);
+            if self.vocabulary_sync.in_flight_removal != Some(position) {
+                self.vocabulary_sync.queue_removal(position);
             }
             self.flush_vocabulary_sync(Some(window), cx);
         } else if let Some(index) = self.card_index(position) {
@@ -283,7 +304,11 @@ impl Workspace {
     }
 
     fn next_vocabulary_sync(&mut self) -> Option<SyncRequest> {
-        if self.vocabulary_sync.in_flight || self.saving_document {
+        if self.vocabulary_sync.in_flight
+            || self.saving_document
+            || self.history_rename.is_some()
+            || self.history_deletion.is_some()
+        {
             return None;
         }
         let entry = self.active_entry.clone()?;
@@ -318,6 +343,7 @@ impl Workspace {
             return;
         };
         self.vocabulary_sync.in_flight = true;
+        self.vocabulary_sync.in_flight_removal = request.removed;
         let generation = self.vocabulary_sync.generation;
         let SyncRequest {
             entry,
@@ -372,7 +398,13 @@ impl Workspace {
             return;
         }
         self.vocabulary_sync.in_flight = false;
+        self.vocabulary_sync.in_flight_removal = None;
         let succeeded = outcome.saved.is_ok();
+        if !succeeded
+            && let Some(removed) = outcome.removed
+        {
+            self.vocabulary_sync.requeue_failed_removal(removed);
+        }
         self.update_vocabulary(outcome.saved, outcome.failure, outcome.removed);
         if succeeded {
             self.flush_vocabulary_sync(None, cx);
@@ -464,6 +496,7 @@ mod tests {
     fn sync_state_reset_advances_generation_and_clears_inflight_queue() {
         let mut sync = SyncState {
             in_flight: true,
+            in_flight_removal: Some((0, 2)),
             pending_removals: vec![(0, 1)],
             ..SyncState::default()
         };
@@ -473,7 +506,29 @@ mod tests {
 
         assert_ne!(sync.generation, previous);
         assert!(!sync.in_flight);
+        assert!(sync.in_flight_removal.is_none());
         assert!(sync.pending_removals.is_empty());
+    }
+
+    #[test]
+    fn sync_state_deduplicates_inflight_removal_and_requeues_failed_removal_once() {
+        let mut sync = SyncState {
+            in_flight: true,
+            in_flight_removal: Some((0, 2)),
+            pending_removals: vec![(0, 3)],
+            ..SyncState::default()
+        };
+
+        assert!(!sync.queue_removal((0, 2)));
+        assert!(!sync.queue_removal((0, 3)));
+        assert!(sync.queue_removal((0, 4)));
+        assert_eq!(sync.pending_removals, vec![(0, 3), (0, 4)]);
+
+        sync.in_flight = false;
+        sync.in_flight_removal = None;
+        sync.requeue_failed_removal((0, 2));
+        sync.requeue_failed_removal((0, 2));
+        assert_eq!(sync.pending_removals, vec![(0, 2), (0, 3), (0, 4)]);
     }
 
     #[test]

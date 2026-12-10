@@ -426,7 +426,7 @@ impl Workspace {
     }
 
     pub(super) fn can_manage_history(&self) -> bool {
-        self.can_import() && !self.history_loading
+        self.can_import() && !self.history_loading && !self.vocabulary_sync.in_flight
     }
 
     pub(super) fn open_history_menu(
@@ -535,6 +535,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vocabulary_sync.in_flight {
+            return;
+        }
         let HistoryTarget {
             entry,
             return_focus,
@@ -587,6 +590,9 @@ impl Workspace {
                     self.restore_history_media(resume_at, cx);
                 }
             }
+        }
+        if self.is_active_history(folder) {
+            self.save_vocabulary(cx);
         }
         cx.notify();
     }
@@ -664,11 +670,15 @@ impl Workspace {
     fn close_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(rename) = self.history_rename.take() {
             window.focus(&rename.target.return_focus);
+            self.save_vocabulary(cx);
             cx.notify();
         }
     }
 
     pub(super) fn commit_history_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vocabulary_sync.in_flight {
+            return;
+        }
         let Some(rename) = &mut self.history_rename else {
             return;
         };
@@ -748,6 +758,9 @@ impl Workspace {
         }
         if active {
             self.restore_history_media(resume_at, cx);
+            if self.history_rename.is_none() {
+                self.save_vocabulary(cx);
+            }
         }
         cx.notify();
     }

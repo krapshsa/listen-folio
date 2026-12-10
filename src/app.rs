@@ -1151,7 +1151,7 @@ impl Workspace {
     }
 
     fn can_edit_document(&self) -> bool {
-        self.active_entry.is_some() && self.can_import()
+        self.active_entry.is_some() && self.can_import() && !self.vocabulary_sync.in_flight
     }
 
     fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
