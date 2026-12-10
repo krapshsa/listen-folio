@@ -412,10 +412,12 @@ pub(super) fn download_mp3(
     control: &TranscriptionControl,
     on_stage: &impl Fn(Preparation),
 ) -> Result<Audio> {
+    ensure!(!control.cancelled(), "轉錄已停止");
     let directory = tempfile::tempdir().context("無法建立音訊暫存目錄")?;
     let path = directory.path().join("audio.mp3");
     let response = crate::mirror::http_agent(Duration::from_secs(10), Duration::from_secs(10))
         .get(url.as_str())
+        .set("Accept-Encoding", "identity")
         .call()
         .map_err(|error| match error {
             ureq::Error::Status(status, _) => anyhow::anyhow!("MP3 伺服器回傳 HTTP {status}"),
@@ -423,10 +425,18 @@ pub(super) fn download_mp3(
                 anyhow::anyhow!("無法連線下載 MP3（{:?}）", transport.kind())
             }
         })?;
-    let total = response
-        .header("Content-Length")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|&bytes| bytes > 0);
+    let compressed = response.header("Content-Encoding").is_some_and(|value| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+    });
+    let total = if compressed {
+        None
+    } else {
+        response
+            .header("Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&bytes| bytes > 0)
+    };
     if let Some(expected) = total {
         ensure!(expected <= MAX_MP3_DOWNLOAD_BYTES, "MP3 檔案超出下載大小上限");
     }
@@ -1132,5 +1142,46 @@ mod tests {
         ] {
             assert_eq!(SourceLink::from_url(untrusted), None, "{untrusted}");
         }
+    }
+
+    #[test]
+    fn download_mp3_requests_identity_handles_gzip_responses_and_honors_pre_cancel() {
+        let cancelled = TranscriptionControl::default();
+        cancelled.cancel();
+        let unreachable = Url::parse("http://127.0.0.1:1/never-called.mp3").unwrap();
+        assert!(download_mp3(&unreachable, &cancelled, &|_| {}).is_err());
+
+        let payload = b"ID3-fake-mp3-data-repeating-for-compression-ratio-0123456789".repeat(32);
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_ne!(compressed.len(), payload.len());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_body = compressed.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let read = stream.read(&mut req_buf).unwrap();
+            let request = String::from_utf8_lossy(&req_buf[..read]).to_ascii_lowercase();
+            assert!(
+                request.contains("accept-encoding: identity"),
+                "expected Accept-Encoding: identity, got: {request}"
+            );
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&server_body).unwrap();
+        });
+
+        let url = Url::parse(&format!("http://{addr}/episode.mp3")).unwrap();
+        let control = TranscriptionControl::default();
+        let audio = download_mp3(&url, &control, &|_| {}).unwrap();
+        assert_eq!(fs::read(&audio.path).unwrap(), payload);
+        server.join().unwrap();
     }
 }
