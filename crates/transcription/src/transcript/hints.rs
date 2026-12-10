@@ -400,11 +400,16 @@ impl<'a> ClauseToken<'a> {
 
 fn clean_description_lead(description: &str) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for line in description.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if !out.is_empty() {
+                if out_chars >= MAX_DESCRIPTION_CHARS {
+                    break;
+                }
                 out.push('\n');
+                out_chars += 1;
             }
             continue;
         }
@@ -419,14 +424,20 @@ fn clean_description_lead(description: &str) -> String {
             continue;
         }
         if !out.is_empty() && !out.ends_with('\n') {
+            if out_chars >= MAX_DESCRIPTION_CHARS {
+                break;
+            }
             out.push(' ');
+            out_chars += 1;
         }
-        let remaining = MAX_DESCRIPTION_CHARS.saturating_sub(out.len());
+        let remaining = MAX_DESCRIPTION_CHARS.saturating_sub(out_chars);
         if remaining == 0 {
             break;
         }
-        if cleaned.len() <= remaining {
+        let cleaned_chars = cleaned.chars().count();
+        if cleaned_chars <= remaining {
             out.push_str(cleaned);
+            out_chars += cleaned_chars;
         } else {
             let prefix: String = cleaned.chars().take(remaining).collect();
             out.push_str(&prefix);
@@ -1280,5 +1291,20 @@ mod tests {
         assert!(hints.terms.contains(&"Nvidia".to_owned()));
         assert!(!hints.terms.contains(&"nVIDIA".to_owned()));
         assert!(!hints.terms.contains(&"cSPAN".to_owned()));
+    }
+
+    #[test]
+    fn clean_description_lead_counts_cjk_characters_rather_than_utf8_bytes() {
+        let line = "語".repeat(500);
+        let desc = format!("{line}\n{line}");
+        let cleaned = clean_description_lead(&desc);
+        assert_eq!(cleaned.chars().count(), 1001);
+        assert!(cleaned.chars().count() <= MAX_DESCRIPTION_CHARS);
+
+        let over_limit = "字".repeat(MAX_DESCRIPTION_CHARS + 200);
+        assert_eq!(
+            clean_description_lead(&over_limit).chars().count(),
+            MAX_DESCRIPTION_CHARS
+        );
     }
 }
