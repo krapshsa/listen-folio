@@ -418,12 +418,17 @@ fn parse_updater_args(args: &[OsString]) -> Result<UpdaterArgs> {
 }
 
 fn execute_updater_mode(args: &UpdaterArgs) -> i32 {
-    if let Err(error) = validate_updater_dirs(&args.target_dir, &args.staged_dir) {
-        append_updater_log(&args.target_dir, &format!("更新參數驗證失敗：{error:#}"));
+    if validate_updater_dirs(&args.target_dir, &args.staged_dir).is_err() {
         return 1;
     }
 
-    wait_for_process_exit(args.pid, WAIT_PARENT_TIMEOUT_MS);
+    if !wait_for_process_exit(args.pid, WAIT_PARENT_TIMEOUT_MS) {
+        append_updater_log(
+            &args.target_dir,
+            "等候原 ListenFolio 程序結束逾時，已取消本次替換以避免雙重執行。",
+        );
+        return 1;
+    }
     // Allow Windows image sections and antivirus scanners a brief moment to release locks.
     thread::sleep(Duration::from_millis(200));
 
@@ -487,9 +492,9 @@ fn apply_staged_files(staged_dir: &Path, target_dir: &Path, backup_dir: &Path) -
         for &name in &PACKAGE_FILES {
             let source = staged_dir.join(name);
             let destination = target_dir.join(name);
+            copied.push(name);
             retry_io(|| copy_and_sync(&source, &destination))
                 .with_context(|| format!("無法寫入新檔案 {name}"))?;
-            copied.push(name);
         }
         Ok(())
     })();
@@ -557,26 +562,30 @@ fn append_updater_log(target_dir: &Path, message: &str) {
 }
 
 #[cfg(windows)]
-fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> bool {
     use windows_sys::Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
     // SAFETY: `OpenProcess` returns either NULL or a valid process handle owned by this function.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
-        return;
+        return true;
     }
     // SAFETY: `handle` is valid and waited on once before being closed immediately below.
-    unsafe {
-        let _ = WaitForSingleObject(handle, timeout_ms);
+    let status = unsafe {
+        let status = WaitForSingleObject(handle, timeout_ms);
         let _ = CloseHandle(handle);
-    }
+        status
+    };
+    status == WAIT_OBJECT_0
 }
 
 #[cfg(not(windows))]
-fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) {}
+fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) -> bool {
+    true
+}
 
 fn ensure_dir_writable(dir: &Path) -> std::result::Result<(), UpdateError> {
     tempfile::NamedTempFile::new_in(dir)
@@ -678,7 +687,7 @@ fn parse_release_check(
 
     let html_url = release
         .html_url
-        .filter(|url| url.starts_with(RELEASE_PAGE_PREFIX))
+        .filter(|url| is_trusted_release_url(url, RELEASE_PAGE_PREFIX))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
 
     let checksum_url = release
@@ -686,7 +695,7 @@ fn parse_release_check(
         .iter()
         .find(|asset| {
             CHECKSUM_ASSET_NAMES.contains(&asset.name.as_str())
-                && asset.browser_download_url.starts_with(DOWNLOAD_URL_PREFIX)
+                && is_trusted_release_url(&asset.browser_download_url, DOWNLOAD_URL_PREFIX)
         })
         .map(|asset| asset.browser_download_url.clone());
 
@@ -696,7 +705,7 @@ fn parse_release_check(
         .find(|asset| asset.name == WINDOWS_ASSET_NAME)
         .with_context(|| format!("GitHub Release 缺少 {WINDOWS_ASSET_NAME}"))
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
-    if !asset.browser_download_url.starts_with(DOWNLOAD_URL_PREFIX) {
+    if !is_trusted_release_url(&asset.browser_download_url, DOWNLOAD_URL_PREFIX) {
         return Err(UpdateError::new(
             UpdateFailure::Integrity,
             anyhow!("更新檔下載網址不在官方 GitHub Releases 來源"),
@@ -714,6 +723,16 @@ fn parse_release_check(
         asset_size: asset.size.filter(|&size| size > 0),
         notes,
     })))
+}
+
+fn is_trusted_release_url(raw: &str, prefix: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.as_str().starts_with(prefix)
 }
 
 fn resolve_asset_sha256(
@@ -1081,6 +1100,32 @@ mod tests {
                 .kind,
             UpdateFailure::Integrity
         );
+
+        let traversal_url = format!(
+            r#"{{"tag_name":"v0.1.5","assets":[{{"name":"listenfolio-windows-x64.zip","browser_download_url":"https://github.com/krapshsa/listen-folio/releases/download/../../../../evil/repo/releases/download/v0.1.5/listenfolio-windows-x64.zip","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert_eq!(
+            parse_release_check(
+                &traversal_url,
+                SemVer::parse("0.1.4").unwrap(),
+                |_| unreachable!()
+            )
+            .unwrap_err()
+            .kind,
+            UpdateFailure::Integrity
+        );
+    }
+
+    #[test]
+    fn execute_updater_mode_does_not_write_logs_into_unvalidated_target_dir() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let args = UpdaterArgs {
+            pid: 0,
+            target_dir: sandbox.path().to_path_buf(),
+            staged_dir: sandbox.path().join("outside-staged"),
+        };
+        assert_eq!(execute_updater_mode(&args), 1);
+        assert!(!sandbox.path().join("data").exists());
     }
 
     #[test]
