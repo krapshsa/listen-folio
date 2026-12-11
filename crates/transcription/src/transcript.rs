@@ -200,6 +200,7 @@ pub fn transcribe(
         .map_or(1, |count| count.get().saturating_sub(1).clamp(1, 8));
 
     let chunks = plan_audio_chunks(job.vad_model, &samples, threads);
+    ensure!(!control.cancelled(), "Transcription stopped");
 
     let mut options = WhisperContextParameters::new();
     match job.gpu_device {

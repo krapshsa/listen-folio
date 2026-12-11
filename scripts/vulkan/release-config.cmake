@@ -1,5 +1,11 @@
 include_guard(GLOBAL)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../whisper/dtw-short-window-fix.cmake")
+
+# Limit multi-config Visual Studio generators to Release so whisper-rs-sys does not
+# emit unused Debug/MinSizeRel/RelWithDebInfo directories that bloat rustc search paths.
+set(CMAKE_CONFIGURATION_TYPES "Release" CACHE STRING "Supported build configurations" FORCE)
+
 # Omit C/C++ PDB debug info in release objects so the worker stays compact and avoids mspdbsrv.
 set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "" CACHE STRING "" FORCE)

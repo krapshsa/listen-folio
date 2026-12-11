@@ -1,0 +1,2 @@
+[env]
+"CMAKE_PROJECT_whisper.cpp_INCLUDE" = { value = "scripts/whisper/dtw-short-window-fix.cmake", relative = true }

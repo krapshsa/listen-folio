@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ env.VULKAN_WORKER_PATH }}
-          key: windows-2022-x64-vulkan-1.4.363.1-${{ steps.vulkan-inputs.outputs.fingerprint }}-${{ hashFiles('crates/vulkan-worker/**', 'crates/transcription/**', '.cargo/**', 'scripts/vulkan/**', 'scripts/build-vulkan-worker.ps1', '.github/workflows/windows-packages.yml') }}
+          key: windows-2022-x64-vulkan-1.4.363.1-${{ steps.vulkan-inputs.outputs.fingerprint }}-${{ hashFiles('crates/vulkan-worker/**', 'crates/transcription/**', '.cargo/**', 'scripts/vulkan/**', 'scripts/whisper/**', 'scripts/build-vulkan-worker.ps1', '.github/workflows/windows-packages.yml') }}
 
       - name: Check MSVC and configure the Windows shader compiler
         run: |
