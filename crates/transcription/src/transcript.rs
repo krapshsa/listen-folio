@@ -23,7 +23,7 @@ mod vad;
 pub use fusion::{FusionChange, FusionReport, fuse_secondary, is_likely_english};
 pub use hints::{MediaMetadata, TranscriptionHints};
 pub use ngram::NgramScorer;
-pub use paragraphs::needs_joining_space;
+pub use paragraphs::{SegmentSplitMap, needs_joining_space};
 pub use refine::{RefineChange, RefineReport, refine};
 use timing::{DtwToken, TimedToken, boundary_time, dtw_intervals};
 

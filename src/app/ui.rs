@@ -26,7 +26,7 @@ mod sidebar;
 mod vocabulary;
 
 pub(super) use anki_export::{AnkiExportModal, AnkiExportScope};
-pub(super) use document::{WordCopyBubble, WordGesture};
+pub(super) use document::{TranscriptScrollbarState, WordCopyBubble, WordGesture};
 pub(super) use preferences::RadialStyle;
 pub(super) use sidebar::SidebarStatus;
 

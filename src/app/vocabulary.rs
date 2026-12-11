@@ -1,6 +1,6 @@
 use super::{Document, Workspace, dictionary, document::WordSpan};
 use gpui::{Context, Window};
-use listenfolio_transcription::transcript::Word;
+use listenfolio_transcription::transcript::{SegmentSplitMap, Word};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -110,6 +110,27 @@ pub(super) fn adjust_lookups_after_merge(lookups: &mut Vec<Lookup>, span: WordSp
             }
         }
     });
+    changed
+}
+
+pub(super) fn remap_lookups_after_split(
+    lookups: &mut [Lookup],
+    split_map: &SegmentSplitMap,
+) -> bool {
+    if !split_map.changed() {
+        return false;
+    }
+    let mut changed = false;
+    for lookup in lookups {
+        let before = lookup.position();
+        if let Some((row, column)) = split_map.remap(before.0, before.1)
+            && (row, column) != before
+        {
+            lookup.row = row;
+            lookup.column = column;
+            changed = true;
+        }
+    }
     changed
 }
 

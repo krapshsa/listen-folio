@@ -108,8 +108,79 @@ impl Entry {
         Audio::from_archive(self.audio_path(), video, self.metadata.hints.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn load_document(&self) -> Result<Document> {
         read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
+    }
+
+    pub(super) fn load_document_for_open(&self) -> Result<(Document, Result<Vec<Lookup>>)> {
+        let transcript: Transcript = read_json(&self.folder.join(TRANSCRIPT))?;
+        let (split_transcript, split_map) = transcript.split_long_paragraphs();
+        if !split_map.changed() {
+            return Ok((
+                Document::from_paragraphs(split_transcript),
+                self.load_vocabulary(),
+            ));
+        }
+
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
+        let _lock = lock_history(root)?;
+        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
+        ensure!(
+            metadata.created_at == self.metadata.created_at,
+            "Transcript changed on disk; reopen ListenFolio and try again."
+        );
+        let locked_transcript: Transcript = read_json(&self.folder.join(TRANSCRIPT))?;
+        let vocabulary = self.load_vocabulary();
+        let Ok(mut lookups) = vocabulary else {
+            return Ok((Document::from_paragraphs(locked_transcript), vocabulary));
+        };
+        let (split_transcript, split_map) = locked_transcript.split_long_paragraphs();
+        if !split_map.changed() {
+            return Ok((Document::from_paragraphs(split_transcript), Ok(lookups)));
+        }
+        let vocab_changed = vocabulary::remap_lookups_after_split(&mut lookups, &split_map);
+        if let Err(error) = self.persist_split_transcript(&split_transcript, &lookups, vocab_changed)
+        {
+            log::warn!(
+                target: "History",
+                "Failed to persist split paragraphs for \"{}\": {error:#}",
+                self.folder.display()
+            );
+        }
+        Ok((Document::from_paragraphs(split_transcript), Ok(lookups)))
+    }
+
+    fn persist_split_transcript(
+        &self,
+        transcript: &Transcript,
+        lookups: &[Lookup],
+        vocab_changed: bool,
+    ) -> Result<()> {
+        let transcript_path = self.folder.join(TRANSCRIPT);
+        let previous_transcript = if vocab_changed {
+            Some(fs::read(&transcript_path).with_context(|| {
+                format!(
+                    "Failed to read original transcript \"{}\"",
+                    transcript_path.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        write_json(&transcript_path, transcript)?;
+        if vocab_changed
+            && let Err(error) = write_json(&self.folder.join(VOCABULARY), lookups)
+        {
+            if let Some(previous) = previous_transcript {
+                let _ = crate::app_dirs::write_atomic(&transcript_path, &previous);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(super) fn load_document_and_vocabulary(&self) -> Result<(Vec<Lookup>, Option<Document>)> {
@@ -118,12 +189,25 @@ impl Entry {
             .parent()
             .context("Missing parent directory for transcript")?;
         let _lock = lock_history(root)?;
-        let lookups = self.load_vocabulary()?;
+        let mut lookups = self.load_vocabulary()?;
         if lookups.is_empty() {
             return Ok((lookups, None));
         }
-        let document = self.load_document()?;
-        Ok((lookups, Some(document)))
+        let transcript: Transcript = read_json(&self.folder.join(TRANSCRIPT))?;
+        let (split_transcript, split_map) = transcript.split_long_paragraphs();
+        if split_map.changed() {
+            let vocab_changed = vocabulary::remap_lookups_after_split(&mut lookups, &split_map);
+            if let Err(error) =
+                self.persist_split_transcript(&split_transcript, &lookups, vocab_changed)
+            {
+                log::warn!(
+                    target: "History",
+                    "Failed to persist split paragraphs for \"{}\": {error:#}",
+                    self.folder.display()
+                );
+            }
+        }
+        Ok((lookups, Some(Document::from_paragraphs(split_transcript))))
     }
 
     pub(super) fn save_edits(
@@ -490,7 +574,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     read().with_context(|| format!("Failed to read \"{}\"", path.display()))
 }
 
-fn write_json(path: &Path, record: &impl Serialize) -> Result<()> {
+fn write_json(path: &Path, record: &(impl Serialize + ?Sized)) -> Result<()> {
     let write = || -> Result<()> {
         let parent = path.parent().context("Missing transcript folder")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -975,9 +1059,8 @@ impl Workspace {
 
     fn spawn_history_open(&self, request_id: u64, entry: Entry, cx: &Context<Self>) {
         let load = cx.background_executor().spawn(async move {
-            let document = entry.load_document()?;
+            let (document, vocabulary) = entry.load_document_for_open()?;
             let media = entry.media();
-            let vocabulary = entry.load_vocabulary();
             Ok(OpenedHistory {
                 entry,
                 document,
@@ -1671,6 +1754,68 @@ mod tests {
             .map_err(|_| anyhow!("invalid X url"))?;
         let entry = store(sandbox.path(), &source, &audio, &transcript)?;
         assert_eq!(entry.media().video, Some(entry.folder.join("source.webm")));
+        Ok(())
+    }
+
+    #[test]
+    fn load_document_for_open_splits_overlong_segment_and_remaps_vocabulary() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("transcripts");
+        let audio = sandbox.path().join("audio.mp3");
+        fs::write(&audio, b"mp3")?;
+
+        let words: Vec<Word> = (0..140)
+            .map(|i| Word {
+                text: if i == 110 {
+                    "targetword".into()
+                } else {
+                    "example".into()
+                },
+                space_before: i != 0,
+                start: Duration::from_millis(i as u64 * 250),
+                end: Duration::from_millis(i as u64 * 250 + 230),
+                confidence: Some(0.95),
+                alternative: None,
+            })
+            .collect();
+        let transcript = Transcript {
+            duration: Duration::from_secs(40),
+            segments: vec![Segment {
+                start: words[0].start,
+                end: words.last().unwrap().end,
+                words,
+            }],
+        };
+        let entry = store(
+            &root,
+            &Source::Local {
+                path: audio.clone(),
+                title: None,
+            },
+            &Audio::from_path(audio),
+            &transcript,
+        )?;
+        let saved_vocab: Vec<Lookup> = serde_json::from_value(serde_json::json!([
+            { "row": 0, "column": 110, "text": "targetword" }
+        ]))?;
+        entry.update_vocabulary(saved_vocab.iter(), None)?;
+
+        let (doc, vocab) = entry.load_document_for_open()?;
+        let vocab = vocab?;
+        assert!(doc.paragraphs.len() >= 3);
+        assert_eq!(vocab.len(), 1);
+        let (new_row, new_col) = vocab[0].position();
+        assert!(new_row > 0);
+        assert_eq!(
+            doc.word_at(new_row, new_col).map(|w| w.text.as_str()),
+            Some("targetword")
+        );
+
+        // Reloading from disk reflects the persisted split and remapped vocabulary.
+        let reloaded_doc = entry.load_document()?;
+        let reloaded_vocab = entry.load_vocabulary()?;
+        assert_eq!(reloaded_doc.paragraphs.len(), doc.paragraphs.len());
+        assert_eq!(reloaded_vocab, vocab);
         Ok(())
     }
 }

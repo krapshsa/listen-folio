@@ -12,9 +12,11 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 mod playback;
 mod radial;
 mod row;
+mod scrollbar;
 mod word_edit;
 
 pub(in crate::app) use radial::{WordCopyBubble, WordGesture};
+pub(in crate::app) use scrollbar::TranscriptScrollbarState;
 use row::{SubtitleOverlay, TranscriptRow};
 
 const SOURCE_LINK_GROUP: &str = "source-link";
@@ -217,7 +219,8 @@ impl Workspace {
                                 .with_sizing_behavior(ListSizingBehavior::Auto)
                                 .flex_1()
                                 .min_h_0(),
-                            ),
+                            )
+                            .child(self.transcript_scrollbar(cx)),
                     )
                 })
             })

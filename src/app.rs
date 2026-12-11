@@ -581,6 +581,7 @@ pub struct Workspace {
     follow: bool,
     picker_open: bool,
     list: ListState,
+    transcript_scrollbar: ui::TranscriptScrollbarState,
     transcript_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
     sender: Sender<Message>,
     _message_task: Task<()>,
@@ -906,7 +907,8 @@ impl Workspace {
             active_word: None,
             follow: true,
             picker_open: false,
-            list: ListState::new(0, ListAlignment::Top, px(320.)),
+            list: ListState::new(0, ListAlignment::Top, px(320.)).measure_all(),
+            transcript_scrollbar: ui::TranscriptScrollbarState::default(),
             transcript_bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
             sender,
             _message_task: message_task,
@@ -1502,6 +1504,7 @@ impl Workspace {
         self.position = Duration::ZERO;
         self.active_word = None;
         self.transcript = None;
+        self.transcript_scrollbar.reset(&self.list);
         self.list.reset(0);
         self.sync_activity_timer(cx);
     }
@@ -2595,6 +2598,7 @@ impl Workspace {
             && self.editing_word.is_none()
             && self.word_menu.is_none()
             && self.word_gesture.is_none()
+            && !self.list.is_scrollbar_dragging()
             && row != self.active_word.map(|(row, _)| row)
             && let Some(row) = row
         {
