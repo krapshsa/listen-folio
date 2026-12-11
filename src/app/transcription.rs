@@ -197,6 +197,7 @@ pub(super) struct TranscriptionRequest {
     pub model_path: PathBuf,
     pub gpu_worker: Option<gpu::Worker>,
     pub parakeet_audit: Option<ParakeetPaths>,
+    pub video_ocr: bool,
     pub control: Arc<TranscriptionControl>,
 }
 
@@ -321,7 +322,7 @@ impl TranscriptionRequest {
         hints: &mut transcript::TranscriptionHints,
         duration: std::time::Duration,
     ) {
-        if self.control.cancelled() {
+        if !self.video_ocr || self.control.cancelled() {
             return;
         }
         let Some(video_path) = &self.audio.video else {

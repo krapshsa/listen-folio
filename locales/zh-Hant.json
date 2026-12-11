@@ -397,5 +397,11 @@
   "UpdateFailedGeneric": "更新過程發生錯誤，請開啟診斷記錄查看詳細資訊後重試。",
   "RetryUpdate": "重試",
   "SettingsUpdateAvailableTip": "設定 · 發現新版本 v{}",
-  "SettingsUpdateReadyTip": "設定 · 新版本 v{} 已就緒"
+  "SettingsUpdateReadyTip": "設定 · 新版本 v{} 已就緒",
+  "VideoOcrSection": "影片畫面文字辨識（OCR）",
+  "VideoOcrSectionHint": "轉錄無字幕影片時，使用 Windows 內建離線 OCR 讀取畫面上的專有名詞以修正拼字。所有處理皆在本機記憶體完成，不會上傳雲端，也不會儲存截圖。",
+  "VideoOcrToggleLabel": "使用本機影片 OCR 輔助專有名詞",
+  "VideoOcrToggleHint": "僅於本機記憶體抽樣辨識畫面文字來修正人名與專有名詞，不上傳也不存檔",
+  "VideoOcrSkippedWithSubtitles": "使用來源字幕時不會執行",
+  "VideoOcrSaveFailed": "無法儲存影片 OCR 設定。請確認應用程式資料夾可寫入後再試。"
 }

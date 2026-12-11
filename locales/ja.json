@@ -397,5 +397,11 @@
   "UpdateFailedGeneric": "アップデートを完了できませんでした。診断ログで詳細を確認してから再試行してください。",
   "RetryUpdate": "再試行",
   "SettingsUpdateAvailableTip": "設定 · 新バージョン v{} あり",
-  "SettingsUpdateReadyTip": "設定 · バージョン v{} の準備完了"
+  "SettingsUpdateReadyTip": "設定 · バージョン v{} の準備完了",
+  "VideoOcrSection": "動画内の文字認識（OCR）",
+  "VideoOcrSectionHint": "字幕のない動画を文字起こしする際、Windows 内蔵のオフライン OCR で画面上の固有名詞を読み取りスペル精度を高めます。処理はすべてローカルメモリ内で行われ、アップロードや画像の保存は行いません。",
+  "VideoOcrToggleLabel": "ローカル動画 OCR で固有名詞を補助",
+  "VideoOcrToggleHint": "キーフレームをローカルメモリ上で読み取り固有名詞を補正します（送信・保存なし）",
+  "VideoOcrSkippedWithSubtitles": "元の字幕を使用する場合は実行されません",
+  "VideoOcrSaveFailed": "動画 OCR の設定を保存できませんでした。アプリのフォルダーに書き込めることを確認してから、もう一度お試しください。"
 }

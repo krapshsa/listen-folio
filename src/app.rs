@@ -4,7 +4,7 @@ use crate::{
     i18n::{Locale, Text},
     import::{self, Tool, ToolProgress, ToolStatus},
     model::{self, ModelKind},
-    update,
+    ocr, update,
 };
 use async_channel::Sender;
 use document::Document;
@@ -491,6 +491,8 @@ pub struct Workspace {
     language_save_failed: bool,
     radial_style: ui::RadialStyle,
     radial_style_save_failed: bool,
+    video_ocr_enabled: bool,
+    video_ocr_save_failed: bool,
     app_update: AppUpdateState,
     app_update_generation: u64,
     auto_check_updates: bool,
@@ -602,6 +604,7 @@ impl Workspace {
         let gpu_worker = gpu::worker();
         let selected_model = model::load_preferred(hardware.recommended_model(gpu_worker.is_some()));
         let parakeet_audit = model::load_parakeet_audit();
+        let video_ocr_enabled = ocr::load_enabled();
         log::info!(
             target: "App",
             "ListenFolio started; checking speech recognition models (default: {}).",
@@ -817,6 +820,8 @@ impl Workspace {
             language_save_failed: false,
             radial_style,
             radial_style_save_failed: false,
+            video_ocr_enabled,
+            video_ocr_save_failed: false,
             app_update,
             app_update_generation: 0,
             auto_check_updates,
@@ -1355,6 +1360,7 @@ impl Workspace {
     fn cancel_url_preview(&mut self, cx: &mut Context<Self>) {
         self.cancel_url_preview_inner();
         self.error = None;
+        self.video_ocr_save_failed = false;
         cx.notify();
     }
 
@@ -1646,6 +1652,29 @@ impl Workspace {
         cx.notify();
     }
 
+    fn set_video_ocr_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.video_ocr_enabled == enabled {
+            if self.video_ocr_save_failed {
+                self.video_ocr_save_failed = false;
+                cx.notify();
+            }
+            return;
+        }
+        if let Err(error) = ocr::save_enabled(enabled) {
+            log::warn!(target: "OCR", "Failed to save video OCR preference: {error}");
+            self.video_ocr_save_failed = true;
+            cx.notify();
+            return;
+        }
+        self.video_ocr_enabled = enabled;
+        self.video_ocr_save_failed = false;
+        cx.notify();
+    }
+
+    fn toggle_video_ocr(&mut self, cx: &mut Context<Self>) {
+        self.set_video_ocr_enabled(!self.video_ocr_enabled, cx);
+    }
+
     fn delete_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
         if self.transcribing.is_some()
             || !matches!(self.models[kind as usize], Model::Ready(_))
@@ -1764,6 +1793,7 @@ impl Workspace {
             model_path: model.clone(),
             gpu_worker,
             parakeet_audit,
+            video_ocr: self.video_ocr_enabled,
             control,
         };
         let sender = self.sender.clone();

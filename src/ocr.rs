@@ -1,8 +1,9 @@
-use crate::{child_process, diagnostics::ChildLog, import::Tool};
+use crate::{app_dirs, child_process, diagnostics::ChildLog, import::Tool};
 use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
 use std::{
-    io::{ErrorKind, Read},
+    fs,
+    io::{self, ErrorKind, Read},
     marker::PhantomData,
     path::Path,
     process::{Child, Command, Stdio},
@@ -26,6 +27,39 @@ const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 4;
 const MAX_SAMPLED_FRAMES: usize = 20;
 const MIN_SAMPLE_INTERVAL_SECS: f64 = 4.0;
 const MAX_SAMPLE_INTERVAL_SECS: f64 = 45.0;
+const VIDEO_OCR_CONFIG: &str = "video-ocr";
+
+pub fn load_enabled() -> bool {
+    match app_dirs::config_dir().and_then(|dir| load_enabled_from(&dir)) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            log::warn!(target: "OCR", "Failed to read video OCR preference: {error}");
+            true
+        }
+    }
+}
+
+pub fn save_enabled(enabled: bool) -> io::Result<()> {
+    save_enabled_to(&app_dirs::config_dir()?, enabled)
+}
+
+fn load_enabled_from(directory: &Path) -> io::Result<bool> {
+    match fs::read_to_string(directory.join(VIDEO_OCR_CONFIG)) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            Ok(!(trimmed.eq_ignore_ascii_case("false")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("off")))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn save_enabled_to(directory: &Path, enabled: bool) -> io::Result<()> {
+    let value = if enabled { "true" } else { "false" };
+    app_dirs::write_atomic(&directory.join(VIDEO_OCR_CONFIG), value.as_bytes())
+}
 
 /// Extracts on-screen text lines from evenly sampled keyframes of a video using
 /// FFmpeg keyframe decoding and Windows' built-in `Windows.Media.Ocr` engine.
@@ -240,6 +274,28 @@ impl Drop for WinRtGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_ocr_preference_defaults_to_enabled_and_round_trips() -> io::Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let config = sandbox.path().join("config");
+        assert!(load_enabled_from(&config)?);
+
+        save_enabled_to(&config, false)?;
+        assert!(!load_enabled_from(&config)?);
+
+        save_enabled_to(&config, true)?;
+        assert!(load_enabled_from(&config)?);
+
+        for disabled in ["0", "off", "OFF", "False"] {
+            fs::write(config.join(VIDEO_OCR_CONFIG), disabled)?;
+            assert!(!load_enabled_from(&config)?);
+        }
+
+        fs::write(config.join(VIDEO_OCR_CONFIG), "unexpected")?;
+        assert!(load_enabled_from(&config)?);
+        Ok(())
+    }
 
     #[test]
     fn configures_ffmpeg_ocr_with_file_protocol_whitelist_demuxer_and_absolute_input() {

@@ -173,6 +173,7 @@ impl Workspace {
             .get(loaded.selected_item)
             .and_then(|thumb| thumb.as_ref());
         let source_label = loaded.preview.source.label(self.locale);
+        let using_source_subtitles = loaded.use_source_subtitles && !item.subtitles.is_empty();
 
         div()
             .mt_7()
@@ -190,7 +191,15 @@ impl Workspace {
                     .child(self.preview_video_picker(palette, loaded, cx))
             })
             .child(div().h(px(1.)).bg(rgb(palette.line)))
-            .child(self.preview_model_section(palette, item.detected_language.as_deref(), cx))
+            .child(self.preview_model_section(
+                palette,
+                PreviewModelContext {
+                    detected_language: item.detected_language.as_deref(),
+                    has_video: true,
+                    using_source_subtitles,
+                },
+                cx,
+            ))
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_subtitle_section(palette, loaded, item, cx))
             .when_some(
@@ -211,10 +220,8 @@ impl Workspace {
             Some(duration) => format!("{} · {}", local.format.label(), timestamp(duration)),
             None => local.format.label().to_owned(),
         };
-        let glyph = match local.format {
-            crate::import::Format::Mp4 => "▶",
-            _ => "♫",
-        };
+        let has_video = matches!(local.format, crate::import::Format::Mp4);
+        let glyph = if has_video { "▶" } else { "♫" };
         self.simple_preview_card(
             SimplePreviewCard {
                 glyph,
@@ -222,6 +229,7 @@ impl Workspace {
                 source_tag: self.locale.text(Text::LocalMediaLabel),
                 source_detail: file_name,
                 cancel_label: Text::ChangeFile,
+                has_video,
             },
             cx,
         )
@@ -239,6 +247,7 @@ impl Workspace {
                 source_tag: self.locale.text(Text::WebMedia),
                 source_detail,
                 cancel_label: Text::ChangeUrl,
+                has_video: false,
             },
             cx,
         )
@@ -336,7 +345,15 @@ impl Workspace {
                     ),
             )
             .child(div().h(px(1.)).bg(rgb(palette.line)))
-            .child(self.preview_model_section(palette, None, cx))
+            .child(self.preview_model_section(
+                palette,
+                PreviewModelContext {
+                    detected_language: None,
+                    has_video: card.has_video,
+                    using_source_subtitles: false,
+                },
+                cx,
+            ))
             .when_some(
                 self.gpu_acceleration_notice(NoticeSurface::Card, cx),
                 |card, notice| card.child(notice),
@@ -347,7 +364,7 @@ impl Workspace {
     fn preview_model_section(
         &self,
         palette: Palette,
-        detected_language: Option<&str>,
+        context: PreviewModelContext<'_>,
         cx: &Context<Self>,
     ) -> Div {
         let ready = self.ready_models();
@@ -358,7 +375,9 @@ impl Workspace {
         let gpu_ready = matches!(self.gpu, GpuState::Ready(_));
         let slow_warning = active_model
             .is_some_and(|kind| self.hardware.may_be_slow(kind, gpu_ready));
-        let non_english = detected_language.is_some_and(|lang| !is_english_language_tag(lang));
+        let non_english = context
+            .detected_language
+            .is_some_and(|lang| !is_english_language_tag(lang));
 
         div()
             .flex()
@@ -396,6 +415,19 @@ impl Workspace {
                             ))
                         },
                     )
+                    .when(context.has_video, |section| {
+                        section.child(self.preview_video_ocr_row(
+                            palette,
+                            context.using_source_subtitles,
+                            cx,
+                        ))
+                    })
+                    .when(context.has_video && self.video_ocr_save_failed, |section| {
+                        section.child(super::preferences::save_error_text(
+                            palette,
+                            self.locale.text(Text::VideoOcrSaveFailed),
+                        ))
+                    })
             })
     }
 
@@ -579,6 +611,66 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn preview_video_ocr_row(
+        &self,
+        palette: Palette,
+        using_source_subtitles: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let checked = self.video_ocr_enabled && !using_source_subtitles;
+        let next_enabled = !self.video_ocr_enabled;
+        let hint = if using_source_subtitles {
+            self.locale.text(Text::VideoOcrSkippedWithSubtitles)
+        } else {
+            self.locale.text(Text::VideoOcrToggleHint)
+        };
+        div()
+            .id("preview-video-ocr-toggle")
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.line))
+            .bg(rgb(palette.surface))
+            .flex()
+            .items_start()
+            .gap_2()
+            .cursor_default()
+            .when(!using_source_subtitles, |row| {
+                row.tab_index(0)
+                    .focus(move |style| style.border_color(rgb(palette.ink)))
+                    .hover(move |style| style.bg(rgb(palette.hover)))
+                    .active(move |style| style.bg(rgb(palette.highlight)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_video_ocr_enabled(next_enabled, cx);
+                    }))
+            })
+            .when(using_source_subtitles, |row| row.opacity(0.55))
+            .child(preview_checkbox(palette, checked))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.ink))
+                            .child(self.locale.text(Text::VideoOcrToggleLabel)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.muted))
+                            .whitespace_normal()
+                            .child(hint),
+                    ),
+            )
     }
 
     fn preview_header(
@@ -1279,6 +1371,14 @@ struct SimplePreviewCard {
     source_tag: &'static str,
     source_detail: String,
     cancel_label: Text,
+    has_video: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewModelContext<'a> {
+    detected_language: Option<&'a str>,
+    has_video: bool,
+    using_source_subtitles: bool,
 }
 
 #[derive(Clone, Copy)]

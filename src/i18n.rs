@@ -479,6 +479,12 @@ define_texts! {
     RetryUpdate,
     SettingsUpdateAvailableTip,
     SettingsUpdateReadyTip,
+    VideoOcrSection,
+    VideoOcrSectionHint,
+    VideoOcrToggleLabel,
+    VideoOcrToggleHint,
+    VideoOcrSkippedWithSubtitles,
+    VideoOcrSaveFailed,
 }
 
 type Catalog = Box<[Box<str>]>;

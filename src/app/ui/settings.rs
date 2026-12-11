@@ -246,6 +246,7 @@ impl Workspace {
             SettingsTab::General => {
                 if self.language_save_failed
                     || self.radial_style_save_failed
+                    || self.video_ocr_save_failed
                     || self.auto_check_updates_save_failed
                     || self.app_update.needs_attention()
                 {
@@ -335,6 +336,18 @@ impl Workspace {
                         self.locale.text(Text::ClickBehaviorHint),
                     ))
                     .child(self.radial_style_settings_picker(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(section_heading(
+                        palette,
+                        self.locale.text(Text::VideoOcrSection),
+                        self.locale.text(Text::VideoOcrSectionHint),
+                    ))
+                    .child(self.video_ocr_settings_toggle(cx)),
             )
             .child(self.update_settings_section(cx))
     }

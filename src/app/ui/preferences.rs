@@ -1,4 +1,4 @@
-use super::{Palette, Workspace, radio_dot};
+use super::{Palette, Workspace, checkbox_box, radio_dot};
 use crate::{
     app_dirs,
     i18n::{Locale, Text},
@@ -101,6 +101,48 @@ impl Workspace {
                 picker.child(save_error_text(
                     palette,
                     self.locale.text(Text::RadialStyleSaveFailed),
+                ))
+            })
+    }
+
+    pub(super) fn video_ocr_settings_toggle(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette();
+        let enabled = self.video_ocr_enabled;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                option_card_base(palette, "settings-video-ocr".into(), enabled)
+                    .items_start()
+                    .child(div().mt(px(3.)).child(checkbox_box(palette, enabled)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(palette.ink))
+                                    .when(enabled, |label| label.font_weight(FontWeight::MEDIUM))
+                                    .child(self.locale.text(Text::VideoOcrToggleLabel)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .whitespace_normal()
+                                    .child(self.locale.text(Text::VideoOcrToggleHint)),
+                            ),
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_video_ocr(cx))),
+            )
+            .when(self.video_ocr_save_failed, |section| {
+                section.child(save_error_text(
+                    palette,
+                    self.locale.text(Text::VideoOcrSaveFailed),
                 ))
             })
     }

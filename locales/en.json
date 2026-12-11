@@ -397,5 +397,11 @@
   "UpdateFailedGeneric": "Could not complete the update. Open the diagnostic log for details and try again.",
   "RetryUpdate": "Retry",
   "SettingsUpdateAvailableTip": "Settings · Update v{} available",
-  "SettingsUpdateReadyTip": "Settings · Update v{} ready to install"
+  "SettingsUpdateReadyTip": "Settings · Update v{} ready to install",
+  "VideoOcrSection": "Video text recognition (OCR)",
+  "VideoOcrSectionHint": "Uses built-in offline Windows OCR on sampled frames to improve proper-noun spelling when no subtitles are used. Processed locally in memory without uploading or saving frames.",
+  "VideoOcrToggleLabel": "Use local video OCR for proper nouns",
+  "VideoOcrToggleHint": "Samples keyframes in memory with Windows OCR to fix on-screen names; nothing is uploaded or saved",
+  "VideoOcrSkippedWithSubtitles": "Skipped when aligning source subtitles",
+  "VideoOcrSaveFailed": "Could not save the video OCR preference. Check that the app folder is writable and try again."
 }
