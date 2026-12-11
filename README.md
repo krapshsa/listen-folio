@@ -48,12 +48,14 @@ ListenFolio/
 
 ## Build from Source
 
-Requirements: Windows 10/11, Rust stable (MSVC), Visual Studio Desktop development with C++, CMake, and LLVM (`winget install --id LLVM.LLVM --exact`).
+See [docs/BUILDING.md](docs/BUILDING.md) for full Windows 10/11 setup instructions (Rust MSVC, Visual Studio C++ Build Tools, Windows SDK, CMake, LLVM, and optional Vulkan SDK), or run the prerequisite checker first:
 
 ```powershell
-# Run the main app (CPU)
-$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo run --release
+# Check build prerequisites (use -Mode Cpu if skipping Vulkan)
+powershell -ExecutionPolicy Bypass -File .\scripts\check-windows-prereqs.ps1
+
+# Build and run the main app (CPU)
+cargo run --release --locked
 ```
 
 To build the Vulkan worker (requires the Windows Vulkan SDK with `VULKAN_SDK` set) or package a release ZIP:

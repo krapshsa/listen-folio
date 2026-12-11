@@ -48,12 +48,14 @@ ListenFolio/
 
 ## 從原始碼建置
 
-需求：Windows 10/11、Rust stable（MSVC）、Visual Studio C++ 桌面開發工具、CMake、LLVM（`winget install --id LLVM.LLVM --exact`）。
+完整的 Windows 10/11 環境安裝步驟（Rust MSVC、Visual Studio C++ Build Tools、Windows SDK、CMake、LLVM 與可選 Vulkan SDK）請參閱 [BUILDING.md](BUILDING.md)，或先執行環境相依性檢查腳本：
 
 ```powershell
-# 執行主程式（CPU）
-$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo run --release
+# 檢查建置環境（純 CPU 可加 -Mode Cpu）
+powershell -ExecutionPolicy Bypass -File .\scripts\check-windows-prereqs.ps1
+
+# 建置並執行主程式（CPU）
+cargo run --release --locked
 ```
 
 若要建置 Vulkan worker（需 Windows Vulkan SDK 並設定 `VULKAN_SDK`）或打包發行檔：

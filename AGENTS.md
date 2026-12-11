@@ -6,6 +6,7 @@
 - Follow the [ListenFolio desktop design rules](DESIGN.md) for toolbar controls, icons, theme colors, and interaction states.
 - Use [verify-listenfolio](.agents/skills/verify-listenfolio/SKILL.md) for end-to-end Windows desktop verification, and [verify-vocab-merge-protocol](.agents/skills/verify-vocab-merge-protocol/SKILL.md) when modifying vocabulary sync or word-merge logic.
 - When upgrading dependencies (especially `whisper-rs`) or editing CMake/build scripts, read [TODO.md](TODO.md) for active upstream workarounds and removal checklists.
+- On a fresh Windows machine, run `powershell -ExecutionPolicy Bypass -File .\scripts\check-windows-prereqs.ps1` and follow [docs/BUILDING.md](docs/BUILDING.md) to install and verify missing build prerequisites before compiling.
 - After completing changes, run `cargo build --release --locked -p listenfolio` and verify the Windows release executable before handing off. For this workspace's local Windows release, keep `target/release/listenfolio-vulkan.exe` beside `target/release/listenfolio.exe` so the bundled Vulkan worker is available next to the app.
 
 ## Git Workflow
