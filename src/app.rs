@@ -18,7 +18,7 @@ use listenfolio_transcription::{
     transcript::{Transcript, TranscriptionControl},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -409,6 +409,7 @@ enum UrlPreview {
     },
     Ready(Box<LoadedPreview>),
     LocalReady(LocalPreview),
+    Mp3Ready(Mp3Preview),
 }
 
 struct LocalPreview {
@@ -416,6 +417,11 @@ struct LocalPreview {
     format: import::Format,
     duration: Option<Duration>,
     default_title: String,
+}
+
+struct Mp3Preview {
+    url: url::Url,
+    name: String,
 }
 
 struct LoadedPreview {
@@ -1252,12 +1258,7 @@ impl Workspace {
             self.import_error(Text::UnsupportedFile, cx);
             return;
         };
-        self.cancel_url_preview_inner();
-        self.error = None;
-        self.url_error = None;
-        self.stopped = false;
-        self.source = None;
-        self.audio = None;
+        self.clear_for_preview();
         let duration = matches!(format, import::Format::Mp3)
             .then(|| listenfolio_transcription::audio::duration(path).ok().flatten())
             .flatten();
@@ -1278,6 +1279,15 @@ impl Workspace {
         cx.notify();
     }
 
+    fn clear_for_preview(&mut self) {
+        self.cancel_url_preview_inner();
+        self.error = None;
+        self.url_error = None;
+        self.stopped = false;
+        self.source = None;
+        self.audio = None;
+    }
+
     fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
         log::warn!(target: "Import", "{error}");
         self.url_error = Some(error);
@@ -1290,19 +1300,34 @@ impl Workspace {
         }
         let source = import::Source::from_url(self.url_input.read(cx).text());
         match source {
-            Ok(source) if source.supports_preview() => self.start_url_preview(source, cx),
-            Ok(source) => self.accept_source(source, cx),
+            Ok(import::Source::Mp3 { url, name, .. }) => self.open_mp3_preview(url, name, cx),
+            Ok(
+                source @ (import::Source::YouTube { .. }
+                | import::Source::X { .. }
+                | import::Source::Web(_)),
+            ) => self.start_url_preview(source, cx),
+            Ok(import::Source::Local { path, .. }) => self.accept_paths(&[path], cx),
             Err(error) => self.import_error(error, cx),
         }
     }
 
+    fn open_mp3_preview(&mut self, url: url::Url, name: String, cx: &mut Context<Self>) {
+        self.clear_for_preview();
+        let default_title = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or(self.locale.text(Text::MediaFile))
+            .to_owned();
+        self.preview_title_input
+            .update(cx, |input, cx| input.edit_text(&default_title, cx));
+        self.url_preview = Some(UrlPreview::Mp3Ready(Mp3Preview { url, name }));
+        cx.notify();
+    }
+
     fn start_url_preview(&mut self, source: import::Source, cx: &mut Context<Self>) {
-        self.cancel_url_preview_inner();
-        self.error = None;
-        self.url_error = None;
-        self.stopped = false;
-        self.source = None;
-        self.audio = None;
+        self.clear_for_preview();
         self.preview_request = self.preview_request.wrapping_add(1);
         let request_id = self.preview_request;
         let control = Arc::new(TranscriptionControl::default());
@@ -1427,6 +1452,17 @@ impl Workspace {
                 self.accept_source(
                     import::Source::Local {
                         path: local.path,
+                        title,
+                    },
+                    cx,
+                );
+            }
+            UrlPreview::Mp3Ready(mp3) => {
+                let title = (!typed_title.is_empty()).then_some(typed_title);
+                self.accept_source(
+                    import::Source::Mp3 {
+                        url: mp3.url,
+                        name: mp3.name,
                         title,
                     },
                     cx,

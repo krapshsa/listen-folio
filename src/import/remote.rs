@@ -106,7 +106,11 @@ pub enum Source {
         path: PathBuf,
         title: Option<String>,
     },
-    Mp3 { url: Url, name: String },
+    Mp3 {
+        url: Url,
+        name: String,
+        title: Option<String>,
+    },
     YouTube { id: String, options: RemoteOptions },
     X {
         id: String,
@@ -144,8 +148,9 @@ impl Source {
             .unwrap_or_default();
         if matches!(Format::from_path(Path::new(name)), Some(Format::Mp3)) {
             return Ok(Self::Mp3 {
-                name: name.to_owned(),
+                name: decode_url_filename(name),
                 url,
+                title: None,
             });
         }
         Ok(Self::Web(WebSource {
@@ -153,10 +158,6 @@ impl Source {
             selection: None,
             options: RemoteOptions::default(),
         }))
-    }
-
-    pub fn supports_preview(&self) -> bool {
-        matches!(self, Self::YouTube { .. } | Self::X { .. } | Self::Web(_))
     }
 
     pub fn with_preview_options(&self, selected: &PreviewItem, options: RemoteOptions) -> Self {
@@ -189,7 +190,8 @@ impl Source {
                 filename: path.file_name().and_then(|name| name.to_str()),
                 ..Default::default()
             }),
-            Self::Mp3 { name, .. } => TranscriptionHints::from_metadata(&MediaMetadata {
+            Self::Mp3 { name, title, .. } => TranscriptionHints::from_metadata(&MediaMetadata {
+                title: title.as_deref(),
                 filename: Some(name),
                 ..Default::default()
             }),
@@ -221,7 +223,12 @@ impl Source {
                         .unwrap_or(locale.text(Text::MediaFile))
                         .to_owned()
                 }),
-            Self::Mp3 { name, .. } => name.clone(),
+            Self::Mp3 { name, title, .. } => title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| name.clone()),
             Self::YouTube { id, options } => options
                 .title
                 .as_deref()
@@ -251,10 +258,18 @@ impl Source {
                         .and_then(|name| name.to_str())
                         .unwrap_or(locale.text(Text::Transcript))
                 }),
-            Self::Mp3 { name, .. } => Path::new(name)
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or(locale.text(Text::Transcript)),
+            Self::Mp3 { name, title, .. } => title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| {
+                    Path::new(name)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::trim)
+                        .filter(|stem| !stem.is_empty())
+                        .unwrap_or(locale.text(Text::Transcript))
+                }),
             Self::YouTube { id, options } | Self::X { id, options, .. } => options
                 .title
                 .as_deref()
@@ -307,6 +322,44 @@ impl Source {
             }),
             Self::Local { .. } => None,
         }
+    }
+}
+
+fn decode_url_filename(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(decoded) {
+        Ok(text)
+            if !text.is_empty()
+                && !text
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\')) =>
+        {
+            text
+        }
+        _ => segment.to_owned(),
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -909,9 +962,29 @@ mod tests {
             "https://youtu.be/invalid/id",
         ] {
             let source = Source::from_url(link).unwrap();
-            assert!(source.supports_preview());
             assert!(matches!(source, Source::Web(web) if web.url.as_str() == link));
         }
+    }
+
+    #[test]
+    fn mp3_source_supports_custom_title_and_percent_decoded_filenames() {
+        let mut source =
+            Source::from_url("https://example.com/podcasts/My%20Episode%20%231.mp3?sig=1")
+                .unwrap();
+        assert_eq!(source.name(Locale::English), "My Episode #1.mp3");
+        assert_eq!(source.stem(Locale::English), "My Episode #1");
+
+        if let Source::Mp3 { title, .. } = &mut source {
+            *title = Some("  Interview with Alice  ".into());
+        } else {
+            panic!("expected Source::Mp3");
+        }
+        assert_eq!(source.name(Locale::English), "Interview with Alice");
+        assert_eq!(source.stem(Locale::English), "Interview with Alice");
+        assert!(
+            !source.hints().is_empty(),
+            "custom MP3 title should populate transcription hints"
+        );
     }
 
     #[test]

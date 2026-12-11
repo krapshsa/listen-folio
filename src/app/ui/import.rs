@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     app::{
-        GpuFailure, GpuState, LoadedPreview, LocalPreview, Model, Transcription,
+        GpuFailure, GpuState, LoadedPreview, LocalPreview, Model, Mp3Preview, Transcription,
         TranscriptionPhase, UrlPreview, Workspace, theme::Palette, transcription::FuzzyEta,
     },
     i18n::{Locale, Text},
@@ -112,6 +112,7 @@ impl Workspace {
             UrlPreview::Loading { source, .. } => self.url_preview_loading(source, cx),
             UrlPreview::Ready(loaded) => self.url_preview_card(loaded, cx),
             UrlPreview::LocalReady(local) => self.local_preview_card(local, cx),
+            UrlPreview::Mp3Ready(mp3) => self.mp3_preview_card(mp3, cx),
         }
     }
 
@@ -200,7 +201,6 @@ impl Workspace {
     }
 
     fn local_preview_card(&self, local: &LocalPreview, cx: &Context<Self>) -> Div {
-        let palette = self.palette();
         let file_name = local
             .path
             .file_name()
@@ -211,7 +211,41 @@ impl Workspace {
             Some(duration) => format!("{} · {}", local.format.label(), timestamp(duration)),
             None => local.format.label().to_owned(),
         };
+        let glyph = match local.format {
+            crate::import::Format::Mp4 => "▶",
+            _ => "♫",
+        };
+        self.simple_preview_card(
+            SimplePreviewCard {
+                glyph,
+                meta_badge,
+                source_tag: self.locale.text(Text::LocalMediaLabel),
+                source_detail: file_name,
+                cancel_label: Text::ChangeFile,
+            },
+            cx,
+        )
+    }
 
+    fn mp3_preview_card(&self, mp3: &Mp3Preview, cx: &Context<Self>) -> Div {
+        let source_detail = match mp3.url.host_str() {
+            Some(host) => format!("{host} · {}", mp3.name),
+            None => mp3.name.clone(),
+        };
+        self.simple_preview_card(
+            SimplePreviewCard {
+                glyph: "♫",
+                meta_badge: crate::import::Format::Mp3.label().to_owned(),
+                source_tag: self.locale.text(Text::WebMedia),
+                source_detail,
+                cancel_label: Text::ChangeUrl,
+            },
+            cx,
+        )
+    }
+
+    fn simple_preview_card(&self, card: SimplePreviewCard, cx: &Context<Self>) -> Div {
+        let palette = self.palette();
         div()
             .mt_7()
             .p_5()
@@ -246,17 +280,14 @@ impl Workspace {
                                 div()
                                     .text_size(px(22.))
                                     .text_color(rgb(palette.muted))
-                                    .child(match local.format {
-                                        crate::import::Format::Mp4 => "▶",
-                                        _ => "♫",
-                                    }),
+                                    .child(card.glyph),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.muted))
-                                    .child(meta_badge),
+                                    .child(card.meta_badge),
                             ),
                     )
                     .child(
@@ -268,20 +299,21 @@ impl Workspace {
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .flex_wrap()
                                     .gap_2()
-                                    .child(preview_tag(
-                                        palette,
-                                        self.locale.text(Text::LocalMediaLabel),
-                                    ))
+                                    .child(
+                                        preview_tag(palette, card.source_tag).flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .flex_1()
                                             .text_size(px(12.))
                                             .text_color(rgb(palette.muted))
                                             .truncate()
-                                            .child(file_name),
+                                            .child(card.source_detail),
                                     ),
                             )
                             .child(
@@ -309,7 +341,7 @@ impl Workspace {
                 self.gpu_acceleration_notice(NoticeSurface::Card, cx),
                 |card, notice| card.child(notice),
             )
-            .child(self.preview_actions(palette, Text::ChangeFile, cx))
+            .child(self.preview_actions(palette, card.cancel_label, cx))
     }
 
     fn preview_model_section(
@@ -1239,6 +1271,14 @@ impl Workspace {
                 bar.child(error_banner(palette, self.locale.text(*error)))
             })
     }
+}
+
+struct SimplePreviewCard {
+    glyph: &'static str,
+    meta_badge: String,
+    source_tag: &'static str,
+    source_detail: String,
+    cancel_label: Text,
 }
 
 #[derive(Clone, Copy)]
