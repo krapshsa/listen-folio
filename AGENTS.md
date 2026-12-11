@@ -7,3 +7,9 @@
 - Use [verify-listenfolio](.agents/skills/verify-listenfolio/SKILL.md) for end-to-end Windows desktop verification, and [verify-vocab-merge-protocol](.agents/skills/verify-vocab-merge-protocol/SKILL.md) when modifying vocabulary sync or word-merge logic.
 - When upgrading dependencies (especially `whisper-rs`) or editing CMake/build scripts, read [TODO.md](TODO.md) for active upstream workarounds and removal checklists.
 - After completing changes, run `cargo build --release --locked -p listenfolio` and verify the Windows release executable before handing off. For this workspace's local Windows release, keep `target/release/listenfolio-vulkan.exe` beside `target/release/listenfolio.exe` so the bundled Vulkan worker is available next to the app.
+
+## Git Workflow
+
+- Commit after every completed change. If follow-up discussion reveals a fix needs further improvement, commit the follow-up revision as a new commit instead of amending or overwriting the previous commit.
+- After making a series of related commits (e.g. an initial change plus follow-up fixes), ask the user whether to squash those commits together.
+- When pushing, by default finish committing all pending changes first, run `git pull origin <current-branch> --rebase`, and then `git push`.
