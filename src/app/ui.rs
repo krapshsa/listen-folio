@@ -109,6 +109,9 @@ impl Render for Workspace {
                     } else if view.word_menu.is_some() || view.word_gesture.is_some() {
                         view.dismiss_word_radial(window, cx);
                         cx.stop_propagation();
+                    } else if view.phrase_popover.is_some() {
+                        view.dismiss_phrase_popover(cx);
+                        cx.stop_propagation();
                     } else if view.speed_menu_open {
                         view.close_speed_menu(window, cx);
                         cx.stop_propagation();

@@ -297,6 +297,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.phrase_popover = None;
         self.sidebar_status.open_tab = Some(tab);
         self.sidebar_status.return_focus = return_focus;
         window.focus(&self.sidebar_status.panel_focus, cx);

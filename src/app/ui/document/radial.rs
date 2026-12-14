@@ -450,6 +450,7 @@ impl Workspace {
             preview: WordDirection::Center,
         });
         self.word_copy_bubble = None;
+        self.phrase_popover = None;
         self.export_menu_open = false;
         cx.notify();
     }
@@ -472,10 +473,12 @@ impl Workspace {
                         ) && (state.word_menu.is_some()
                             || state.word_gesture.is_some()
                             || state.word_copy_bubble.is_some()
+                            || state.phrase_popover.is_some()
                             || (state.editing_word.is_some() && !state.saving_document))
                         {
                             view.update(cx, |view, cx| {
                                 view.word_copy_bubble = None;
+                                view.dismiss_phrase_popover(cx);
                                 view.dismiss_word_radial(window, cx);
                                 view.cancel_word_edit(window, cx);
                             });
@@ -551,7 +554,8 @@ impl Workspace {
             }
             WordDirection::Left => self.start_word_edit(word, window, cx),
             WordDirection::Right => {
-                self.lookup_word(word.span.row, word.span.start_column, window, cx)
+                self.lookup_word(word.span.row, word.span.start_column, window, cx);
+                self.open_phrase_popover(word, cx);
             }
             WordDirection::Down | WordDirection::Outside => {}
         }

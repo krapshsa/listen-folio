@@ -9,6 +9,7 @@ use crate::import::{Source, SourceLink, SourcePlatform};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
+mod phrase_popover;
 mod playback;
 mod radial;
 mod row;
@@ -61,6 +62,7 @@ impl Workspace {
         let entity = cx.weak_entity();
         let rows = Arc::clone(document);
         let editing = self.editing_word;
+        let phrase_popover = self.active_phrase_popover().map(|(popover, _)| popover);
         let document_rename = self
             .history_rename
             .as_ref()
@@ -202,6 +204,12 @@ impl Workspace {
                                     let active_column = active
                                         .filter(|(active_row, _)| *active_row == row)
                                         .map(|(_, column)| column);
+                                    let phrase_preview = phrase_popover
+                                        .and_then(|popover| popover.hovered_span)
+                                        .filter(|span| span.row == row);
+                                    let phrase_anchor_column = phrase_popover
+                                        .filter(|popover| popover.card_position.0 == row)
+                                        .map(|popover| popover.card_position.1);
                                     TranscriptRow {
                                         document: Arc::clone(&rows),
                                         workspace: entity.clone(),
@@ -213,6 +221,8 @@ impl Workspace {
                                         active_column,
                                         cx,
                                         editing.filter(|edit| edit.span.row == row),
+                                        phrase_preview,
+                                        phrase_anchor_column,
                                     )
                                     .into_any_element()
                                 })
@@ -227,6 +237,7 @@ impl Workspace {
             .child(self.player_bar(layout.stack_player, cx))
             .children(self.word_radial(window, cx))
             .children(self.word_edit_popover(window, cx))
+            .children(self.phrase_popover(window, cx))
             .children(self.word_copy_bubble(window))
     }
 
@@ -459,6 +470,7 @@ impl Workspace {
                         if view.export_menu_open {
                             view.speed_menu_open = false;
                             view.speed_slider_dragging = false;
+                            view.phrase_popover = None;
                             window.focus(&view.export_menu_focus, cx);
                         } else {
                             window.focus(&view.export_button_focus, cx);
@@ -586,6 +598,7 @@ impl Workspace {
             .child(self.player_bar(false, cx))
             .children(self.word_radial(window, cx))
             .children(self.word_edit_popover(window, cx))
+            .children(self.phrase_popover(window, cx))
             .children(self.word_copy_bubble(window))
     }
 
@@ -639,9 +652,15 @@ impl Workspace {
         document: &Arc<Document>,
         cx: &Context<Self>,
     ) -> Option<Div> {
+        let active_popover = self.active_phrase_popover().map(|(popover, _)| popover);
         let cue = self
             .editing_word
             .and_then(|edit| document.cue_for_word(edit.span.row, edit.span.start_column))
+            .or_else(|| {
+                active_popover.and_then(|popover| {
+                    document.cue_for_word(popover.card_position.0, popover.card_position.1)
+                })
+            })
             .or_else(|| document.cue_at(self.position))?
             .clone();
         let palette = self.palette();
@@ -650,6 +669,15 @@ impl Workspace {
                 && cue.range_for_column(edit.span.start_column).is_some()
                 && cue.range_for_column(edit.span.end_column).is_some()
         });
+        let phrase_preview = active_popover
+            .and_then(|popover| popover.hovered_span)
+            .filter(|span| span.row == cue.row);
+        let phrase_anchor_column = active_popover
+            .filter(|popover| {
+                popover.card_position.0 == cue.row
+                    && cue.range_for_column(popover.card_position.1).is_some()
+            })
+            .map(|popover| popover.card_position.1);
         Some(
             div()
                 .absolute()
@@ -675,7 +703,13 @@ impl Workspace {
                                 palette,
                                 cue,
                             }
-                            .render(self.active_word, editing, &self.vocabulary),
+                            .render(
+                                self.active_word,
+                                editing,
+                                phrase_preview,
+                                phrase_anchor_column,
+                                &self.vocabulary,
+                            ),
                         ),
                 ),
         )

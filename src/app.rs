@@ -350,6 +350,50 @@ struct WordMenu {
     anchor: Point<Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhrasePopover {
+    card_position: (usize, usize),
+    anchor: Point<Pixels>,
+    line_height: Pixels,
+    hovered_span: Option<document::WordSpan>,
+}
+
+impl PhrasePopover {
+    fn set_hover(&mut self, span: Option<document::WordSpan>) -> bool {
+        if self.hovered_span == span {
+            return false;
+        }
+        self.hovered_span = span;
+        true
+    }
+
+    fn needs_anchor_sync(
+        self,
+        card_position: (usize, usize),
+        anchor: Point<Pixels>,
+        line_height: Pixels,
+    ) -> bool {
+        self.card_position == card_position
+            && ((self.anchor.x - anchor.x).abs() > px(1.)
+                || (self.anchor.y - anchor.y).abs() > px(1.)
+                || (self.line_height - line_height).abs() > px(1.))
+    }
+
+    fn sync_anchor(
+        &mut self,
+        card_position: (usize, usize),
+        anchor: Point<Pixels>,
+        line_height: Pixels,
+    ) -> bool {
+        if !self.needs_anchor_sync(card_position, anchor, line_height) {
+            return false;
+        }
+        self.anchor = anchor;
+        self.line_height = line_height;
+        true
+    }
+}
+
 enum RenameState {
     Editing(Option<Text>),
     Saving,
@@ -510,6 +554,7 @@ pub struct Workspace {
     word_gesture: Option<ui::WordGesture>,
     word_copy_bubble: Option<ui::WordCopyBubble>,
     word_copy_bubble_id: u64,
+    phrase_popover: Option<PhrasePopover>,
     vocabulary: Vec<vocabulary::Card>,
     vocabulary_open: bool,
     vocabulary_motion: motion::ScalarAnimator,
@@ -839,6 +884,7 @@ impl Workspace {
             word_gesture: None,
             word_copy_bubble: None,
             word_copy_bubble_id: 0,
+            phrase_popover: None,
             vocabulary: Vec::new(),
             vocabulary_open: true,
             vocabulary_motion: motion::ScalarAnimator::new(1., VOCABULARY_TRANSITION_DURATION),
@@ -1511,6 +1557,7 @@ impl Workspace {
         self.word_menu = None;
         self.word_gesture = None;
         self.word_copy_bubble = None;
+        self.phrase_popover = None;
         self.vocabulary.clear();
         self.vocabulary_scroll = ScrollHandle::new();
         self.vocabulary_error = None;
@@ -2664,6 +2711,7 @@ impl Workspace {
             && self.editing_word.is_none()
             && self.word_menu.is_none()
             && self.word_gesture.is_none()
+            && self.phrase_popover.is_none()
             && !self.list.is_scrollbar_dragging()
             && row != self.active_word.map(|(row, _)| row)
             && let Some(row) = row
@@ -2747,7 +2795,76 @@ impl Workspace {
         self.source.as_ref().map(|source| source.name(self.locale))
     }
 
+    fn active_phrase_popover(
+        &self,
+    ) -> Option<(PhrasePopover, &[dictionary::PhraseSuggestion])> {
+        if !self.can_import()
+            || self.saving_document
+            || self.editing_word.is_some()
+            || self.word_menu.is_some()
+        {
+            return None;
+        }
+        let popover = self.phrase_popover?;
+        let card = self
+            .vocabulary
+            .iter()
+            .find(|card| card.lookup.position() == popover.card_position)?;
+        (!card.suggestions.is_empty()).then_some((popover, card.suggestions.as_slice()))
+    }
+
+    fn open_phrase_popover(&mut self, word: WordEdit, cx: &mut Context<Self>) {
+        let next = self
+            .vocabulary
+            .iter()
+            .find(|card| card.lookup.span().contains(word.span.row, word.span.start_column))
+            .filter(|card| !card.suggestions.is_empty())
+            .map(|card| PhrasePopover {
+                card_position: card.lookup.position(),
+                anchor: word.anchor,
+                line_height: word.line_height,
+                hovered_span: None,
+            });
+        if self.phrase_popover != next {
+            self.phrase_popover = next;
+            cx.notify();
+        }
+    }
+
+    fn dismiss_phrase_popover(&mut self, cx: &mut Context<Self>) {
+        if self.phrase_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn set_phrase_popover_hover(
+        &mut self,
+        span: Option<document::WordSpan>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popover) = &mut self.phrase_popover
+            && popover.set_hover(span)
+        {
+            cx.notify();
+        }
+    }
+
+    fn sync_phrase_popover_anchor(
+        &mut self,
+        card_position: (usize, usize),
+        anchor: Point<Pixels>,
+        line_height: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popover) = &mut self.phrase_popover
+            && popover.sync_anchor(card_position, anchor, line_height)
+        {
+            cx.notify();
+        }
+    }
+
     fn start_word_edit(&mut self, mut word: WordEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.phrase_popover = None;
         let Some(document) = self
             .transcript
             .as_ref()
@@ -3019,6 +3136,7 @@ impl Workspace {
         {
             return;
         }
+        self.phrase_popover = None;
         self.ensure_dictionaries_loaded(cx);
         let has_current = self.transcript.is_some() && !self.shows_import_page();
         let default_scope = if has_current && !self.vocabulary.is_empty() {
@@ -3316,6 +3434,7 @@ impl Workspace {
     fn dismiss_video_layout_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.word_menu = None;
         self.word_gesture = None;
+        self.phrase_popover = None;
         if self.editing_word.is_some() && !self.saving_document {
             self.cancel_word_edit(window, cx);
         }
@@ -3700,5 +3819,34 @@ mod tests {
         job.begin_audit();
         assert!(matches!(job.phase, TranscriptionPhase::AuditingWithParakeet));
         assert_eq!(job.recognizing_eta(), None);
+    }
+
+    #[test]
+    fn phrase_popover_updates_hover_and_syncs_anchor_beyond_threshold() {
+        let mut popover = PhrasePopover {
+            card_position: (1, 2),
+            anchor: gpui::point(px(200.), px(140.)),
+            line_height: px(26.),
+            hovered_span: None,
+        };
+        let span = document::WordSpan {
+            row: 1,
+            start_column: 2,
+            end_column: 3,
+        };
+
+        assert!(!popover.set_hover(None));
+        assert!(popover.set_hover(Some(span)));
+        assert!(!popover.set_hover(Some(span)));
+        assert_eq!(popover.hovered_span, Some(span));
+        assert!(popover.set_hover(None));
+        assert_eq!(popover.hovered_span, None);
+
+        assert!(!popover.sync_anchor((1, 2), gpui::point(px(201.), px(140.5)), px(26.5)));
+        assert!(!popover.sync_anchor((1, 3), gpui::point(px(300.), px(240.)), px(28.)));
+        assert!(popover.sync_anchor((1, 2), gpui::point(px(220.), px(140.)), px(26.)));
+        assert_eq!(popover.anchor, gpui::point(px(220.), px(140.)));
+        assert!(popover.sync_anchor((1, 2), gpui::point(px(220.), px(140.)), px(28.)));
+        assert_eq!(popover.line_height, px(28.));
     }
 }

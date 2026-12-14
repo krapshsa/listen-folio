@@ -426,6 +426,7 @@ impl Workspace {
                 persisted: false,
             },
         );
+        self.phrase_popover = None;
         self.vocabulary_selection = Some(target_position);
         self.vocabulary_scroll.scroll_to_top_of_item(slot);
         self.open_vocabulary_panel(window, cx);
@@ -445,6 +446,7 @@ impl Workspace {
             card.suggestions =
                 suggestions_for_document(transcript, card.lookup.span(), language, indices);
         }
+        self.prune_phrase_popover();
     }
 
     fn refresh_vocabulary_suggestions(&mut self) {
@@ -455,6 +457,14 @@ impl Workspace {
             card.suggestions =
                 suggestions_for_document(transcript, card.lookup.span(), language, indices);
         }
+        self.prune_phrase_popover();
+    }
+
+    fn prune_phrase_popover(&mut self) {
+        self.phrase_popover = self.phrase_popover.filter(|popover| {
+            self.card_index(popover.card_position)
+                .is_some_and(|index| !self.vocabulary[index].suggestions.is_empty())
+        });
     }
 
     pub(super) fn play_vocabulary_word(
@@ -525,6 +535,7 @@ impl Workspace {
         span: WordSpan,
         saved_vocabulary: Option<Vec<Lookup>>,
     ) {
+        self.phrase_popover = None;
         if !span.is_merged() {
             self.refresh_vocabulary_suggestions();
             return;
@@ -568,6 +579,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.phrase_popover = None;
         if self.active_entry.is_some() {
             if self.vocabulary_sync.in_flight_removal != Some(position) {
                 self.vocabulary_sync.queue_removal(position);
@@ -752,6 +764,7 @@ impl Workspace {
         self.vocabulary_selection = self
             .vocabulary_selection
             .filter(|&position| self.card_index(position).is_some());
+        self.prune_phrase_popover();
     }
 }
 

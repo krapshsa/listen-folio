@@ -59,6 +59,8 @@ impl TranscriptRow {
         active_column: Option<usize>,
         cx: &App,
         editing: Option<WordEdit>,
+        phrase_preview: Option<WordSpan>,
+        phrase_anchor_column: Option<usize>,
     ) -> impl IntoElement {
         let Some(segment) = self.document.transcript.segments.get(self.row) else {
             return document_width().id(("transcript-row", self.row));
@@ -74,7 +76,13 @@ impl TranscriptRow {
                     row.border_t_1().border_color(rgb(self.palette.line))
                 })
                 .child(self.timestamp_button(start))
-                .child(self.paragraph(active_column, editing, cx)),
+                .child(self.paragraph(
+                    active_column,
+                    editing,
+                    phrase_preview,
+                    phrase_anchor_column,
+                    cx,
+                )),
         )
     }
 
@@ -102,6 +110,8 @@ impl TranscriptRow {
         self,
         active_column: Option<usize>,
         editing: Option<WordEdit>,
+        phrase_preview: Option<WordSpan>,
+        phrase_anchor_column: Option<usize>,
         cx: &App,
     ) -> Stateful<Div> {
         let (text, word_ranges) = {
@@ -138,7 +148,7 @@ impl TranscriptRow {
                 vocabulary_number: self.palette.vocabulary_number,
             },
         }
-        .render(active_column, editing)
+        .render(active_column, editing, phrase_preview, phrase_anchor_column)
         .flex_1()
         .min_w_0()
     }
@@ -149,6 +159,8 @@ impl SubtitleOverlay {
         self,
         active_word: Option<(usize, usize)>,
         editing: Option<WordEdit>,
+        phrase_preview: Option<WordSpan>,
+        phrase_anchor_column: Option<usize>,
         vocabulary: &[VocabularyCard],
     ) -> Stateful<Div> {
         let active_column = active_word
@@ -180,7 +192,7 @@ impl SubtitleOverlay {
                 vocabulary_number: self.palette.caption_vocabulary_number,
             },
         }
-        .render(active_column, editing)
+        .render(active_column, editing, phrase_preview, phrase_anchor_column)
     }
 }
 
@@ -222,6 +234,24 @@ fn lookup_marks_for(
         .collect()
 }
 
+fn phrase_preview_byte_range(
+    text: &str,
+    span: WordSpan,
+    row: usize,
+    column_offset: usize,
+    word_ranges: &[Range<usize>],
+) -> Option<Range<usize>> {
+    let block_end = column_offset + word_ranges.len().checked_sub(1)?;
+    if span.row != row || span.end_column < column_offset || span.start_column > block_end {
+        return None;
+    }
+    let local_start = span.start_column.saturating_sub(column_offset);
+    let local_end = span.end_column.min(block_end) - column_offset;
+    let byte_start = word_ranges.get(local_start)?.start;
+    let byte_end = word_ranges.get(local_end)?.end;
+    (byte_start < byte_end).then(|| core_byte_range(text, byte_start..byte_end))
+}
+
 impl InteractiveWordText {
     fn range_for_column(&self, column: usize) -> Option<Range<usize>> {
         column
@@ -229,12 +259,31 @@ impl InteractiveWordText {
             .and_then(|local| self.word_ranges.get(local).cloned())
     }
 
-    fn render(self, active_column: Option<usize>, editing: Option<WordEdit>) -> Stateful<Div> {
+    fn render(
+        self,
+        active_column: Option<usize>,
+        editing: Option<WordEdit>,
+        phrase_preview: Option<WordSpan>,
+        phrase_anchor_column: Option<usize>,
+    ) -> Stateful<Div> {
         let edit_range = editing.and_then(|edit| {
             let start = self.range_for_column(edit.span.start_column)?.start;
             let end = self.range_for_column(edit.span.end_column)?.end;
             (start < end).then(|| core_byte_range(&self.text, start..end))
         });
+        let preview_range = if edit_range.is_none() {
+            phrase_preview.and_then(|span| {
+                phrase_preview_byte_range(
+                    self.text.as_ref(),
+                    span,
+                    self.row,
+                    self.column_offset,
+                    &self.word_ranges,
+                )
+            })
+        } else {
+            None
+        };
         let mut highlights = Vec::new();
         if let Some(range) = edit_range {
             highlights.push((
@@ -251,13 +300,29 @@ impl InteractiveWordText {
                     ..Default::default()
                 },
             ));
+        } else if let Some(range) = preview_range.clone() {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    background_color: Some(
+                        Hsla::from(rgb(self.style.vocabulary_number)).opacity(0.18),
+                    ),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(rgb(self.style.vocabulary_number).into()),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
         }
-        let active_in_edit = active_column.is_some_and(|column| {
+        let active_covered = active_column.is_some_and(|column| {
             editing.is_some_and(|edit| {
                 column >= edit.span.start_column && column <= edit.span.end_column
-            })
+            }) || (preview_range.is_some()
+                && phrase_preview.is_some_and(|span| span.contains(self.row, column)))
         });
-        if !active_in_edit
+        if !active_covered
             && let Some(range) = active_column
                 .and_then(|column| self.range_for_column(column))
                 .map(|range| core_byte_range(&self.text, range))
@@ -276,6 +341,12 @@ impl InteractiveWordText {
         let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
+        let phrase_anchor = phrase_anchor_column.and_then(|column| {
+            let range = self
+                .range_for_column(column)
+                .map(|range| core_byte_range(self.text.as_ref(), range))?;
+            Some(((self.row, column), range))
+        });
         let marks: Vec<VocabularyMark> = self
             .marks
             .into_iter()
@@ -285,6 +356,10 @@ impl InteractiveWordText {
             })
             .collect();
         let style = self.style;
+        let anchor_workspace = self.workspace.clone();
+        let anchor_document = Arc::clone(&self.document);
+        let anchor_layout = layout.clone();
+        let anchor_text = self.text.clone();
         let target = WordTarget {
             document: self.document,
             row: self.row,
@@ -327,6 +402,16 @@ impl InteractiveWordText {
                     display_text,
                     marks,
                     style.vocabulary_number,
+                ))
+            })
+            .when_some(phrase_anchor, |paragraph, (card_position, range)| {
+                paragraph.child(phrase_anchor_sync(
+                    anchor_workspace,
+                    anchor_document,
+                    anchor_layout,
+                    anchor_text,
+                    card_position,
+                    range,
                 ))
             })
             .when_some(editing, |paragraph, edit| {
@@ -744,6 +829,64 @@ fn vocabulary_marks(
     .size_full()
 }
 
+fn phrase_anchor_sync(
+    workspace: WeakEntity<Workspace>,
+    document: Arc<Document>,
+    layout: TextLayout,
+    text: SharedString,
+    card_position: (usize, usize),
+    range: Range<usize>,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, _, cx| {
+            let Some(first) = first_visual_segment(&layout, text.as_ref(), range) else {
+                return;
+            };
+            if first.end_x <= first.start.x {
+                return;
+            }
+            let anchor = point(
+                ((first.start.x + first.end_x) / 2.).round(),
+                first.start.y.round(),
+            );
+            let line_height = layout.line_height();
+            let needs_sync = workspace
+                .read_with(cx, |view, _| {
+                    view.transcript
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &document))
+                        && view.phrase_popover.is_some_and(|popover| {
+                            popover.needs_anchor_sync(card_position, anchor, line_height)
+                        })
+                })
+                .unwrap_or(false);
+            if needs_sync {
+                let workspace = workspace.clone();
+                let document = Arc::clone(&document);
+                cx.defer(move |cx| {
+                    let _ = workspace.update(cx, |view, cx| {
+                        if view
+                            .transcript
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &document))
+                        {
+                            view.sync_phrase_popover_anchor(
+                                card_position,
+                                anchor,
+                                line_height,
+                                cx,
+                            );
+                        }
+                    });
+                });
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
     let Some(slice) = text.get(range.clone()) else {
         return range;
@@ -757,8 +900,8 @@ fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        WordSpan, core_byte_range, lookup_mark_for_span, trim_range_whitespace,
-        wrapped_line_intervals,
+        WordSpan, core_byte_range, lookup_mark_for_span, phrase_preview_byte_range,
+        trim_range_whitespace, wrapped_line_intervals,
     };
 
     #[test]
@@ -820,5 +963,31 @@ mod tests {
         assert_eq!(single.range, 4..10);
         assert!(single.show_number);
         assert!(!single.underline);
+    }
+
+    #[test]
+    fn phrase_preview_byte_range_strips_outer_punctuation_and_clamps_across_cues() {
+        let paragraph = "We \"picked it up.\"";
+        let ranges = [0..2, 3..10, 11..13, 14..18];
+        let phrase = WordSpan {
+            row: 0,
+            start_column: 1,
+            end_column: 3,
+        };
+        let full = phrase_preview_byte_range(paragraph, phrase, 0, 0, &ranges).unwrap();
+        assert_eq!(&paragraph[full], "picked it up");
+
+        let cue1_text = "We \"picked it";
+        let cue1_ranges = [0..2, 3..10, 11..13];
+        let cue1 = phrase_preview_byte_range(cue1_text, phrase, 0, 0, &cue1_ranges).unwrap();
+        assert_eq!(&cue1_text[cue1], "picked it");
+
+        let cue2_text = "up.\" now";
+        let cue2_ranges = [0..4, 5..8];
+        let cue2 = phrase_preview_byte_range(cue2_text, phrase, 0, 3, &cue2_ranges).unwrap();
+        assert_eq!(&cue2_text[cue2], "up");
+
+        assert!(phrase_preview_byte_range(paragraph, phrase, 1, 0, &ranges).is_none());
+        assert!(phrase_preview_byte_range(cue2_text, phrase, 0, 4, &cue2_ranges).is_none());
     }
 }

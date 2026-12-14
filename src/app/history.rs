@@ -823,6 +823,7 @@ impl Workspace {
         self.word_menu = None;
         self.word_gesture = None;
         self.editing_word = None;
+        self.phrase_popover = None;
         self.begin_history_rename(
             HistoryTarget {
                 entry,
@@ -1067,6 +1068,7 @@ impl Workspace {
         }
         self.history_open_request = self.history_open_request.wrapping_add(1);
         let request_id = self.history_open_request;
+        self.phrase_popover = None;
         self.opening_history = Some(OpeningHistory {
             request_id,
             folder: entry.folder.clone(),
