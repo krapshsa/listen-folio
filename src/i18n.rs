@@ -104,6 +104,8 @@ define_texts! {
     Vocabulary,
     VocabularyEmpty,
     Headword,
+    PhraseSuggestions,
+    PhraseSuggestionTip,
     NoDefinition,
     DictionaryNotDownloaded,
     DictionaryNotInstalledHint,

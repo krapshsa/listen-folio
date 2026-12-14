@@ -4,7 +4,7 @@ use super::{
 };
 use crate::app::{
     Workspace,
-    dictionary::OnlineDictionary,
+    dictionary::{OnlineDictionary, PhraseSuggestion},
     vocabulary::{Card, StorageError},
 };
 use crate::i18n::Text;
@@ -325,6 +325,13 @@ impl Workspace {
                         .child(self.locale.text(message))
                 }
             })
+            .when(!card.suggestions.is_empty(), |card_el| {
+                card_el.child(self.vocabulary_phrase_suggestions(
+                    position,
+                    &card.suggestions,
+                    cx,
+                ))
+            })
             .when_some(start, |card, start| {
                 card.child(
                     outline_button(
@@ -351,6 +358,101 @@ impl Workspace {
                         Some(self.online_dictionary_link(position, dict, url.to_string()))
                     })),
             )
+    }
+
+    fn vocabulary_phrase_suggestions(
+        &self,
+        position: (usize, usize),
+        suggestions: &[PhraseSuggestion],
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette();
+        let can_upgrade = self.can_import() && !self.saving_document;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.muted))
+                    .child(self.locale.text(Text::PhraseSuggestions)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(suggestions.iter().enumerate().map(|(chip_index, suggestion)| {
+                        self.vocabulary_phrase_chip(
+                            position,
+                            chip_index,
+                            suggestion,
+                            can_upgrade,
+                            cx,
+                        )
+                    })),
+            )
+    }
+
+    fn vocabulary_phrase_chip(
+        &self,
+        position: (usize, usize),
+        chip_index: usize,
+        suggestion: &PhraseSuggestion,
+        can_upgrade: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.palette();
+        let span = suggestion.span;
+        let id = SharedString::from(format!(
+            "phrase-suggestion-{}-{}-{}",
+            position.0, position.1, chip_index
+        ));
+        let detail = if suggestion.headword != suggestion.surface.to_ascii_lowercase() {
+            format!("{} ({})", suggestion.surface, suggestion.headword)
+        } else {
+            suggestion.surface.clone()
+        };
+        let tip: SharedString = self
+            .locale
+            .with_value(Text::PhraseSuggestionTip, detail)
+            .into();
+        div()
+            .id(id)
+            .max_w_full()
+            .px(px(7.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(palette.line))
+            .bg(rgb(palette.panel))
+            .text_size(px(12.))
+            .text_color(rgb(palette.vocabulary_number))
+            .whitespace_normal()
+            .cursor_default()
+            .tab_index(0)
+            .tab_stop(can_upgrade)
+            .tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
+            .when(!can_upgrade, |chip| chip.opacity(0.5))
+            .when(can_upgrade, |chip| {
+                chip.hover(move |style| {
+                    style
+                        .bg(rgb(palette.hover))
+                        .border_color(rgb(palette.outline))
+                })
+                .active(move |style| {
+                    style
+                        .bg(rgb(palette.highlight))
+                        .border_color(rgb(palette.outline))
+                })
+                .focus(move |style| style.border_color(rgb(palette.ink)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.upgrade_vocabulary_to_phrase(position, span, window, cx);
+                    cx.notify();
+                }))
+            })
+            .child(suggestion.label())
     }
 
     fn online_dictionary_link(

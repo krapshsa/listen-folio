@@ -23,6 +23,8 @@
   "Vocabulary": "單字卡",
   "VocabularyEmpty": "在逐字稿中向右拖曳單字，即可查詢字典並新增單字卡。",
   "Headword": "詞條原形：{}",
+  "PhraseSuggestions": "句中片語",
+  "PhraseSuggestionTip": "切換為片語「{}」",
   "NoDefinition": "離線字典中沒有這個詞。",
   "DictionaryNotDownloaded": "尚未下載離線詞庫。",
   "DictionaryNotInstalledHint": "尚未下載「{}」離線詞庫，前往字典設定下載即可離線查詞。",

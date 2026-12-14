@@ -11,7 +11,6 @@ use gpui::{Context, FocusHandle, Pixels, Point, Window, px};
 use listenfolio_transcription::transcript::{Transcript, TranscriptionHints};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write as _},
     path::{Path, PathBuf},
@@ -291,15 +290,37 @@ impl Entry {
         let previous_len = saved.len();
         saved.retain(|lookup| Some(lookup.position()) != removed);
         let removed_from_disk = saved.len() != previous_len;
-        let remaining_len = saved.len();
-        let mut positions = saved.iter().map(Lookup::position).collect::<HashSet<_>>();
-        saved.extend(
-            pending
-                .filter(|lookup| Some(lookup.position()) != removed)
-                .filter(|lookup| positions.insert(lookup.position()))
-                .cloned(),
-        );
-        if removed_from_disk || saved.len() != remaining_len {
+        let mut changed = false;
+        for incoming in pending {
+            if Some(incoming.position()) == removed {
+                continue;
+            }
+            if saved.iter().any(|existing| existing == incoming) {
+                continue;
+            }
+            let incoming_span = incoming.span();
+            let mut replaced = false;
+            let mut index = 0;
+            while index < saved.len() {
+                if saved[index].span().overlaps(incoming_span) {
+                    if !replaced {
+                        saved[index] = incoming.clone();
+                        replaced = true;
+                        index += 1;
+                    } else {
+                        saved.remove(index);
+                    }
+                    changed = true;
+                } else {
+                    index += 1;
+                }
+            }
+            if !replaced {
+                saved.push(incoming.clone());
+                changed = true;
+            }
+        }
+        if removed_from_disk || changed {
             write_json(&self.folder.join(VOCABULARY), &saved)?;
         }
         Ok(saved)
@@ -1816,6 +1837,48 @@ mod tests {
         let reloaded_vocab = entry.load_vocabulary()?;
         assert_eq!(reloaded_doc.paragraphs.len(), doc.paragraphs.len());
         assert_eq!(reloaded_vocab, vocab);
+        Ok(())
+    }
+
+    #[test]
+    fn update_vocabulary_replaces_overlapping_cards_in_place() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let entry = archived_entry(sandbox.path())?;
+
+        let word_zero = Lookup::single(0, 0, "She".into());
+        let word_one = Lookup::single(0, 1, "picked".into());
+        let word_five = Lookup::single(0, 5, "quickly".into());
+        entry.update_vocabulary([word_zero.clone(), word_one, word_five.clone()].iter(), None)?;
+
+        let phrase = Lookup::from_span(
+            WordSpan {
+                row: 0,
+                start_column: 1,
+                end_column: 3,
+            },
+            "picked it up".into(),
+        );
+        let after_same_start = entry.update_vocabulary(std::iter::once(&phrase), None)?;
+        assert_eq!(
+            after_same_start,
+            vec![word_zero.clone(), phrase.clone(), word_five.clone()]
+        );
+
+        let entry2 = archived_entry(sandbox.path())?;
+        let word_three = Lookup::single(0, 3, "up".into());
+        entry2.update_vocabulary([word_zero.clone(), word_three.clone()].iter(), None)?;
+        let after_earlier_start = entry2.update_vocabulary(std::iter::once(&phrase), None)?;
+        assert_eq!(after_earlier_start, vec![word_zero.clone(), phrase.clone()]);
+
+        let entry3 = archived_entry(sandbox.path())?;
+        let picked = Lookup::single(0, 1, "picked".into());
+        entry3.update_vocabulary(
+            [word_zero.clone(), picked, word_five.clone(), word_three].iter(),
+            None,
+        )?;
+        let collapsed = entry3.update_vocabulary(std::iter::once(&phrase), None)?;
+        assert_eq!(collapsed, vec![word_zero, phrase, word_five]);
+        assert_eq!(entry3.load_vocabulary()?, collapsed);
         Ok(())
     }
 }

@@ -23,6 +23,8 @@
   "Vocabulary": "单词卡",
   "VocabularyEmpty": "在逐字稿中向右拖动单词，即可查词并添加单词卡。",
   "Headword": "词条原形：{}",
+  "PhraseSuggestions": "句中短语",
+  "PhraseSuggestionTip": "切换为短语「{}」",
   "NoDefinition": "离线词典中没有这个词。",
   "DictionaryNotDownloaded": "尚未下载离线词库。",
   "DictionaryNotInstalledHint": "尚未下载“{}”离线词库，前往词典设置下载即可离线查词。",

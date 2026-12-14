@@ -3,6 +3,7 @@ mod apkg;
 use super::{
     Document,
     dictionary::{self, DictionaryLanguage, DictionaryPack, PackIndex},
+    document::WordSpan,
     history::Entry as HistoryEntry,
     vocabulary::{Card as VocabularyCard, Lookup},
 };
@@ -354,15 +355,15 @@ impl PreviewCard {
         document: &Document,
         source_title: &str,
     ) -> Self {
-        let position = card.lookup.position();
-        let sentence = extract_sentence(document, position.0, position.1)
+        let span = card.lookup.span();
+        let sentence = extract_sentence(document, span)
             .unwrap_or_else(|| SentenceParts {
                 before: String::new(),
                 target: card.entry.word.clone(),
                 after: String::new(),
             });
         let timestamp = document
-            .word_at(position.0, position.1)
+            .word_at(span.row, span.start_column)
             .map(|word| format_timestamp(word.start))
             .unwrap_or_default();
         Self {
@@ -555,17 +556,20 @@ impl CardCollector<'_> {
         let deck_name = self.settings.deck_for_transcript(source.title);
         let source_tag = sanitize_tag(source.title);
         for lookup in source.lookups {
-            let (row, column) = lookup.position();
-            let Some(word_token) = source.document.word_at(row, column) else {
+            let span = lookup.span();
+            let Some(word_token) = source.document.word_at(span.row, span.start_column) else {
                 continue;
             };
+            if source.document.word_at(span.row, span.end_column).is_none() {
+                continue;
+            }
             let Some(entry) =
                 dictionary::Entry::from_transcript(lookup.text(), self.language, self.indices)
             else {
                 continue;
             };
-            let sentence = extract_sentence(source.document, row, column);
-            let guid = stable_guid(source.created_at, row, column, &entry.word);
+            let sentence = extract_sentence(source.document, span);
+            let guid = stable_guid(source.created_at, span.row, span.start_column, &entry.word);
             let mut tags = vec!["listenfolio".to_owned()];
             if !source_tag.is_empty() {
                 tags.push(source_tag.clone());
@@ -612,26 +616,22 @@ fn ensure_required_indices(
     indices
 }
 
-pub(super) fn extract_sentence(
-    document: &Document,
-    row: usize,
-    column: usize,
-) -> Option<SentenceParts> {
-    let segment = document.transcript.segments.get(row)?;
-    if column >= segment.words.len() {
+pub(super) fn extract_sentence(document: &Document, span: WordSpan) -> Option<SentenceParts> {
+    let segment = document.transcript.segments.get(span.row)?;
+    if span.start_column > span.end_column || span.end_column >= segment.words.len() {
         return None;
     }
 
-    let mut start = column;
-    while start > 0 && column - start < SENTENCE_WINDOW_WORDS {
+    let mut start = span.start_column;
+    while start > 0 && span.start_column - start < SENTENCE_WINDOW_WORDS {
         if ends_sentence(&segment.words[start - 1].text) {
             break;
         }
         start -= 1;
     }
 
-    let mut end = column;
-    while end + 1 < segment.words.len() && end - column < SENTENCE_WINDOW_WORDS {
+    let mut end = span.end_column;
+    while end + 1 < segment.words.len() && end - span.end_column < SENTENCE_WINDOW_WORDS {
         if ends_sentence(&segment.words[end].text) {
             break;
         }
@@ -639,28 +639,25 @@ pub(super) fn extract_sentence(
     }
 
     let mut before = String::new();
-    for (offset, word) in segment.words[start..column].iter().enumerate() {
+    for (offset, word) in segment.words[start..span.start_column].iter().enumerate() {
         if offset > 0 && word.space_before {
             before.push(' ');
         }
         before.push_str(&word.text);
     }
 
-    let target_word = &segment.words[column];
-    if column > start && target_word.space_before {
+    let first_word = &segment.words[span.start_column];
+    if span.start_column > start && first_word.space_before {
         before.push(' ');
     }
 
-    let (lead, core, trail) = split_word_punctuation(&target_word.text);
+    let raw_target = document.range_text(span)?;
+    let (lead, core, trail) = split_word_punctuation(&raw_target);
     before.push_str(lead);
-    let target = if core.is_empty() {
-        target_word.text.clone()
-    } else {
-        core.to_owned()
-    };
-
+    let target_core = (!core.is_empty()).then(|| core.to_owned());
     let mut after = String::from(trail);
-    for word in &segment.words[(column + 1)..=end] {
+    let target = target_core.unwrap_or(raw_target);
+    for word in &segment.words[(span.end_column + 1)..=end] {
         if word.space_before {
             after.push(' ');
         }
@@ -1036,10 +1033,65 @@ mod tests {
             }],
         });
 
-        let parts = extract_sentence(&doc, 0, 3).expect("sentence extracted");
+        let parts = extract_sentence(&doc, WordSpan::single(0, 3)).expect("sentence extracted");
         assert_eq!(parts.before, "Stay ");
         assert_eq!(parts.target, "resilient");
         assert_eq!(parts.after, ", always!");
+    }
+
+    #[test]
+    fn extracts_sentence_for_contiguous_and_separable_phrases() {
+        let doc = Document::from_paragraphs(Transcript {
+            duration: Duration::from_secs(12),
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(12),
+                words: vec![
+                    sample_word("Intro.", false, 0),
+                    sample_word("I", true, 500),
+                    sample_word("can't", true, 800),
+                    sample_word("\"put", true, 1100),
+                    sample_word("up", true, 1400),
+                    sample_word("with\"", true, 1700),
+                    sample_word("this!", true, 2000),
+                    sample_word("She", true, 2600),
+                    sample_word("picked", true, 2900),
+                    sample_word("it", true, 3200),
+                    sample_word("up,", true, 3500),
+                    sample_word("quickly.", true, 3800),
+                ],
+            }],
+        });
+
+        let contiguous = extract_sentence(
+            &doc,
+            WordSpan {
+                row: 0,
+                start_column: 3,
+                end_column: 5,
+            },
+        )
+        .expect("contiguous phrase sentence extracted");
+        assert_eq!(contiguous.before, "I can't \"");
+        assert_eq!(contiguous.target, "put up with");
+        assert_eq!(contiguous.after, "\" this!");
+
+        let separable = extract_sentence(
+            &doc,
+            WordSpan {
+                row: 0,
+                start_column: 8,
+                end_column: 10,
+            },
+        )
+        .expect("separable phrase sentence extracted");
+        assert_eq!(separable.before, "She ");
+        assert_eq!(separable.target, "picked it up");
+        assert_eq!(separable.after, ", quickly.");
+        assert_eq!(
+            format!("{}{{{{c1::{}}}}}{}", separable.before, separable.target, separable.after),
+            "She {{c1::picked it up}}, quickly."
+        );
     }
 
     #[test]

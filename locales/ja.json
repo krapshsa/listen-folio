@@ -23,6 +23,8 @@
   "Vocabulary": "単語カード",
   "VocabularyEmpty": "文字起こしの単語を右にドラッグすると、辞書で検索して単語カードに追加できます。",
   "Headword": "見出し語：{}",
+  "PhraseSuggestions": "文中のフレーズ",
+  "PhraseSuggestionTip": "フレーズ「{}」に切り替え",
   "NoDefinition": "オフライン辞書にこの単語はありません。",
   "DictionaryNotDownloaded": "オフライン辞書が未ダウンロードです。",
   "DictionaryNotInstalledHint": "「{}」のオフライン辞書をダウンロードすると、ここで意味を表示できます。",

@@ -23,6 +23,8 @@
   "Vocabulary": "Vocabulary cards",
   "VocabularyEmpty": "Drag a word to the right in the transcript to look it up and add a card.",
   "Headword": "Headword: {}",
+  "PhraseSuggestions": "Phrases in context",
+  "PhraseSuggestionTip": "Switch to phrase “{}”",
   "NoDefinition": "No entry in the offline dictionary.",
   "DictionaryNotDownloaded": "Offline dictionary not downloaded.",
   "DictionaryNotInstalledHint": "Download “{}” in Dictionary settings for offline definitions.",

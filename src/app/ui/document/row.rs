@@ -34,6 +34,13 @@ struct WordTextStyle {
     vocabulary_number: u32,
 }
 
+struct VocabularyMark {
+    range: Range<usize>,
+    number: usize,
+    show_number: bool,
+    underline: bool,
+}
+
 struct InteractiveWordText {
     id: ElementId,
     document: Arc<Document>,
@@ -42,7 +49,7 @@ struct InteractiveWordText {
     column_offset: usize,
     text: SharedString,
     word_ranges: Arc<[Range<usize>]>,
-    marks: Vec<(Range<usize>, usize)>,
+    marks: Vec<VocabularyMark>,
     style: WordTextStyle,
 }
 
@@ -177,24 +184,40 @@ impl SubtitleOverlay {
     }
 }
 
+fn lookup_mark_for_span(
+    span: WordSpan,
+    number: usize,
+    row: usize,
+    column_offset: usize,
+    word_ranges: &[Range<usize>],
+) -> Option<VocabularyMark> {
+    let block_end = column_offset + word_ranges.len().checked_sub(1)?;
+    if span.row != row || span.end_column < column_offset || span.start_column > block_end {
+        return None;
+    }
+    let local_start = span.start_column.saturating_sub(column_offset);
+    let local_end = span.end_column.min(block_end) - column_offset;
+    let byte_start = word_ranges.get(local_start)?.start;
+    let byte_end = word_ranges.get(local_end)?.end;
+    (byte_start < byte_end).then_some(VocabularyMark {
+        range: byte_start..byte_end,
+        number,
+        show_number: span.start_column >= column_offset,
+        underline: span.is_phrase(),
+    })
+}
+
 fn lookup_marks_for(
     vocabulary: &[VocabularyCard],
     row: usize,
     column_offset: usize,
     word_ranges: &[Range<usize>],
-) -> Vec<(Range<usize>, usize)> {
+) -> Vec<VocabularyMark> {
     vocabulary
         .iter()
         .enumerate()
         .filter_map(|(index, card)| {
-            let (card_row, column) = card.lookup.position();
-            if card_row != row {
-                return None;
-            }
-            column
-                .checked_sub(column_offset)
-                .and_then(|local| word_ranges.get(local))
-                .map(|range| (range.clone(), index + 1))
+            lookup_mark_for_span(card.lookup.span(), index + 1, row, column_offset, word_ranges)
         })
         .collect()
 }
@@ -253,10 +276,13 @@ impl InteractiveWordText {
         let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
-        let marks: Vec<(Range<usize>, usize)> = self
+        let marks: Vec<VocabularyMark> = self
             .marks
             .into_iter()
-            .map(|(range, number)| (core_byte_range(&self.text, range), number))
+            .map(|mark| VocabularyMark {
+                range: core_byte_range(&self.text, mark.range),
+                ..mark
+            })
             .collect();
         let style = self.style;
         let target = WordTarget {
@@ -644,10 +670,16 @@ fn paint_dashes(
     }
 }
 
+struct ShapedVocabularyMark {
+    range: Range<usize>,
+    label: Option<ShapedLine>,
+    underline: bool,
+}
+
 fn vocabulary_marks(
     layout: TextLayout,
     text: SharedString,
-    marks: Vec<(Range<usize>, usize)>,
+    marks: Vec<VocabularyMark>,
     color: u32,
 ) -> impl IntoElement {
     canvas(
@@ -655,32 +687,53 @@ fn vocabulary_marks(
             let font = window.text_style().font();
             marks
                 .into_iter()
-                .map(|(range, number)| {
-                    let label = number.to_string();
-                    let run = TextRun {
-                        len: label.len(),
-                        font: font.clone(),
-                        color: rgb(color).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = window
-                        .text_system()
-                        .shape_line(label.into(), px(9.), &[run], None);
-                    (range, line)
+                .map(|mark| {
+                    let label = mark.show_number.then(|| {
+                        let label = mark.number.to_string();
+                        let run = TextRun {
+                            len: label.len(),
+                            font: font.clone(),
+                            color: rgb(color).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        window
+                            .text_system()
+                            .shape_line(label.into(), px(9.), &[run], None)
+                    });
+                    ShapedVocabularyMark {
+                        range: mark.range,
+                        label,
+                        underline: mark.underline,
+                    }
                 })
                 .collect::<Vec<_>>()
         },
         move |_, marks, window, cx| {
+            let line_height = layout.line_height();
+            let underline_color = Hsla::from(rgb(color)).opacity(0.65);
             let mut cache = None;
-            for (range, label) in marks {
-                if let Some(segment) = visual_segments_cached(&layout, text.as_ref(), range, &mut cache)
-                    .into_iter()
-                    .next()
-                {
-                    let origin = point(segment.start.x, segment.start.y - px(6.));
+            for mark in marks {
+                let segments =
+                    visual_segments_cached(&layout, text.as_ref(), mark.range, &mut cache);
+                if let (Some(label), Some(first)) = (mark.label, segments.first()) {
+                    let origin = point(first.start.x, first.start.y - px(6.));
                     let _ = label.paint(origin, px(10.), TextAlign::Left, None, window, cx);
+                }
+                if mark.underline {
+                    for segment in segments {
+                        let width = segment.end_x - segment.start.x;
+                        if width > px(0.) {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(segment.start.x, segment.start.y + line_height - px(4.)),
+                                    size(width, px(1.5)),
+                                ),
+                                underline_color,
+                            ));
+                        }
+                    }
                 }
             }
         },
@@ -703,7 +756,10 @@ fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{core_byte_range, trim_range_whitespace, wrapped_line_intervals};
+    use super::{
+        WordSpan, core_byte_range, lookup_mark_for_span, trim_range_whitespace,
+        wrapped_line_intervals,
+    };
 
     #[test]
     fn core_byte_range_excludes_outer_punctuation_and_keeps_inner_marks() {
@@ -732,5 +788,37 @@ mod tests {
             .map(|(ix, _)| ix)
             .collect();
         assert_eq!(matching, vec![1]);
+    }
+
+    #[test]
+    fn lookup_mark_for_span_covers_full_phrase_and_clamps_across_cues() {
+        let phrase = WordSpan {
+            row: 0,
+            start_column: 1,
+            end_column: 3,
+        };
+        let full_ranges = [0..3, 4..10, 11..13, 14..16];
+        let full = lookup_mark_for_span(phrase, 2, 0, 0, &full_ranges).unwrap();
+        assert_eq!(full.range, 4..16);
+        assert_eq!(full.number, 2);
+        assert!(full.show_number);
+        assert!(full.underline);
+
+        let cue1_ranges = [0..3, 4..10, 11..13];
+        let cue1 = lookup_mark_for_span(phrase, 2, 0, 0, &cue1_ranges).unwrap();
+        assert_eq!(cue1.range, 4..13);
+        assert!(cue1.show_number);
+        assert!(cue1.underline);
+
+        let cue2_ranges = [0..2, 3..10];
+        let cue2 = lookup_mark_for_span(phrase, 2, 0, 3, &cue2_ranges).unwrap();
+        assert_eq!(cue2.range, 0..2);
+        assert!(!cue2.show_number);
+        assert!(cue2.underline);
+
+        let single = lookup_mark_for_span(WordSpan::single(0, 1), 1, 0, 0, &full_ranges).unwrap();
+        assert_eq!(single.range, 4..10);
+        assert!(single.show_number);
+        assert!(!single.underline);
     }
 }

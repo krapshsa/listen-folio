@@ -26,6 +26,28 @@ impl WordSpan {
         self.end_column > self.start_column
     }
 
+    pub(super) const fn is_phrase(self) -> bool {
+        self.end_column > self.start_column
+    }
+
+    pub(super) const fn row_and_start(self) -> (usize, usize) {
+        (self.row, self.start_column)
+    }
+
+    pub(super) const fn contains(self, row: usize, column: usize) -> bool {
+        self.row == row && column >= self.start_column && column <= self.end_column
+    }
+
+    pub(super) const fn overlaps(self, other: Self) -> bool {
+        self.row == other.row
+            && self.start_column <= other.end_column
+            && other.start_column <= self.end_column
+    }
+
+    pub(super) const fn word_count(self) -> usize {
+        self.end_column.saturating_sub(self.start_column) + 1
+    }
+
     pub(super) const fn removed_count(self) -> usize {
         self.end_column.saturating_sub(self.start_column)
     }
