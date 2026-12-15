@@ -1,3 +1,4 @@
+use super::strip_possessive;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -76,7 +77,7 @@ impl TranscriptionHints {
     /// Merges proper-noun terms extracted from on-screen video OCR lines without
     /// overriding higher-priority metadata terms. Returns the newly added terms.
     pub fn merge_ocr_lines(&mut self, lines: &[String]) -> Vec<String> {
-        let mut collector = HintCollector::from_existing(self);
+        let mut collector = HintCollector::from_existing(std::mem::take(self));
         let before = collector.terms.len();
 
         for line in lines {
@@ -165,13 +166,13 @@ impl TranscriptionHints {
                 combined_terms.push(term);
             }
         }
-        for term in &self.terms {
+        for term in std::mem::take(&mut self.terms) {
             if combined_terms.len() >= MAX_USER_CONTEXT_TERMS {
                 break;
             }
             let key = term.to_ascii_lowercase();
             if seen.insert(key) {
-                combined_terms.push(term.clone());
+                combined_terms.push(term);
             }
         }
 
@@ -180,13 +181,13 @@ impl TranscriptionHints {
             .iter()
             .map(|phrase| phrase.to_ascii_lowercase())
             .collect();
-        for phrase in &self.phrases {
+        for phrase in std::mem::take(&mut self.phrases) {
             if combined_phrases.len() >= MAX_HINTS_PHRASES {
                 break;
             }
             let key = phrase.to_ascii_lowercase();
             if phrase_seen.insert(key) {
-                combined_phrases.push(phrase.clone());
+                combined_phrases.push(phrase);
             }
         }
 
@@ -223,21 +224,21 @@ impl HintCollector {
         }
     }
 
-    fn from_existing(hints: &TranscriptionHints) -> Self {
+    fn from_existing(hints: TranscriptionHints) -> Self {
         let mut collector = Self::with_max_terms(hints.terms.len().max(MAX_HINTS_TERMS));
-        for term in &hints.terms {
+        for term in hints.terms {
             let key = term.to_ascii_lowercase();
             if !collector.term_index.contains_key(&key) {
                 collector.term_index.insert(key.clone(), collector.terms.len());
                 collector.term_counts.insert(key, 1);
-                collector.terms.push(term.clone());
+                collector.terms.push(term);
             }
         }
-        for phrase in &hints.phrases {
+        for phrase in hints.phrases {
             let key = phrase.to_ascii_lowercase();
             if !collector.phrase_index.contains_key(&key) {
                 collector.phrase_index.insert(key, collector.phrases.len());
-                collector.phrases.push(phrase.clone());
+                collector.phrases.push(phrase);
             }
         }
         collector
@@ -262,31 +263,9 @@ impl HintCollector {
     }
 
     fn add_user_term(&mut self, raw: &str) {
-        let cleaned = clean_entity_edges(raw);
-        let char_count = cleaned.chars().count();
-        if !(2..=48).contains(&char_count) || looks_like_url_or_noise(&cleaned) {
-            return;
-        }
-        let words: Vec<&str> = cleaned.split_whitespace().collect();
-        if words.is_empty() || words.len() > MAX_TERM_WORDS {
-            return;
-        }
-        if words.iter().all(|word| is_stop_word(word) || is_role_word(word)) {
-            return;
-        }
-        let key = cleaned.to_ascii_lowercase();
-        *self.term_counts.entry(key.clone()).or_insert(0) += 1;
-        if let Some(&existing) = self.term_index.get(&key) {
-            if casing_score(&cleaned) > casing_score(&self.terms[existing]) {
-                self.terms[existing] = cleaned;
-            }
-            return;
-        }
-        if self.terms.len() < self.max_terms {
-            self.term_index.insert(key, self.terms.len());
-            self.terms.push(cleaned);
-        }
+        self.insert_term(raw, Some(48), false);
     }
+
     fn collect_ocr_segment(&mut self, text: &str) {
         let mut scratch = HintCollector::default();
         scratch.collect_prose(text, ProseStyle::Title);
@@ -311,18 +290,23 @@ impl HintCollector {
     }
 
     fn add_term(&mut self, raw: &str) {
+        self.insert_term(raw, None, true);
+    }
+
+    fn insert_term(&mut self, raw: &str, max_chars: Option<usize>, require_worthy_single: bool) {
         let cleaned = clean_entity_edges(raw);
-        if cleaned.is_empty() || cleaned.chars().count() < 2 {
-            return;
-        }
-        if looks_like_url_or_noise(&cleaned) {
+        let char_count = cleaned.chars().count();
+        if char_count < 2
+            || max_chars.is_some_and(|max| char_count > max)
+            || looks_like_url_or_noise(&cleaned)
+        {
             return;
         }
         let words: Vec<&str> = cleaned.split_whitespace().collect();
         if words.is_empty() || words.len() > MAX_TERM_WORDS {
             return;
         }
-        if words.len() == 1 && !is_worthy_single_word(words[0]) {
+        if require_worthy_single && words.len() == 1 && !is_worthy_single_word(words[0]) {
             return;
         }
         if words.iter().all(|word| is_stop_word(word) || is_role_word(word)) {
@@ -777,13 +761,6 @@ fn normalize_filename(filename: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn strip_possessive(word: &str) -> &str {
-    word.strip_suffix("'s")
-        .or_else(|| word.strip_suffix("’s"))
-        .or_else(|| word.strip_suffix("'S"))
-        .unwrap_or(word)
-}
-
 fn clean_entity_edges(text: &str) -> String {
     text.trim()
         .trim_matches(|ch: char| {
@@ -841,8 +818,14 @@ fn has_digit(word: &str) -> bool {
 }
 
 fn is_acronym(word: &str) -> bool {
-    let letters: Vec<char> = word.chars().filter(|ch| ch.is_alphabetic()).collect();
-    letters.len() >= 2 && letters.len() <= 8 && letters.iter().all(|ch| ch.is_uppercase())
+    let mut count = 0usize;
+    for ch in word.chars().filter(|ch| ch.is_alphabetic()) {
+        if !ch.is_uppercase() {
+            return false;
+        }
+        count += 1;
+    }
+    (2..=8).contains(&count)
 }
 
 fn is_camel_case(word: &str) -> bool {
@@ -1399,9 +1382,15 @@ fn looks_like_ocr_noise(segment: &str) -> bool {
 }
 
 fn normalize_ocr_all_caps(segment: &str) -> String {
-    let letters: Vec<char> = segment.chars().filter(|ch| ch.is_alphabetic()).collect();
-    let upper = letters.iter().filter(|ch| ch.is_uppercase()).count();
-    if letters.is_empty() || upper * 100 < letters.len() * 80 {
+    let mut total = 0usize;
+    let mut upper = 0usize;
+    for ch in segment.chars().filter(|ch| ch.is_alphabetic()) {
+        total += 1;
+        if ch.is_uppercase() {
+            upper += 1;
+        }
+    }
+    if total == 0 || upper * 100 < total * 80 {
         return segment.to_owned();
     }
 

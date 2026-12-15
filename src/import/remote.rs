@@ -210,79 +210,51 @@ impl Source {
         }
     }
 
+    fn custom_title(&self) -> Option<&str> {
+        let title = match self {
+            Self::Local { title, .. } | Self::Mp3 { title, .. } => title.as_deref(),
+            Self::YouTube { options, .. } | Self::X { options, .. } => options.title.as_deref(),
+            Self::Web(web) => web.options.title.as_deref(),
+        };
+        title.map(str::trim).filter(|value| !value.is_empty())
+    }
+
     pub fn name(&self, locale: Locale) -> String {
+        if let Some(title) = self.custom_title() {
+            return title.to_owned();
+        }
         match self {
-            Self::Local { path, title } => title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(locale.text(Text::MediaFile))
-                        .to_owned()
-                }),
-            Self::Mp3 { name, title, .. } => title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| name.clone()),
-            Self::YouTube { id, options } => options
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("YouTube · {id}")),
-            Self::X { id, options, .. } => options
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("X · {id}")),
+            Self::Local { path, .. } => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(locale.text(Text::MediaFile))
+                .to_owned(),
+            Self::Mp3 { name, .. } => name.clone(),
+            Self::YouTube { id, .. } => format!("YouTube · {id}"),
+            Self::X { id, .. } => format!("X · {id}"),
             Self::Web(_) => self.stem(locale).to_owned(),
         }
     }
 
     pub fn stem(&self, locale: Locale) -> &str {
+        if let Some(title) = self.custom_title() {
+            return title;
+        }
         match self {
-            Self::Local { path, title } => title
-                .as_deref()
+            Self::Local { path, .. } => path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or(locale.text(Text::Transcript)),
+            Self::Mp3 { name, .. } => Path::new(name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(locale.text(Text::Transcript))
-                }),
-            Self::Mp3 { name, title, .. } => title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| {
-                    Path::new(name)
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .map(str::trim)
-                        .filter(|stem| !stem.is_empty())
-                        .unwrap_or(locale.text(Text::Transcript))
-                }),
-            Self::YouTube { id, options } | Self::X { id, options, .. } => options
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(id),
-            Self::Web(WebSource { url, options, .. }) => options
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .or_else(|| url.host_str())
-                .unwrap_or(locale.text(Text::MediaFile)),
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or(locale.text(Text::Transcript)),
+            Self::YouTube { id, .. } | Self::X { id, .. } => id,
+            Self::Web(WebSource { url, .. }) => {
+                url.host_str().unwrap_or(locale.text(Text::MediaFile))
+            }
         }
     }
 
@@ -779,17 +751,17 @@ fn load_downloaded_subtitles(
         log::warn!(target: "Import", "Source subtitles for language {lang} were not downloaded; falling back to speech recognition.");
         return None;
     };
-    let mut bytes = Vec::new();
-    let read_result = File::open(&path)
-        .and_then(|file| file.take(MAX_SUBTITLE_FILE_BYTES + 1).read_to_end(&mut bytes));
-    if let Err(error) = read_result {
-        log::warn!(target: "Import", "Failed to read source subtitle file: {error}");
-        return None;
-    }
-    if bytes.len() as u64 > MAX_SUBTITLE_FILE_BYTES {
-        log::warn!(target: "Import", "Source subtitle file exceeds size limit; falling back to speech recognition.");
-        return None;
-    }
+    let bytes = match super::read_file_bounded(&path, MAX_SUBTITLE_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(super::BoundedReadError::Io(error)) => {
+            log::warn!(target: "Import", "Failed to read source subtitle file: {error}");
+            return None;
+        }
+        Err(super::BoundedReadError::TooLarge) => {
+            log::warn!(target: "Import", "Source subtitle file exceeds size limit; falling back to speech recognition.");
+            return None;
+        }
+    };
     let content = String::from_utf8_lossy(&bytes);
     let cues = parse_subtitles(&content);
     if cues.is_empty() {
@@ -807,19 +779,22 @@ fn find_downloaded_media(directory: &Path, candidates: &[(&str, bool)]) -> Optio
         .find(|(path, _)| path.is_file())
 }
 
+const X_LOGIN_REQUIRED_PATTERNS: &[&str] = &[
+    "nsfw",
+    "age-restricted",
+    "age restricted",
+    "requires authentication",
+    "protected",
+    "login",
+    "log in",
+    "cookies",
+];
+
 fn classify_x_download_error(details: &str) -> Option<Text> {
     let lower = details.to_ascii_lowercase();
     if lower.contains("no video could be found") {
         Some(Text::XNoVideo)
-    } else if lower.contains("nsfw")
-        || lower.contains("age-restricted")
-        || lower.contains("age restricted")
-        || lower.contains("requires authentication")
-        || lower.contains("protected")
-        || lower.contains("login")
-        || lower.contains("log in")
-        || lower.contains("cookies")
-    {
+    } else if contains_any(&lower, X_LOGIN_REQUIRED_PATTERNS) {
         Some(Text::XLoginRequired)
     } else {
         None

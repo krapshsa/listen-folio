@@ -1,8 +1,13 @@
 use super::{
-    RefineReport, Segment, Transcript, TranscriptionHints, Word, needs_joining_space, refine,
-    split_word_pieces,
+    RefineReport, Segment, Transcript, TranscriptionHints, Word, joined_equals, levenshtein_slice,
+    needs_joining_space, normalize_word, refine, split_word_pieces,
 };
-use std::{collections::HashMap, time::Duration};
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    time::Duration,
+};
 
 const MAX_USER_CONTEXT_BYTES: usize = 512 * 1024;
 const MAX_ANCHOR_OCCURRENCES: usize = 4;
@@ -58,13 +63,11 @@ pub fn apply_user_context(
 ) -> UserContextReport {
     let trimmed = raw_context.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        let mut readable = transcript.clone().into_readable_paragraphs();
-        let refine_report = refine(&mut readable, hints);
-        *transcript = readable;
+        let (total_asr_words, refine_report) = finish_without_alignment(transcript, hints);
         return UserContextReport {
             mode: None,
             matched_asr_words: 0,
-            total_asr_words: count_words(transcript),
+            total_asr_words,
             refine_report,
         };
     }
@@ -82,9 +85,7 @@ pub fn apply_user_context(
 
     let ref_tokens = tokenize_reference_text(trimmed);
     if ref_tokens.len() < MIN_MATCHED_WORDS_FOR_ALIGN {
-        let mut readable = transcript.clone().into_readable_paragraphs();
-        let refine_report = refine(&mut readable, hints);
-        *transcript = readable;
+        let (_, refine_report) = finish_without_alignment(transcript, hints);
         return UserContextReport {
             mode: Some(UserContextMode::NotesOnly),
             matched_asr_words: 0,
@@ -111,9 +112,7 @@ pub fn apply_user_context(
     };
 
     if mode == UserContextMode::NotesOnly {
-        let mut readable = transcript.clone().into_readable_paragraphs();
-        let refine_report = refine(&mut readable, hints);
-        *transcript = readable;
+        let (_, refine_report) = finish_without_alignment(transcript, hints);
         return UserContextReport {
             mode: Some(mode),
             matched_asr_words: plan.matched_asr_words,
@@ -130,6 +129,21 @@ pub fn apply_user_context(
         total_asr_words,
         refine_report,
     }
+}
+
+fn finish_without_alignment(
+    transcript: &mut Transcript,
+    hints: &TranscriptionHints,
+) -> (usize, RefineReport) {
+    let owned = Transcript {
+        duration: transcript.duration,
+        segments: std::mem::take(&mut transcript.segments),
+    };
+    let mut readable = owned.into_readable_paragraphs();
+    let refine_report = refine(&mut readable, hints);
+    let total_asr_words = count_words(&readable);
+    *transcript = readable;
+    (total_asr_words, refine_report)
 }
 
 #[derive(Clone)]
@@ -188,7 +202,11 @@ fn flatten_asr_words(transcript: &Transcript) -> Vec<AsrToken> {
 
 fn tokenize_reference_text(raw: &str) -> Vec<RefToken> {
     let bounded = truncate_utf8_bytes(raw, MAX_USER_CONTEXT_BYTES);
-    let cleaned = bounded.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: Cow<'_, str> = if bounded.contains('\r') {
+        Cow::Owned(bounded.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(bounded)
+    };
     let mut tokens: Vec<RefToken> = Vec::new();
     let mut pending_paragraph_break = false;
 
@@ -377,9 +395,9 @@ fn strip_inline_urls_and_timestamps(line: &str) -> String {
 }
 
 fn find_monotonic_anchors(asr: &[AsrToken], reference: &[RefToken]) -> Vec<Anchor> {
-    let mut candidates = collect_ngram_anchors(asr, reference, 3, MAX_ANCHOR_OCCURRENCES);
+    let mut candidates = collect_ngram_anchors::<3>(asr, reference, MAX_ANCHOR_OCCURRENCES);
     if candidates.len() < 4 || asr.len() < 40 {
-        let bigrams = collect_ngram_anchors(asr, reference, 2, 2);
+        let bigrams = collect_ngram_anchors::<2>(asr, reference, 2);
         candidates.extend(bigrams);
     }
     if candidates.is_empty() {
@@ -399,19 +417,18 @@ fn find_monotonic_anchors(asr: &[AsrToken], reference: &[RefToken]) -> Vec<Ancho
     merge_overlapping_anchors(chain)
 }
 
-fn collect_ngram_anchors(
+fn collect_ngram_anchors<const N: usize>(
     asr: &[AsrToken],
     reference: &[RefToken],
-    n: usize,
     max_occ: usize,
 ) -> Vec<Anchor> {
-    if asr.len() < n || reference.len() < n {
+    if asr.len() < N || reference.len() < N {
         return Vec::new();
     }
 
-    let mut asr_map: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
-    for i in 0..=asr.len() - n {
-        let key: Vec<&str> = (0..n).map(|k| asr[i + k].norm.as_str()).collect();
+    let mut asr_map: HashMap<[&str; N], Vec<usize>> = HashMap::new();
+    for i in 0..=asr.len() - N {
+        let key: [&str; N] = std::array::from_fn(|k| asr[i + k].norm.as_str());
         if key.iter().any(|part| part.is_empty()) {
             continue;
         }
@@ -421,9 +438,9 @@ fn collect_ngram_anchors(
         }
     }
 
-    let mut ref_map: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
-    for j in 0..=reference.len() - n {
-        let key: Vec<&str> = (0..n).map(|k| reference[j + k].norm.as_str()).collect();
+    let mut ref_map: HashMap<[&str; N], Vec<usize>> = HashMap::new();
+    for j in 0..=reference.len() - N {
+        let key: [&str; N] = std::array::from_fn(|k| reference[j + k].norm.as_str());
         if !asr_map.contains_key(&key) {
             continue;
         }
@@ -449,7 +466,7 @@ fn collect_ngram_anchors(
                 anchors.push(Anchor {
                     asr_start: a,
                     ref_start: r,
-                    len: n,
+                    len: N,
                 });
             }
         }
@@ -482,8 +499,7 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
 
     // Pending updates indexed by asr_end so we only insert an anchor into the BIT once
     // current asr_start >= prev.asr_end (strictly non-overlapping in ASR).
-    let mut pending: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
-    let mut pending_cursor = 0usize;
+    let mut pending: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(candidates.len());
 
     // Also allow consecutive overlapping anchors on the exact same diagonal (a+1, r+1)
     // to extend seamlessly by looking up exact previous diagonal match.
@@ -493,14 +509,13 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
 
     for (idx, anchor) in candidates.iter().enumerate() {
         // Flush all anchors whose asr_end <= anchor.asr_start.
-        if pending_cursor < pending.len() {
-            pending[pending_cursor..].sort_by_key(|&(asr_end, _)| asr_end);
-            while pending_cursor < pending.len() && pending[pending_cursor].0 <= anchor.asr_start {
-                let (_, prev_idx) = pending[pending_cursor];
-                let end_pos = coord_index(candidates[prev_idx].ref_start + candidates[prev_idx].len);
-                bit_update(&mut bit, end_pos, (dp_score[prev_idx], Some(prev_idx)));
-                pending_cursor += 1;
+        while let Some(&Reverse((asr_end, prev_idx))) = pending.peek() {
+            if asr_end > anchor.asr_start {
+                break;
             }
+            pending.pop();
+            let end_pos = coord_index(candidates[prev_idx].ref_start + candidates[prev_idx].len);
+            bit_update(&mut bit, end_pos, (dp_score[prev_idx], Some(prev_idx)));
         }
 
         let start_pos = coord_index(anchor.ref_start);
@@ -516,7 +531,7 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
                 dp_score[idx] = diag_score;
                 dp_prev[idx] = Some(prev_idx);
                 diag_last.insert((anchor.asr_start, anchor.ref_start), idx);
-                pending.push((anchor.asr_start + anchor.len, idx));
+                pending.push(Reverse((anchor.asr_start + anchor.len, idx)));
                 if dp_score[idx] > best_overall.0 {
                     best_overall = (dp_score[idx], Some(idx));
                 }
@@ -538,7 +553,7 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
         dp_score[idx] = score;
         dp_prev[idx] = best_prev_idx;
         diag_last.insert((anchor.asr_start, anchor.ref_start), idx);
-        pending.push((anchor.asr_start + anchor.len, idx));
+        pending.push(Reverse((anchor.asr_start + anchor.len, idx)));
 
         if score > best_overall.0 {
             best_overall = (score, Some(idx));
@@ -814,6 +829,13 @@ fn align_edge_gap(
         return None;
     }
 
+    let accepts_edge = |matched_count: usize, used_ref_prefix: usize| {
+        let quality = matched_count as f32 / asr.len() as f32;
+        let short_fix =
+            asr.len() <= 3 && used_ref_prefix <= 4 && used_ref_prefix > 0 && matched_count >= 1;
+        quality >= 0.45 || short_fix
+    };
+
     // For leading edge, align reversed so trailing unmatched reference header notes are free to skip.
     // For trailing edge, align forward so trailing unmatched reference footer notes are free to skip.
     if side == EdgeSide::Leading {
@@ -821,9 +843,7 @@ fn align_edge_gap(
         let rev_ref: Vec<RefToken> = reference.iter().rev().cloned().collect();
         let (matched_ref_for_asr, matched_count, used_ref_prefix) =
             semi_global_dp(&rev_asr, &rev_ref)?;
-        let quality = matched_count as f32 / asr.len() as f32;
-        let short_fix = asr.len() <= 3 && used_ref_prefix <= 4 && used_ref_prefix > 0 && matched_count >= 1;
-        if quality < 0.45 && !short_fix {
+        if !accepts_edge(matched_count, used_ref_prefix) {
             return None;
         }
         // Map back to forward order over the exact suffix of `reference` used.
@@ -838,9 +858,7 @@ fn align_edge_gap(
         Some((words, matched_count))
     } else {
         let (ref_spans, matched_count, used_ref_prefix) = semi_global_dp(asr, reference)?;
-        let quality = matched_count as f32 / asr.len() as f32;
-        let short_fix = asr.len() <= 3 && used_ref_prefix <= 4 && used_ref_prefix > 0 && matched_count >= 1;
-        if quality < 0.45 && !short_fix {
+        if !accepts_edge(matched_count, used_ref_prefix) {
             return None;
         }
         let used_ref = &reference[..used_ref_prefix];
@@ -894,9 +912,7 @@ enum Step {
     Match2To1,
 }
 
-/// Global alignment of `reference` (rows 1..=n) to `asr` (cols 1..=m).
-/// Returns `(per_ref_token_time_span, matched_asr_word_count)`.
-fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (MatchedSpans, usize) {
+fn build_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (Vec<i32>, Vec<Step>) {
     let n = reference.len();
     let m = asr.len();
     let width = m + 1;
@@ -911,9 +927,15 @@ fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (MatchedSpans, usi
         scores[j] = (j as i32) * -3;
         trace[j] = Step::SkipAsr;
     }
-
     fill_dp_body(asr, reference, &mut scores, &mut trace);
-    backtrack_dp(asr, reference, &trace, n, m)
+    (scores, trace)
+}
+
+/// Global alignment of `reference` (rows 1..=n) to `asr` (cols 1..=m).
+/// Returns `(per_ref_token_time_span, matched_asr_word_count)`.
+fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (MatchedSpans, usize) {
+    let (_, trace) = build_gap_dp(asr, reference);
+    backtrack_dp(asr, reference, &trace, reference.len(), asr.len())
 }
 
 /// Semi-global alignment where `asr` (cols 1..=m) must be consumed completely,
@@ -922,24 +944,10 @@ fn semi_global_dp(
     asr: &[AsrToken],
     reference: &[RefToken],
 ) -> Option<(MatchedSpans, usize, usize)> {
-    let n = reference.len();
+    let (scores, trace) = build_gap_dp(asr, reference);
     let m = asr.len();
     let width = m + 1;
-    let mut scores = vec![i32::MIN / 4; (n + 1) * width];
-    let mut trace = vec![Step::SkipRef; (n + 1) * width];
-    scores[0] = 0;
-    for i in 1..=n {
-        scores[i * width] = (i as i32) * -3;
-        trace[i * width] = Step::SkipRef;
-    }
-    for j in 1..=m {
-        scores[j] = (j as i32) * -3;
-        trace[j] = Step::SkipAsr;
-    }
-
-    fill_dp_body(asr, reference, &mut scores, &mut trace);
-
-    let best_i = (1..=n).max_by_key(|&i| scores[i * width + m])?;
+    let best_i = (1..=reference.len()).max_by_key(|&i| scores[i * width + m])?;
     let (spans, matched) = backtrack_dp(asr, reference, &trace, best_i, m);
     Some((spans, matched, best_i))
 }
@@ -1197,13 +1205,6 @@ fn push_aligned_paragraph(segments: &mut Vec<Segment>, words: Vec<Word>, duratio
     }
 }
 
-fn normalize_word(text: &str) -> String {
-    text.chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn token_match_score(a: &str, b: &str) -> Option<i32> {
     if a.is_empty() || b.is_empty() {
         return None;
@@ -1215,7 +1216,9 @@ fn token_match_score(a: &str, b: &str) -> Option<i32> {
     let b_len = b.chars().count();
     let max_len = a_len.max(b_len);
     if max_len >= 4 {
-        let dist = char_levenshtein(a, b);
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        let dist = levenshtein_slice(&a_chars, &b_chars);
         if dist == 1 {
             return Some(7);
         }
@@ -1231,33 +1234,6 @@ fn token_match_score(a: &str, b: &str) -> Option<i32> {
         }
     }
     None
-}
-
-fn joined_equals(target: &str, left: &str, right: &str) -> bool {
-    !target.is_empty()
-        && !left.is_empty()
-        && !right.is_empty()
-        && target.len() == left.len() + right.len()
-        && target.starts_with(left)
-        && target.ends_with(right)
-}
-
-fn char_levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0usize; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b.len()]
 }
 
 #[cfg(test)]

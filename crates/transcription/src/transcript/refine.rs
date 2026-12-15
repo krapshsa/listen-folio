@@ -1,4 +1,4 @@
-use super::{Segment, Transcript, TranscriptionHints, Word};
+use super::{Segment, Transcript, TranscriptionHints, Word, levenshtein_slice, strip_possessive};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -324,8 +324,7 @@ fn refine_phrase_anchors(segment: &mut Segment, pool: &CandidatePool, report: &m
             })
         });
         if let Some((start, end, replacement_words)) = matched {
-            let original = join_words(&segment.words[start..end]);
-            replace_span(
+            if let Some(change) = apply_span_replacement(
                 segment,
                 SpanReplacement {
                     start,
@@ -333,13 +332,10 @@ fn refine_phrase_anchors(segment: &mut Segment, pool: &CandidatePool, report: &m
                     words: &replacement_words,
                     possessive: Possessive::PreserveExisting,
                 },
-            );
-            let replacement = join_words(&segment.words[start..start + replacement_words.len()]);
-            report.changes.push(RefineChange {
-                original,
-                replacement,
-                reason: "phrase_anchor",
-            });
+                "phrase_anchor",
+            ) {
+                report.changes.push(change);
+            }
             idx = start + replacement_words.len();
         } else {
             idx += 1;
@@ -368,8 +364,7 @@ fn refine_multi_word_entities(
             Some((len, entity, possessive))
         });
         if let Some((len, entity, possessive)) = best {
-            let original = join_words(&segment.words[idx..idx + len]);
-            replace_span(
+            if let Some(change) = apply_span_replacement(
                 segment,
                 SpanReplacement {
                     start: idx,
@@ -377,14 +372,9 @@ fn refine_multi_word_entities(
                     words: &entity.words,
                     possessive,
                 },
-            );
-            let replacement = join_words(&segment.words[idx..idx + entity.words.len()]);
-            if original != replacement {
-                report.changes.push(RefineChange {
-                    original,
-                    replacement,
-                    reason: "multi_word_entity",
-                });
+                "multi_word_entity",
+            ) {
+                report.changes.push(change);
             }
             idx += entity.words.len();
         } else {
@@ -513,8 +503,12 @@ fn refine_single_and_split_entities(
         });
 
         if let Some((span_len, entity)) = matched {
-            let original = join_words(&segment.words[idx..idx + span_len]);
-            replace_span(
+            let reason = if span_len > 1 {
+                "split_word_entity"
+            } else {
+                "phonetic_entity"
+            };
+            if let Some(change) = apply_span_replacement(
                 segment,
                 SpanReplacement {
                     start: idx,
@@ -522,18 +516,9 @@ fn refine_single_and_split_entities(
                     words: &entity.words,
                     possessive: Possessive::PreserveExisting,
                 },
-            );
-            let replacement = join_words(&segment.words[idx..idx + 1]);
-            if original != replacement {
-                report.changes.push(RefineChange {
-                    original,
-                    replacement,
-                    reason: if span_len > 1 {
-                        "split_word_entity"
-                    } else {
-                        "phonetic_entity"
-                    },
-                });
+                reason,
+            ) {
+                report.changes.push(change);
             }
         }
         idx += 1;
@@ -642,24 +627,17 @@ fn refine_honorific_surnames(
         }) else {
             continue;
         };
-        let original = segment.words[idx + 1].text.clone();
-        let replacement_words = [candidate.surname.clone()];
-        replace_span(
+        if let Some(change) = apply_span_replacement(
             segment,
             SpanReplacement {
                 start: idx + 1,
                 end: idx + 2,
-                words: &replacement_words,
+                words: std::slice::from_ref(&candidate.surname),
                 possessive: Possessive::PreserveExisting,
             },
-        );
-        let replacement = segment.words[idx + 1].text.clone();
-        if original != replacement {
-            report.changes.push(RefineChange {
-                original,
-                replacement,
-                reason: "honorific_surname",
-            });
+            "honorific_surname",
+        ) {
+            report.changes.push(change);
         }
     }
 }
@@ -701,8 +679,7 @@ fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut
             if !needs_casing {
                 continue;
             }
-            let original = join_words(span);
-            replace_span(
+            if let Some(change) = apply_span_replacement(
                 segment,
                 SpanReplacement {
                     start: idx,
@@ -710,14 +687,9 @@ fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut
                     words: &entity.words,
                     possessive: Possessive::PreserveExisting,
                 },
-            );
-            let replacement = join_words(&segment.words[idx..idx + len]);
-            if original != replacement {
-                report.changes.push(RefineChange {
-                    original,
-                    replacement,
-                    reason: "canonical_casing",
-                });
+                "canonical_casing",
+            ) {
+                report.changes.push(change);
             }
         }
     }
@@ -791,22 +763,32 @@ fn repair_repeated_phrase_at(
     }
 
     let winner = unique_compressed_phonetic_match(&cand_norm, targets)?;
-    let original = segment.words[idx + 1].text.clone();
-    let replacement_word = vec![winner.display.clone()];
-    replace_span(
+    apply_span_replacement(
         segment,
         SpanReplacement {
             start: idx + 1,
             end: idx + 2,
-            words: &replacement_word,
+            words: std::slice::from_ref(&winner.display),
             possessive: Possessive::PreserveExisting,
         },
+        "repeated_phrase",
+    )
+}
+
+fn apply_span_replacement(
+    segment: &mut Segment,
+    replacement: SpanReplacement<'_>,
+    reason: &'static str,
+) -> Option<RefineChange> {
+    let original = join_words(&segment.words[replacement.start..replacement.end]);
+    replace_span(segment, replacement);
+    let updated = join_words(
+        &segment.words[replacement.start..replacement.start + replacement.words.len()],
     );
-    let replacement = segment.words[idx + 1].text.clone();
-    (original != replacement).then_some(RefineChange {
+    (original != updated).then_some(RefineChange {
         original,
-        replacement,
-        reason: "repeated_phrase",
+        replacement: updated,
+        reason,
     })
 }
 
@@ -1237,25 +1219,7 @@ fn is_vowel(b: u8) -> bool {
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    if a_bytes.is_empty() {
-        return b_bytes.len();
-    }
-    if b_bytes.is_empty() {
-        return a_bytes.len();
-    }
-    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
-    let mut curr = vec![0usize; b_bytes.len() + 1];
-    for (i, &ac) in a_bytes.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_bytes.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_bytes.len()]
+    levenshtein_slice(a.as_bytes(), b.as_bytes())
 }
 
 fn normalized_similarity(a: &str, b: &str) -> f32 {
@@ -1282,18 +1246,7 @@ fn split_core_and_edges(text: &str) -> (&str, (&str, &str)) {
 }
 
 fn has_possessive_suffix(word: &str) -> bool {
-    word.ends_with("'s")
-        || word.ends_with("’s")
-        || word.ends_with("'S")
-        || word.ends_with("’S")
-}
-
-fn strip_possessive(word: &str) -> &str {
-    word.strip_suffix("'s")
-        .or_else(|| word.strip_suffix("’s"))
-        .or_else(|| word.strip_suffix("'S"))
-        .or_else(|| word.strip_suffix("’S"))
-        .unwrap_or(word)
+    strip_possessive(word).len() != word.len()
 }
 
 fn normalized_letters(text: &str) -> String {

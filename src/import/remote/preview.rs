@@ -342,16 +342,15 @@ fn run_yt_dlp_metadata(
 }
 
 fn read_metadata(path: &Path) -> Result<YtDlpInfo> {
-    let mut raw = Vec::new();
-    File::open(path)
-        .context("Failed to open preview metadata")?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut raw)
-        .context("Failed to read preview JSON")?;
-    ensure!(
-        raw.len() as u64 <= MAX_METADATA_BYTES,
-        "Preview metadata exceeds maximum allowed size"
-    );
+    let raw = match crate::import::read_file_bounded(path, MAX_METADATA_BYTES) {
+        Ok(raw) => raw,
+        Err(crate::import::BoundedReadError::Io(error)) => {
+            return Err(error).context("Failed to read preview metadata");
+        }
+        Err(crate::import::BoundedReadError::TooLarge) => {
+            bail!("Preview metadata exceeds maximum allowed size");
+        }
+    };
     serde_json::from_slice(&raw).context("Failed to parse media metadata")
 }
 
@@ -474,32 +473,31 @@ fn detect_original_language(info: &YtDlpInfo) -> Option<String> {
     detect_language_from_audio_formats(&info.formats)
 }
 
+fn has_orig_suffix(lang: &str) -> bool {
+    lang.len() >= 5 && lang[lang.len() - 5..].eq_ignore_ascii_case("-orig")
+}
+
 fn detect_language_from_automatic_captions(
     captions: &BTreeMap<String, Vec<YtDlpCaption>>,
 ) -> Option<String> {
     // Auto-dubbed YouTube videos emit one `*-orig` caption track per dubbed audio language.
     // Only trust `*-orig` when it unambiguously points to a single base language.
     let mut orig_langs = HashSet::new();
+    let mut untranslated = HashSet::new();
     for (key, formats) in captions {
-        if key.to_ascii_lowercase().ends_with("-orig")
-            && !formats.is_empty()
-            && !all_captions_translated(formats)
-            && let Some(base) = base_language(key)
-        {
-            orig_langs.insert(base);
+        if formats.is_empty() || all_captions_translated(formats) {
+            continue;
         }
+        let Some(base) = base_language(key) else {
+            continue;
+        };
+        if has_orig_suffix(key) {
+            orig_langs.insert(base.clone());
+        }
+        untranslated.insert(base);
     }
     if orig_langs.len() == 1 {
         return orig_langs.into_iter().next();
-    }
-    let mut untranslated = HashSet::new();
-    for (key, formats) in captions {
-        if !formats.is_empty()
-            && !all_captions_translated(formats)
-            && let Some(base) = base_language(key)
-        {
-            untranslated.insert(base);
-        }
     }
     (untranslated.len() == 1)
         .then(|| untranslated.into_iter().next())
@@ -523,24 +521,20 @@ fn detect_language_from_audio_formats(formats: &[YtDlpFormat]) -> Option<String>
             .format_note
             .as_deref()
             .is_some_and(|note| note.to_ascii_lowercase().contains("original"));
-        audio_langs.push((
-            is_original,
-            format.language_preference.unwrap_or(i64::MIN),
-            base,
-        ));
+        if is_original {
+            return Some(base);
+        }
+        audio_langs.push((format.language_preference.unwrap_or(i64::MIN), base));
     }
-    if let Some((_, _, lang)) = audio_langs.iter().find(|(orig, _, _)| *orig) {
-        return Some(lang.clone());
-    }
-    let unique: HashSet<&str> = audio_langs.iter().map(|(_, _, l)| l.as_str()).collect();
+    let unique: HashSet<&str> = audio_langs.iter().map(|(_, lang)| lang.as_str()).collect();
     if unique.len() == 1 {
-        return unique.into_iter().next().map(str::to_owned);
+        return audio_langs.into_iter().next().map(|(_, lang)| lang);
     }
     audio_langs
         .into_iter()
-        .max_by_key(|(_, pref, _)| *pref)
-        .filter(|(_, pref, _)| *pref > 0)
-        .map(|(_, _, lang)| lang)
+        .max_by_key(|(pref, _)| *pref)
+        .filter(|(pref, _)| *pref > 0)
+        .map(|(_, lang)| lang)
 }
 
 fn extract_eligible_subtitles(
@@ -578,8 +572,8 @@ fn extract_eligible_subtitles(
     }
 
     candidates.sort_by(|left, right| {
-        let left_orig = left.lang.to_ascii_lowercase().ends_with("-orig");
-        let right_orig = right.lang.to_ascii_lowercase().ends_with("-orig");
+        let left_orig = has_orig_suffix(&left.lang);
+        let right_orig = has_orig_suffix(&right.lang);
         right_orig
             .cmp(&left_orig)
             .then_with(|| left.lang.len().cmp(&right.lang.len()))
@@ -690,17 +684,13 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
     })
 }
 
-fn is_safe_public_thumbnail_url(raw: &str) -> bool {
-    let Ok(url) = super::parse_http_url(raw) else {
-        return false;
-    };
+fn parse_safe_public_thumbnail_url(raw: &str) -> Option<Url> {
+    let url = super::parse_http_url(raw).ok()?;
     if url.scheme() != "https" {
-        return false;
+        return None;
     }
-    let Some(host) = url.host() else {
-        return false;
-    };
-    match host {
+    let host = url.host()?;
+    let allowed = match host {
         url::Host::Ipv4(ip) => is_public_ip(std::net::IpAddr::V4(ip)),
         url::Host::Ipv6(ip) => is_public_ip(std::net::IpAddr::V6(ip)),
         url::Host::Domain(domain) => {
@@ -712,7 +702,12 @@ fn is_safe_public_thumbnail_url(raw: &str) -> bool {
                 && !lower.ends_with(".internal")
                 && lower.contains('.')
         }
-    }
+    };
+    allowed.then_some(url)
+}
+
+fn is_safe_public_thumbnail_url(raw: &str) -> bool {
+    parse_safe_public_thumbnail_url(raw).is_some()
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
@@ -792,10 +787,7 @@ fn fetch_thumbnail(
         if control.cancelled() {
             return None;
         }
-        if !is_safe_public_thumbnail_url(&current) {
-            return None;
-        }
-        let parsed = Url::parse(&current).ok()?;
+        let parsed = parse_safe_public_thumbnail_url(&current)?;
         let host = parsed.host_str().unwrap_or("unknown").to_owned();
         let response = match agent.get(&current).call() {
             Ok(response) => response,

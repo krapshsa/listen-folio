@@ -145,37 +145,30 @@ pub fn prepare(
     let source_hints = source.hints();
     let path = match source {
         Source::Local { path, .. } => path,
-        Source::Mp3 { url, .. } => {
-            on_stage(Preparation::Downloading {
-                downloaded: 0,
-                total: None,
-            });
-            let mut audio = remote::download_mp3(url, control, &on_stage)?;
-            audio.hints = source_hints;
-            return Ok(audio);
-        }
-        Source::YouTube { id, options } => {
-            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
-                remote::download_youtube(id, options, dir, control, &on_stage)
-            })?;
-            audio.hints = source_hints;
-            return Ok(audio);
-        }
-        Source::X {
-            id,
-            video_index,
-            options,
-        } => {
-            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
-                remote::download_x(id, *video_index, options, dir, control, &on_stage)
-            })?;
-            audio.hints = source_hints;
-            return Ok(audio);
-        }
-        Source::Web(web) => {
-            let mut audio = prepare_remote_video(control, &on_stage, |dir| {
-                web.download(dir, control, &on_stage)
-            })?;
+        _ => {
+            let mut audio = match source {
+                Source::Mp3 { url, .. } => {
+                    on_stage(Preparation::Downloading {
+                        downloaded: 0,
+                        total: None,
+                    });
+                    remote::download_mp3(url, control, &on_stage)?
+                }
+                Source::YouTube { id, options } => prepare_remote_video(control, &on_stage, |dir| {
+                    remote::download_youtube(id, options, dir, control, &on_stage)
+                })?,
+                Source::X {
+                    id,
+                    video_index,
+                    options,
+                } => prepare_remote_video(control, &on_stage, |dir| {
+                    remote::download_x(id, *video_index, options, dir, control, &on_stage)
+                })?,
+                Source::Web(web) => prepare_remote_video(control, &on_stage, |dir| {
+                    web.download(dir, control, &on_stage)
+                })?,
+                Source::Local { .. } => unreachable!(),
+            };
             audio.hints = source_hints;
             return Ok(audio);
         }
@@ -449,25 +442,20 @@ fn parse_ffmpeg_metadata(line: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+fn extend_unique_ci(target: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        if !target
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&item))
+        {
+            target.push(item);
+        }
+    }
+}
+
 fn merge_hints(mut primary: TranscriptionHints, secondary: TranscriptionHints) -> TranscriptionHints {
-    for term in secondary.terms {
-        if !primary
-            .terms
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&term))
-        {
-            primary.terms.push(term);
-        }
-    }
-    for phrase in secondary.phrases {
-        if !primary
-            .phrases
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&phrase))
-        {
-            primary.phrases.push(phrase);
-        }
-    }
+    extend_unique_ci(&mut primary.terms, secondary.terms);
+    extend_unique_ci(&mut primary.phrases, secondary.phrases);
     primary
 }
 
@@ -532,16 +520,33 @@ pub fn pick_text_file(owner: usize, locale: crate::i18n::Locale) -> Result<Optio
     pick_open_file(owner, locale.text(Text::ChooseContextFile), &filter)
 }
 
+enum BoundedReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+fn read_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(BoundedReadError::Io)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 pub fn load_reference_text(path: &Path) -> std::result::Result<String, crate::i18n::Text> {
     use crate::i18n::Text;
-    let metadata = std::fs::metadata(path).map_err(|_| Text::ContextFileReadFailed)?;
-    if metadata.len() > MAX_REFERENCE_TEXT_BYTES {
-        return Err(Text::ContextFileTooLarge);
-    }
-    let bytes = std::fs::read(path).map_err(|_| Text::ContextFileReadFailed)?;
-    if bytes.len() as u64 > MAX_REFERENCE_TEXT_BYTES {
-        return Err(Text::ContextFileTooLarge);
-    }
+    let bytes = read_file_bounded(path, MAX_REFERENCE_TEXT_BYTES).map_err(|error| match error {
+        BoundedReadError::Io(_) => Text::ContextFileReadFailed,
+        BoundedReadError::TooLarge => Text::ContextFileTooLarge,
+    })?;
     let text = String::from_utf8(bytes).map_err(|_| Text::ContextFileReadFailed)?;
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }

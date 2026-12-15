@@ -1,7 +1,8 @@
 use listenfolio_transcription::transcript::{
-    Segment, Transcript, Word, needs_joining_space, split_word_pieces,
+    Segment, Transcript, Word, joined_equals, needs_joining_space, normalize_word,
+    split_word_pieces,
 };
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 const WINDOW_MARGIN_MS: u64 = 2_500;
 const MAX_WINDOW_WORDS: usize = 240;
@@ -14,10 +15,12 @@ pub struct SubtitleCue {
 }
 
 pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
-    let cleaned = content
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let cleaned: Cow<'_, str> = if trimmed.contains('\r') {
+        Cow::Owned(trimmed.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(trimmed)
+    };
     let mut cues: Vec<SubtitleCue> = Vec::new();
     let mut block: Vec<&str> = Vec::new();
 
@@ -377,15 +380,6 @@ fn match_score(left: &str, right: &str) -> Option<i32> {
     None
 }
 
-fn joined_equals(target: &str, first: &str, second: &str) -> bool {
-    !target.is_empty()
-        && !first.is_empty()
-        && !second.is_empty()
-        && target.len() == first.len() + second.len()
-        && target.starts_with(first)
-        && target.ends_with(second)
-}
-
 fn is_close_word(left: &str, right: &str) -> bool {
     let left_len = left.chars().count();
     let right_len = right.chars().count();
@@ -428,13 +422,6 @@ fn split_cue_words(text: &str) -> Vec<CueWord> {
                 weight,
             }
         })
-        .collect()
-}
-
-fn normalize_word(text: &str) -> String {
-    text.chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -539,6 +526,9 @@ fn strip_tags(line: &str) -> String {
 }
 
 fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
