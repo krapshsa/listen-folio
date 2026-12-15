@@ -27,21 +27,22 @@ pub(super) struct Palette {
     pub danger_fill: u32,
     pub danger_hover: u32,
     pub danger_active: u32,
-    pub danger_ink: u32,
     pub outline: u32,
     pub primary_hover: u32,
-    pub youtube_red: u32,
-    pub youtube_play: u32,
     pub video_stage: u32,
-    pub caption_backdrop: u32,
-    pub caption_ink: u32,
-    pub caption_highlight_bg: u32,
-    pub caption_highlight_ink: u32,
-    pub caption_review: u32,
-    pub caption_vocabulary_number: u32,
 }
 
 impl Palette {
+    pub const DANGER_INK: u32 = 0xffffff;
+    pub const YOUTUBE_RED: u32 = 0xff0033;
+    pub const YOUTUBE_PLAY: u32 = 0xffffff;
+    pub const CAPTION_BACKDROP: u32 = 0x101012;
+    pub const CAPTION_INK: u32 = 0xf5f5f5;
+    pub const CAPTION_HIGHLIGHT_BG: u32 = 0xffffff;
+    pub const CAPTION_HIGHLIGHT_INK: u32 = 0x161616;
+    pub const CAPTION_REVIEW: u32 = 0xf0c14b;
+    pub const CAPTION_VOCABULARY_NUMBER: u32 = 0x94bdf2;
+
     fn lerp(from: Self, to: Self, t: f32) -> Self {
         Self {
             ink: lerp_rgb(from.ink, to.ink, t),
@@ -59,26 +60,9 @@ impl Palette {
             danger_fill: lerp_rgb(from.danger_fill, to.danger_fill, t),
             danger_hover: lerp_rgb(from.danger_hover, to.danger_hover, t),
             danger_active: lerp_rgb(from.danger_active, to.danger_active, t),
-            danger_ink: lerp_rgb(from.danger_ink, to.danger_ink, t),
             outline: lerp_rgb(from.outline, to.outline, t),
             primary_hover: lerp_rgb(from.primary_hover, to.primary_hover, t),
-            youtube_red: lerp_rgb(from.youtube_red, to.youtube_red, t),
-            youtube_play: lerp_rgb(from.youtube_play, to.youtube_play, t),
             video_stage: lerp_rgb(from.video_stage, to.video_stage, t),
-            caption_backdrop: lerp_rgb(from.caption_backdrop, to.caption_backdrop, t),
-            caption_ink: lerp_rgb(from.caption_ink, to.caption_ink, t),
-            caption_highlight_bg: lerp_rgb(from.caption_highlight_bg, to.caption_highlight_bg, t),
-            caption_highlight_ink: lerp_rgb(
-                from.caption_highlight_ink,
-                to.caption_highlight_ink,
-                t,
-            ),
-            caption_review: lerp_rgb(from.caption_review, to.caption_review, t),
-            caption_vocabulary_number: lerp_rgb(
-                from.caption_vocabulary_number,
-                to.caption_vocabulary_number,
-                t,
-            ),
         }
     }
 }
@@ -157,18 +141,9 @@ impl Theme {
                 danger_fill: 0xb43e47,
                 danger_hover: 0x9c323b,
                 danger_active: 0x872931,
-                danger_ink: 0xffffff,
                 outline: 0xc0c0c0,
                 primary_hover: 0x404040,
-                youtube_red: 0xff0033,
-                youtube_play: 0xffffff,
                 video_stage: 0x0e0e10,
-                caption_backdrop: 0x101012,
-                caption_ink: 0xf5f5f5,
-                caption_highlight_bg: 0xffffff,
-                caption_highlight_ink: 0x161616,
-                caption_review: 0xf0c14b,
-                caption_vocabulary_number: 0x94bdf2,
             },
             Self::Dark => Palette {
                 ink: 0xe9e9e9,
@@ -186,18 +161,9 @@ impl Theme {
                 danger_fill: 0xc23842,
                 danger_hover: 0xd1444e,
                 danger_active: 0xa82e37,
-                danger_ink: 0xffffff,
                 outline: 0x575757,
                 primary_hover: 0xcdcdcd,
-                youtube_red: 0xff0033,
-                youtube_play: 0xffffff,
                 video_stage: 0x0b0b0c,
-                caption_backdrop: 0x101012,
-                caption_ink: 0xf5f5f5,
-                caption_highlight_bg: 0xffffff,
-                caption_highlight_ink: 0x161616,
-                caption_review: 0xf0c14b,
-                caption_vocabulary_number: 0x94bdf2,
             },
         }
     }

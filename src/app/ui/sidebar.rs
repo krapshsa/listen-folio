@@ -387,19 +387,7 @@ fn stroke_icon(
     color: Hsla,
     draw: impl Fn(&mut PathBuilder, Point<Pixels>) + 'static,
 ) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(ICON_STROKE);
-            draw(&mut path, bounds.origin);
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(slot)
-    .flex_shrink_0()
-    .into_any_element()
+    super::stroke_icon(slot, ICON_STROKE, color, draw)
 }
 
 fn pulse_icon(color: Hsla) -> AnyElement {

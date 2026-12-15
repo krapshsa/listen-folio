@@ -1,6 +1,6 @@
 use super::{
-    Palette, button, outline_button, sidebar::SettingsTab, text_tooltip, timestamp,
-    toolbar_icon_button,
+    Palette, button, outline_button, phrase_suggestion_chip_base, sidebar::SettingsTab,
+    text_tooltip, timestamp, toolbar_icon_button,
 };
 use crate::app::{
     Workspace,
@@ -64,16 +64,11 @@ impl Workspace {
         } else {
             Text::ShowVocabulary
         });
-        toolbar_icon_button(palette, "toggle-vocabulary", label)
+        toolbar_icon_button(palette, "toggle-vocabulary", label, available)
             .child(vocabulary_toggle_icon(palette, fill_progress))
-            .when(!available, |button| button.opacity(0.5).cursor_default())
             .when(available, |button| {
                 button
                     .track_focus(&self.vocabulary_toggle_focus)
-                    .tab_index(0)
-                    .hover(move |style| style.bg(rgb(palette.hover)))
-                    .active(move |style| style.bg(rgb(palette.highlight)))
-                    .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
                     .on_click(cx.listener(|view, event, window, cx| {
                         view.toggle_vocabulary_panel(window, cx);
                         if matches!(event, ClickEvent::Mouse(_)) {
@@ -403,51 +398,14 @@ impl Workspace {
         can_upgrade: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.palette();
         let span = suggestion.span;
         let id = SharedString::from(format!(
             "phrase-suggestion-{}-{}-{}",
             position.0, position.1, chip_index
         ));
-        let detail = if suggestion.headword != suggestion.surface.to_ascii_lowercase() {
-            format!("{} ({})", suggestion.surface, suggestion.headword)
-        } else {
-            suggestion.surface.clone()
-        };
-        let tip: SharedString = self
-            .locale
-            .with_value(Text::PhraseSuggestionTip, detail)
-            .into();
-        div()
-            .id(id)
-            .max_w_full()
-            .px(px(7.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(palette.line))
-            .bg(rgb(palette.panel))
-            .text_size(px(12.))
-            .text_color(rgb(palette.vocabulary_number))
-            .whitespace_normal()
-            .cursor_default()
-            .tab_index(0)
-            .tab_stop(can_upgrade)
-            .tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
-            .when(!can_upgrade, |chip| chip.opacity(0.5))
+        phrase_suggestion_chip_base(self.palette(), id, self.locale, suggestion, can_upgrade)
             .when(can_upgrade, |chip| {
-                chip.hover(move |style| {
-                    style
-                        .bg(rgb(palette.hover))
-                        .border_color(rgb(palette.outline))
-                })
-                .active(move |style| {
-                    style
-                        .bg(rgb(palette.highlight))
-                        .border_color(rgb(palette.outline))
-                })
-                .focus(move |style| style.border_color(rgb(palette.ink)))
-                .on_click(cx.listener(move |view, _, window, cx| {
+                chip.on_click(cx.listener(move |view, _, window, cx| {
                     view.upgrade_vocabulary_to_phrase(position, span, window, cx);
                     cx.notify();
                 }))

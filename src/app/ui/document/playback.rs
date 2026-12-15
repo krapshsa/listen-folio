@@ -422,11 +422,7 @@ impl Workspace {
     fn exit_fullscreen_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
         let tip = self.locale.text(Text::ExitFullscreenTip);
-        toolbar_icon_button(palette, "exit-fullscreen", tip)
-            .tab_index(0)
-            .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .active(move |style| style.bg(rgb(palette.highlight)))
+        toolbar_icon_button(palette, "exit-fullscreen", tip, true)
             .on_click(cx.listener(|view, _, window, cx| {
                 view.exit_fullscreen_video(window, cx);
             }))

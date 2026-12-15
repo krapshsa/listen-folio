@@ -18,7 +18,6 @@ pub(super) struct TranscriptRow {
 pub(super) struct SubtitleOverlay {
     pub document: Arc<Document>,
     pub workspace: WeakEntity<Workspace>,
-    pub palette: Palette,
     pub cue: SubtitleCue,
 }
 
@@ -183,11 +182,11 @@ impl SubtitleOverlay {
             style: WordTextStyle {
                 text_size: px(18.),
                 line_height: px(28.),
-                text_color: Some(self.palette.caption_ink),
-                highlight_ink: self.palette.caption_highlight_ink,
-                highlight_bg: self.palette.caption_highlight_bg,
-                review_color: self.palette.caption_review,
-                vocabulary_number: self.palette.caption_vocabulary_number,
+                text_color: Some(Palette::CAPTION_INK),
+                highlight_ink: Palette::CAPTION_HIGHLIGHT_INK,
+                highlight_bg: Palette::CAPTION_HIGHLIGHT_BG,
+                review_color: Palette::CAPTION_REVIEW,
+                vocabulary_number: Palette::CAPTION_VOCABULARY_NUMBER,
             },
         }
         .render(active_column, editing, phrase_preview, phrase_anchor_column)

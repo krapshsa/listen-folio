@@ -1,4 +1,4 @@
-use super::{Palette, Workspace, checkbox_box, radio_dot};
+use super::{Palette, Workspace, checkbox_box, radio_dot, radio_option_card};
 use crate::{
     app_dirs,
     i18n::{Locale, Text},
@@ -167,31 +167,14 @@ impl Workspace {
         let palette = self.palette();
         let selected = self.radial_style == style;
         let id = SharedString::from(format!("settings-radial-style-{}", style.id()));
-        option_card_base(palette, id, selected)
-            .items_start()
-            .child(div().mt(px(3.)).child(radio_dot(palette, selected)))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(palette.ink))
-                            .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
-                            .child(self.locale.text(style.title())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.muted))
-                            .whitespace_normal()
-                            .child(self.locale.text(style.hint())),
-                    ),
-            )
-            .on_click(cx.listener(move |view, _, _, cx| view.select_radial_style(style, cx)))
+        radio_option_card(
+            palette,
+            id,
+            selected,
+            self.locale.text(style.title()),
+            self.locale.text(style.hint()),
+        )
+        .on_click(cx.listener(move |view, _, _, cx| view.select_radial_style(style, cx)))
     }
 
     fn select_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {

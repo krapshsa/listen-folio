@@ -1,6 +1,6 @@
 use super::{
-    DownloadProgress, button, download_progress, error_banner, format_mb, format_mb_pair,
-    outline_button,
+    DownloadProgress, button, checkbox_box, download_progress, error_banner, format_mb,
+    format_mb_pair, outline_button,
     sidebar::{SettingsTab, Tone},
     timestamp,
 };
@@ -763,7 +763,7 @@ impl Workspace {
                     }))
             })
             .when(using_source_subtitles, |row| row.opacity(0.55))
-            .child(preview_checkbox(palette, checked))
+            .child(div().mt(px(2.)).child(checkbox_box(palette, checked)))
             .child(
                 div()
                     .min_w_0()
@@ -1720,32 +1720,6 @@ fn format_fuzzy_eta(locale: Locale, eta: FuzzyEta) -> String {
             locale.with_two_values(Text::EtaHoursMinutes, hours, minutes)
         }
     }
-}
-
-fn preview_checkbox(palette: Palette, checked: bool) -> Div {
-    div()
-        .mt(px(2.))
-        .size(px(15.))
-        .flex_shrink_0()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(if checked {
-            palette.ink
-        } else {
-            palette.outline
-        }))
-        .bg(rgb(if checked {
-            palette.ink
-        } else {
-            palette.panel
-        }))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(10.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(palette.surface))
-        .when(checked, |box_el| box_el.child("✓"))
 }
 
 fn download_transfer_display(

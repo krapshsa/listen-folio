@@ -10,9 +10,7 @@ const POPOVER_WIDTH: Pixels = px(284.);
 const POPOVER_MIN_WIDTH: Pixels = px(160.);
 const POPOVER_HEIGHT: Pixels = px(38.);
 const POPOVER_WITH_ALT_HEIGHT: Pixels = px(74.);
-const POPOVER_GAP: Pixels = px(6.);
 const POPOVER_MARGIN: Pixels = px(8.);
-const POPOVER_TOP_MARGIN: Pixels = px(52.);
 
 pub(super) fn popover_bounds(
     anchor: Point<Pixels>,
@@ -25,29 +23,9 @@ pub(super) fn popover_bounds(
     } else {
         POPOVER_HEIGHT
     };
-    popover_bounds_with_height(anchor, line_height, height, viewport)
-}
-
-fn popover_bounds_with_height(
-    anchor: Point<Pixels>,
-    line_height: Pixels,
-    height: Pixels,
-    viewport: Size<Pixels>,
-) -> Bounds<Pixels> {
     let width = POPOVER_WIDTH.min((viewport.width - POPOVER_MARGIN * 2.).max(POPOVER_MIN_WIDTH));
-    let max_x = (viewport.width - width - POPOVER_MARGIN).max(POPOVER_MARGIN);
-    let x = (anchor.x - width / 2.)
-        .clamp(POPOVER_MARGIN, max_x)
-        .round();
-    let above_y = anchor.y - height - POPOVER_GAP;
-    let max_y = (viewport.height - height - POPOVER_MARGIN).max(POPOVER_MARGIN);
-    let y = if above_y >= POPOVER_TOP_MARGIN {
-        above_y.min(max_y)
-    } else {
-        (anchor.y + line_height + POPOVER_GAP).min(max_y)
-    }
-    .round();
-    Bounds::new(point(x, y), size(width, height))
+    let origin = super::phrase_popover::popover_origin(anchor, line_height, width, height, viewport);
+    Bounds::new(origin, size(width, height))
 }
 
 impl Workspace {

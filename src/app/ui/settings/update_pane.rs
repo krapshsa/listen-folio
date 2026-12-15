@@ -4,12 +4,13 @@ use crate::{
         AppUpdateState, Workspace,
         theme::Palette,
         ui::{
-            DownloadProgress, button, checkbox_box, format_mb, outline_button,
+            DownloadProgress, button, format_mb, outline_button,
             preferences::save_error_text,
             sidebar::{
                 Tone,
                 status::{format_transfer, labeled_progress_row},
             },
+            toggle_row,
         },
     },
     i18n::Text,
@@ -342,29 +343,14 @@ impl Workspace {
     }
 
     fn auto_check_updates_row(&self, palette: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        div()
-            .id("settings-auto-check-updates")
-            .px_2()
-            .py(px(6.))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .gap_2()
-            .cursor_default()
-            .tab_index(0)
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .active(move |style| style.bg(rgb(palette.highlight)))
-            .focus(move |style| style.border_color(rgb(palette.muted)))
-            .child(checkbox_box(palette, self.auto_check_updates))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(palette.ink))
-                    .child(self.locale.text(Text::AutoCheckUpdates)),
-            )
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_auto_check_updates(cx)))
+        toggle_row(
+            palette,
+            "settings-auto-check-updates",
+            self.locale.text(Text::AutoCheckUpdates),
+            self.auto_check_updates,
+            false,
+        )
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_auto_check_updates(cx)))
     }
 }
 

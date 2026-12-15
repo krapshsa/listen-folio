@@ -1,7 +1,7 @@
 use super::{Palette, Workspace, button, sidebar_focus};
 use crate::app::ui::{
-    danger_button, error_banner, local_time::format_creation_time, outline_button, text_tooltip,
-    timestamp,
+    danger_button, error_banner, local_time::format_creation_time, modal_backdrop, outline_button,
+    text_tooltip, timestamp,
 };
 use crate::app::{
     HistoryDeletion, HistoryMenu, HistoryRename, RenameLocation, RenameState, history::Entry,
@@ -312,16 +312,7 @@ impl Workspace {
             .locale
             .with_value(Text::DeleteTitle, target.entry.title());
         Some(
-            div()
-                .id("delete-history-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(Hsla::black().opacity(0.45))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .occlude()
+            modal_backdrop("delete-history-backdrop")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, window, cx| view.cancel_history_delete(window, cx)),

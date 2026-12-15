@@ -630,13 +630,13 @@ impl Workspace {
                 (_, error) => div()
                     .px_3()
                     .text_size(px(13.))
-                    .text_color(Hsla::from(rgb(palette.caption_ink)).opacity(0.72))
+                    .text_color(Hsla::from(rgb(Palette::CAPTION_INK)).opacity(0.72))
                     .text_center()
                     .child(self.locale.text(error.unwrap_or(Text::LoadingVideo)))
                     .into_any_element(),
             })
             .when_some(self.video_feedback, |surface, feedback| {
-                surface.child(video_playback_feedback(feedback, palette))
+                surface.child(video_playback_feedback(feedback))
             })
     }
 
@@ -665,7 +665,6 @@ impl Workspace {
             })
             .or_else(|| document.cue_at(self.position))?
             .clone();
-        let palette = self.palette();
         let editing = self.editing_word.filter(|edit| {
             edit.span.row == cue.row
                 && cue.range_for_column(edit.span.start_column).is_some()
@@ -697,12 +696,11 @@ impl Workspace {
                         .px_4()
                         .py_2()
                         .rounded_lg()
-                        .bg(Hsla::from(rgb(palette.caption_backdrop)).opacity(0.80))
+                        .bg(Hsla::from(rgb(Palette::CAPTION_BACKDROP)).opacity(0.80))
                         .child(
                             SubtitleOverlay {
                                 document: Arc::clone(document),
                                 workspace: cx.weak_entity(),
-                                palette,
                                 cue,
                             }
                             .render(
@@ -927,12 +925,12 @@ impl Workspace {
     }
 }
 
-fn video_playback_feedback(feedback: VideoPlaybackFeedback, palette: Palette) -> Div {
-    let ink = rgb(palette.caption_ink);
+fn video_playback_feedback(feedback: VideoPlaybackFeedback) -> Div {
+    let ink = rgb(Palette::CAPTION_INK);
     let badge = div()
         .size(px(48.))
         .rounded_full()
-        .bg(Hsla::from(rgb(palette.caption_backdrop)).opacity(0.82))
+        .bg(Hsla::from(rgb(Palette::CAPTION_BACKDROP)).opacity(0.82))
         .flex()
         .items_center()
         .justify_center()
@@ -965,7 +963,7 @@ fn video_playback_feedback(feedback: VideoPlaybackFeedback, palette: Palette) ->
 fn source_platform_icon(platform: SourcePlatform, palette: Palette) -> AnyElement {
     let ink: Hsla = rgb(palette.ink).into();
     match platform {
-        SourcePlatform::YouTube => youtube_icon(palette),
+        SourcePlatform::YouTube => youtube_icon(),
         SourcePlatform::X => muted_source_icon(x_icon(ink)),
         SourcePlatform::Web => muted_source_icon(link_icon(ink)),
     }
@@ -981,9 +979,9 @@ fn muted_source_icon(icon: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn youtube_icon(palette: Palette) -> AnyElement {
-    let red: Hsla = rgb(palette.youtube_red).into();
-    let play_color: Hsla = rgb(palette.youtube_play).into();
+fn youtube_icon() -> AnyElement {
+    let red: Hsla = rgb(Palette::YOUTUBE_RED).into();
+    let play_color: Hsla = rgb(Palette::YOUTUBE_PLAY).into();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {

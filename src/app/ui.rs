@@ -402,7 +402,7 @@ fn danger_button(
         .bg(rgb(palette.danger_fill))
         .border_2()
         .border_color(gpui::transparent_black())
-        .text_color(rgb(palette.danger_ink))
+        .text_color(rgb(Palette::DANGER_INK))
         .cursor_default()
         .hover(move |style| style.bg(rgb(palette.danger_hover)))
         .active(move |style| style.bg(rgb(palette.danger_active)))
@@ -483,10 +483,212 @@ fn checkbox_box(palette: Palette, checked: bool) -> Div {
         .when(checked, |box_div| box_div.child("✓"))
 }
 
+fn radio_option_card(
+    palette: Palette,
+    id: SharedString,
+    selected: bool,
+    title: &'static str,
+    hint: &'static str,
+) -> Stateful<Div> {
+    preferences::option_card_base(palette, id, selected)
+        .items_start()
+        .child(div().mt(px(3.)).child(radio_dot(palette, selected)))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.ink))
+                        .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .whitespace_normal()
+                        .child(hint),
+                ),
+        )
+}
+
+fn toggle_row(
+    palette: Palette,
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    disabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(6.))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_default()
+        .tab_index(0)
+        .tab_stop(!disabled)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(disabled, |row| row.opacity(0.55))
+        .when(!disabled, |row| {
+            row.hover(move |style| style.bg(rgb(palette.hover)))
+                .active(move |style| style.bg(rgb(palette.highlight)))
+                .focus(move |style| style.border_color(rgb(palette.muted)))
+        })
+        .child(checkbox_box(palette, checked))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.ink))
+                .child(label),
+        )
+}
+
+fn modal_backdrop(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .bg(Hsla::black().opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .occlude()
+}
+
+fn modal_header(
+    palette: Palette,
+    title: &'static str,
+    close_id: &'static str,
+    close_disabled: bool,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .h(px(44.))
+        .flex_shrink_0()
+        .pl_4()
+        .pr(px(6.))
+        .border_b_1()
+        .border_color(rgb(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .id(close_id)
+                .size(px(32.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.muted))
+                .cursor_default()
+                .tab_index(0)
+                .tab_stop(!close_disabled)
+                .when(close_disabled, |btn| btn.opacity(0.45))
+                .when(!close_disabled, |btn| {
+                    btn.hover(move |style| {
+                        style.bg(rgb(palette.hover)).text_color(rgb(palette.ink))
+                    })
+                    .active(move |style| style.bg(rgb(palette.highlight)))
+                    .focus(move |style| style.border_color(rgb(palette.muted)))
+                    .on_click(on_close)
+                })
+                .child("×"),
+        )
+}
+
+fn stroke_icon(
+    slot: Pixels,
+    stroke: Pixels,
+    color: Hsla,
+    draw: impl Fn(&mut PathBuilder, Point<Pixels>) + 'static,
+) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = PathBuilder::stroke(stroke);
+            draw(&mut path, bounds.origin);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(slot)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn phrase_suggestion_chip_base(
+    palette: Palette,
+    id: impl Into<ElementId>,
+    locale: Locale,
+    suggestion: &super::dictionary::PhraseSuggestion,
+    enabled: bool,
+) -> Stateful<Div> {
+    let detail = if suggestion.headword != suggestion.surface.to_ascii_lowercase() {
+        format!("{} ({})", suggestion.surface, suggestion.headword)
+    } else {
+        suggestion.surface.clone()
+    };
+    let tip: SharedString = locale.with_value(Text::PhraseSuggestionTip, detail).into();
+    div()
+        .id(id)
+        .max_w_full()
+        .px(px(7.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(rgb(palette.line))
+        .bg(rgb(palette.panel))
+        .text_size(px(12.))
+        .text_color(rgb(palette.vocabulary_number))
+        .whitespace_normal()
+        .cursor_default()
+        .tab_index(0)
+        .tab_stop(enabled)
+        .tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
+        .when(!enabled, |chip| chip.opacity(0.5))
+        .when(enabled, |chip| {
+            chip.hover(move |style| {
+                style
+                    .bg(rgb(palette.hover))
+                    .border_color(rgb(palette.outline))
+            })
+            .active(move |style| {
+                style
+                    .bg(rgb(palette.highlight))
+                    .border_color(rgb(palette.outline))
+            })
+            .focus(move |style| style.border_color(rgb(palette.ink)))
+        })
+}
+
 fn toolbar_icon_button(
     palette: Palette,
     id: &'static str,
     label: impl Into<SharedString>,
+    interactive: bool,
 ) -> Stateful<Div> {
     let label = label.into();
     div()
@@ -497,8 +699,15 @@ fn toolbar_icon_button(
         .items_center()
         .justify_center()
         .rounded_md()
-        .cursor_pointer()
         .tooltip(move |_, cx| text_tooltip(label.clone(), palette, cx))
+        .when(!interactive, |btn| btn.opacity(0.5).cursor_default())
+        .when(interactive, |btn| {
+            btn.cursor_pointer()
+                .tab_index(0)
+                .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
+                .hover(move |style| style.bg(rgb(palette.hover)))
+                .active(move |style| style.bg(rgb(palette.highlight)))
+        })
 }
 
 fn theme_button(palette: Palette, theme: Theme, angle: f32, locale: Locale) -> Stateful<Div> {
@@ -506,11 +715,7 @@ fn theme_button(palette: Palette, theme: Theme, angle: f32, locale: Locale) -> S
         Theme::Light => locale.text(Text::DarkTheme),
         Theme::Dark => locale.text(Text::LightTheme),
     };
-    toolbar_icon_button(palette, "toggle-theme", label)
-        .tab_index(0)
-        .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
-        .hover(move |style| style.bg(rgb(palette.hover)))
-        .active(move |style| style.bg(rgb(palette.highlight)))
+    toolbar_icon_button(palette, "toggle-theme", label, true)
         .child(
             div()
                 .size(px(16.))

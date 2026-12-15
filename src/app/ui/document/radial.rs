@@ -996,19 +996,7 @@ fn stroke_icon(
     color: Hsla,
     draw: fn(&mut PathBuilder, Point<Pixels>),
 ) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(RADIAL_ICON_STROKE);
-            draw(&mut path, bounds.origin);
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(dimension)
-    .flex_shrink_0()
-    .into_any_element()
+    crate::app::ui::stroke_icon(dimension, RADIAL_ICON_STROKE, color, draw)
 }
 
 fn draw_copy_icon(path: &mut PathBuilder, origin: Point<Pixels>) {

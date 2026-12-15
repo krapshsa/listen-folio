@@ -5,8 +5,8 @@ use crate::{
         dictionary::{DictionaryLanguage, DictionaryPack, PackStatus},
         ui::{
             DownloadProgress, button, outline_button,
-            preferences::{option_card_base, save_error_text},
-            radio_dot,
+            preferences::save_error_text,
+            radio_option_card,
             sidebar::{
                 Tone,
                 status::{detail_note, format_transfer, labeled_progress_row},
@@ -83,31 +83,14 @@ impl Workspace {
         let palette = self.palette();
         let selected = self.dictionary_language == language;
         let id = SharedString::from(format!("settings-dict-lang-{}", language.id()));
-        option_card_base(palette, id, selected)
-            .items_start()
-            .child(div().mt(px(3.)).child(radio_dot(palette, selected)))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(palette.ink))
-                            .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
-                            .child(self.locale.text(language.title())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.muted))
-                            .whitespace_normal()
-                            .child(self.locale.text(language.hint())),
-                    ),
-            )
-            .on_click(cx.listener(move |view, _, _, cx| view.select_dictionary_language(language, cx)))
+        radio_option_card(
+            palette,
+            id,
+            selected,
+            self.locale.text(language.title()),
+            self.locale.text(language.hint()),
+        )
+        .on_click(cx.listener(move |view, _, _, cx| view.select_dictionary_language(language, cx)))
     }
 
     fn dictionary_pack_row(&self, pack: DictionaryPack, cx: &Context<Self>) -> Div {

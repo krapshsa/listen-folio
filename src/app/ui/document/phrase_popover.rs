@@ -2,7 +2,7 @@ use crate::app::{
     Workspace,
     dictionary::PhraseSuggestion,
     theme::Theme,
-    ui::text_tooltip,
+    ui::phrase_suggestion_chip_base,
 };
 use crate::i18n::Text;
 use gpui::{prelude::*, *};
@@ -148,58 +148,29 @@ impl Workspace {
         chip_label: String,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.palette();
         let span = suggestion.span;
-        let detail = if suggestion.headword != suggestion.surface.to_ascii_lowercase() {
-            format!("{} ({})", suggestion.surface, suggestion.headword)
-        } else {
-            suggestion.surface.clone()
-        };
-        let tip: SharedString = self
-            .locale
-            .with_value(Text::PhraseSuggestionTip, detail)
-            .into();
-        div()
-            .id(("phrase-popover-chip", chip_index))
-            .max_w_full()
-            .px(px(7.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(palette.line))
-            .bg(rgb(palette.panel))
-            .text_size(px(12.))
-            .text_color(rgb(palette.vocabulary_number))
-            .whitespace_normal()
-            .cursor_default()
-            .tab_index(0)
-            .tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
-            .hover(move |style| {
-                style
-                    .bg(rgb(palette.hover))
-                    .border_color(rgb(palette.outline))
-            })
-            .active(move |style| {
-                style
-                    .bg(rgb(palette.highlight))
-                    .border_color(rgb(palette.outline))
-            })
-            .focus(move |style| style.border_color(rgb(palette.ink)))
-            .on_hover(cx.listener(move |view, hovered, _, cx| {
-                if *hovered {
-                    view.set_phrase_popover_hover(Some(span), cx);
-                } else if view
-                    .phrase_popover
-                    .is_some_and(|popover| popover.hovered_span == Some(span))
-                {
-                    view.set_phrase_popover_hover(None, cx);
-                }
-            }))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.upgrade_vocabulary_to_phrase(card_position, span, window, cx);
-                cx.notify();
-            }))
-            .child(chip_label)
+        phrase_suggestion_chip_base(
+            self.palette(),
+            ("phrase-popover-chip", chip_index),
+            self.locale,
+            suggestion,
+            true,
+        )
+        .on_hover(cx.listener(move |view, hovered, _, cx| {
+            if *hovered {
+                view.set_phrase_popover_hover(Some(span), cx);
+            } else if view
+                .phrase_popover
+                .is_some_and(|popover| popover.hovered_span == Some(span))
+            {
+                view.set_phrase_popover_hover(None, cx);
+            }
+        }))
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.upgrade_vocabulary_to_phrase(card_position, span, window, cx);
+            cx.notify();
+        }))
+        .child(chip_label)
     }
 }
 

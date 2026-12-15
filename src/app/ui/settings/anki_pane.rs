@@ -8,9 +8,9 @@ use crate::{
         },
         theme::{Palette, Theme},
         ui::{
-            checkbox_box, outline_button,
-            preferences::{option_card_base, save_error_text},
-            radio_dot,
+            outline_button,
+            preferences::save_error_text,
+            radio_option_card, toggle_row,
         },
     },
     i18n::Text,
@@ -129,38 +129,19 @@ impl Workspace {
                     .children(CardPreset::ALL.into_iter().map(|preset| {
                         let selected = self.anki_settings.preset == preset;
                         let id = SharedString::from(format!("anki-preset-{}", preset.id()));
-                        option_card_base(palette, id, selected)
-                            .items_start()
-                            .child(div().mt(px(3.)).child(radio_dot(palette, selected)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(rgb(palette.ink))
-                                            .when(selected, |label| {
-                                                label.font_weight(FontWeight::MEDIUM)
-                                            })
-                                            .child(self.locale.text(preset.title())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(palette.muted))
-                                            .whitespace_normal()
-                                            .child(self.locale.text(preset.hint())),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.update_anki_settings(
-                                    |settings| settings.preset = preset,
-                                    cx,
-                                );
-                            }))
+                        radio_option_card(
+                            palette,
+                            id,
+                            selected,
+                            self.locale.text(preset.title()),
+                            self.locale.text(preset.hint()),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.update_anki_settings(
+                                |settings| settings.preset = preset,
+                                cx,
+                            );
+                        }))
                     })),
             )
     }
@@ -250,98 +231,62 @@ impl Workspace {
             .flex_col()
             .gap_3()
             .child(group_label(palette, self.locale.text(Text::AnkiAppearance)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_sublabel(palette, self.locale.text(Text::AnkiLayoutTheme)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(CardStyleTheme::ALL.into_iter().map(|theme| {
-                                let selected = self.anki_settings.theme == theme;
-                                pill_choice(
-                                    palette,
-                                    SharedString::from(format!("anki-theme-{}", theme.id())),
-                                    self.locale.text(theme.title()),
-                                    selected,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.update_anki_settings(
-                                        |settings| settings.theme = theme,
-                                        cx,
-                                    );
-                                }))
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_sublabel(palette, self.locale.text(Text::AnkiFontSize)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(CardFontSize::ALL.into_iter().map(|size| {
-                                let selected = self.anki_settings.font_size == size;
-                                pill_choice(
-                                    palette,
-                                    SharedString::from(format!("anki-font-{}", size.id())),
-                                    self.locale.text(size.title()),
-                                    selected,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.update_anki_settings(
-                                        |settings| settings.font_size = size,
-                                        cx,
-                                    );
-                                }))
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field_sublabel(palette, self.locale.text(Text::AnkiAccentColor)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(CardAccent::ALL.into_iter().map(|accent| {
-                                let selected = self.anki_settings.accent == accent;
-                                let swatch = if preview_dark {
-                                    accent.dark_hex()
-                                } else {
-                                    accent.light_hex()
-                                };
-                                pill_choice(
-                                    palette,
-                                    SharedString::from(format!("anki-accent-{}", accent.id())),
-                                    self.locale.text(accent.title()),
-                                    selected,
-                                    Some(swatch),
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.update_anki_settings(
-                                        |settings| settings.accent = accent,
-                                        cx,
-                                    );
-                                }))
-                            })),
-                    ),
-            )
+            .child(pill_choice_group(
+                palette,
+                self.locale.text(Text::AnkiLayoutTheme),
+                CardStyleTheme::ALL.into_iter().map(|theme| {
+                    let selected = self.anki_settings.theme == theme;
+                    pill_choice(
+                        palette,
+                        SharedString::from(format!("anki-theme-{}", theme.id())),
+                        self.locale.text(theme.title()),
+                        selected,
+                        None,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.update_anki_settings(|settings| settings.theme = theme, cx);
+                    }))
+                }),
+            ))
+            .child(pill_choice_group(
+                palette,
+                self.locale.text(Text::AnkiFontSize),
+                CardFontSize::ALL.into_iter().map(|size| {
+                    let selected = self.anki_settings.font_size == size;
+                    pill_choice(
+                        palette,
+                        SharedString::from(format!("anki-font-{}", size.id())),
+                        self.locale.text(size.title()),
+                        selected,
+                        None,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.update_anki_settings(|settings| settings.font_size = size, cx);
+                    }))
+                }),
+            ))
+            .child(pill_choice_group(
+                palette,
+                self.locale.text(Text::AnkiAccentColor),
+                CardAccent::ALL.into_iter().map(|accent| {
+                    let selected = self.anki_settings.accent == accent;
+                    let swatch = if preview_dark {
+                        accent.dark_hex()
+                    } else {
+                        accent.light_hex()
+                    };
+                    pill_choice(
+                        palette,
+                        SharedString::from(format!("anki-accent-{}", accent.id())),
+                        self.locale.text(accent.title()),
+                        selected,
+                        Some(swatch),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.update_anki_settings(|settings| settings.accent = accent, cx);
+                    }))
+                }),
+            ))
     }
 
     fn anki_deck_section(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -760,39 +705,17 @@ fn field_sublabel(palette: Palette, text: &'static str) -> Div {
         .child(text)
 }
 
-fn toggle_row(
+fn pill_choice_group(
     palette: Palette,
-    id: &'static str,
     label: &'static str,
-    checked: bool,
-    disabled: bool,
-) -> Stateful<Div> {
+    choices: impl IntoIterator<Item = Stateful<Div>>,
+) -> Div {
     div()
-        .id(id)
-        .px_2()
-        .py(px(6.))
-        .rounded_md()
         .flex()
-        .items_center()
-        .gap_2()
-        .cursor_default()
-        .tab_index(0)
-        .tab_stop(!disabled)
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .when(disabled, |row| row.opacity(0.55))
-        .when(!disabled, |row| {
-            row.hover(move |style| style.bg(rgb(palette.hover)))
-                .active(move |style| style.bg(rgb(palette.highlight)))
-                .focus(move |style| style.border_color(rgb(palette.muted)))
-        })
-        .child(checkbox_box(palette, checked))
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(rgb(palette.ink))
-                .child(label),
-        )
+        .flex_col()
+        .gap(px(6.))
+        .child(field_sublabel(palette, label))
+        .child(div().flex().flex_wrap().gap(px(6.)).children(choices))
 }
 
 fn pill_choice(

@@ -1,5 +1,5 @@
 use super::{
-    Palette, button, checkbox_box, outline_button,
+    Palette, button, checkbox_box, modal_backdrop, modal_header, outline_button,
     sidebar::SettingsTab,
 };
 use crate::{
@@ -87,6 +87,43 @@ impl AnkiExportModal {
         }
         (cards, transcripts)
     }
+
+    fn clear_feedback(&mut self) {
+        self.error = None;
+        self.completed = None;
+    }
+
+    fn set_scope(&mut self, scope: AnkiExportScope) {
+        self.scope = scope;
+        self.clear_feedback();
+    }
+
+    fn set_all_selected(&mut self, select_all: bool) {
+        if select_all {
+            self.selected_folders = self
+                .summaries
+                .iter()
+                .map(|item| item.entry.folder.clone())
+                .collect();
+            self.include_unsaved_current = true;
+        } else {
+            self.selected_folders.clear();
+            self.include_unsaved_current = false;
+        }
+        self.clear_feedback();
+    }
+
+    fn toggle_unsaved_current(&mut self) {
+        self.include_unsaved_current = !self.include_unsaved_current;
+        self.clear_feedback();
+    }
+
+    fn toggle_folder(&mut self, folder: &PathBuf) {
+        if !self.selected_folders.remove(folder) {
+            self.selected_folders.insert(folder.clone());
+        }
+        self.clear_feedback();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +141,7 @@ impl Workspace {
     pub(super) fn anki_export_modal(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let modal = self.anki_export_modal.as_ref()?;
         let palette = self.palette();
-        let has_current = self.transcript.is_some() && !self.shows_import_page();
+        let has_current = self.transcript.is_some();
         let current_cards = if has_current { self.vocabulary.len() } else { 0 };
         let unsaved_current_cards = if has_current && self.active_entry.is_none() {
             current_cards
@@ -129,16 +166,7 @@ impl Workspace {
         };
 
         Some(
-            div()
-                .id("anki-export-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(Hsla::black().opacity(0.45))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .occlude()
+            modal_backdrop("anki-export-backdrop")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, window, cx| view.close_anki_export_modal(window, cx)),
@@ -168,7 +196,15 @@ impl Workspace {
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(self.anki_export_header(palette, modal.exporting, cx))
+                        .child(modal_header(
+                            palette,
+                            self.locale.text(Text::AnkiExportTitle),
+                            "close-anki-export",
+                            modal.exporting,
+                            cx.listener(|view, _, window, cx| {
+                                view.close_anki_export_modal(window, cx);
+                            }),
+                        ))
                         .child(
                             div()
                                 .id("anki-export-body")
@@ -214,61 +250,6 @@ impl Workspace {
                         .child(self.anki_export_footer(palette, modal, selection, cx)),
                 ),
         )
-    }
-
-    fn anki_export_header(
-        &self,
-        palette: Palette,
-        exporting: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        div()
-            .h(px(44.))
-            .flex_shrink_0()
-            .pl_5()
-            .pr(px(8.))
-            .border_b_1()
-            .border_color(rgb(palette.line))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.locale.text(Text::AnkiExportTitle)),
-            )
-            .child(
-                div()
-                    .id("close-anki-export")
-                    .size(px(32.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.muted))
-                    .cursor_default()
-                    .tab_index(0)
-                    .tab_stop(!exporting)
-                    .when(exporting, |btn| btn.opacity(0.45))
-                    .when(!exporting, |btn| {
-                        btn.hover(move |style| {
-                            style.bg(rgb(palette.hover)).text_color(rgb(palette.ink))
-                        })
-                        .active(move |style| style.bg(rgb(palette.highlight)))
-                        .focus(move |style| style.border_color(rgb(palette.muted)))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.close_anki_export_modal(window, cx);
-                        }))
-                    })
-                    .child("×"),
-            )
     }
 
     fn anki_export_scope_picker(
@@ -318,9 +299,7 @@ impl Workspace {
                 .when(selection.has_current && !modal.exporting, |tab| {
                     tab.on_click(cx.listener(|view, _, _, cx| {
                         if let Some(modal) = &mut view.anki_export_modal {
-                            modal.scope = AnkiExportScope::Current;
-                            modal.error = None;
-                            modal.completed = None;
+                            modal.set_scope(AnkiExportScope::Current);
                             cx.notify();
                         }
                     }))
@@ -339,9 +318,7 @@ impl Workspace {
                 .when(!modal.exporting, |tab| {
                     tab.on_click(cx.listener(|view, _, _, cx| {
                         if let Some(modal) = &mut view.anki_export_modal {
-                            modal.scope = AnkiExportScope::Batch;
-                            modal.error = None;
-                            modal.completed = None;
+                            modal.set_scope(AnkiExportScope::Batch);
                             cx.notify();
                         }
                     }))
@@ -434,19 +411,7 @@ impl Workspace {
                                     if let Some(modal) = &mut view.anki_export_modal
                                         && !modal.exporting
                                     {
-                                        if all_selected {
-                                            modal.selected_folders.clear();
-                                            modal.include_unsaved_current = false;
-                                        } else {
-                                            modal.selected_folders = modal
-                                                .summaries
-                                                .iter()
-                                                .map(|item| item.entry.folder.clone())
-                                                .collect();
-                                            modal.include_unsaved_current = true;
-                                        }
-                                        modal.error = None;
-                                        modal.completed = None;
+                                        modal.set_all_selected(!all_selected);
                                         cx.notify();
                                     }
                                 })),
@@ -502,10 +467,7 @@ impl Workspace {
                             .when(!modal.exporting, |row| {
                                 row.on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(modal) = &mut view.anki_export_modal {
-                                        modal.include_unsaved_current =
-                                            !modal.include_unsaved_current;
-                                        modal.error = None;
-                                        modal.completed = None;
+                                        modal.toggle_unsaved_current();
                                         cx.notify();
                                     }
                                 }))
@@ -527,11 +489,7 @@ impl Workspace {
                             .when(!modal.exporting, |row| {
                                 row.on_click(cx.listener(move |view, _, _, cx| {
                                     if let Some(modal) = &mut view.anki_export_modal {
-                                        if !modal.selected_folders.remove(&folder) {
-                                            modal.selected_folders.insert(folder.clone());
-                                        }
-                                        modal.error = None;
-                                        modal.completed = None;
+                                        modal.toggle_folder(&folder);
                                         cx.notify();
                                     }
                                 }))

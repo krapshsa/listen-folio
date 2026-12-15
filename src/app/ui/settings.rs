@@ -3,7 +3,7 @@ mod dictionary_pane;
 mod update_pane;
 
 use super::{
-    Palette, outline_button,
+    Palette, modal_backdrop, modal_header, outline_button,
     sidebar::{SettingsTab, Tone},
     toolbar_icon_button,
 };
@@ -32,13 +32,9 @@ impl Workspace {
             ),
             _ => (self.locale.text(Text::OpenSettings).into(), None),
         };
-        toolbar_icon_button(palette, "open-settings", tooltip)
+        toolbar_icon_button(palette, "open-settings", tooltip, true)
             .relative()
             .track_focus(&self.settings_button_focus)
-            .tab_index(0)
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
-            .active(move |style| style.bg(rgb(palette.highlight)))
             .child(menu_icon(palette))
             .when_some(dot_color, |button, color| {
                 button.child(
@@ -62,16 +58,7 @@ impl Workspace {
         let active_tab = self.sidebar_status.active_tab()?;
         let palette = self.palette();
         Some(
-            div()
-                .id("settings-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(Hsla::black().opacity(0.45))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .occlude()
+            modal_backdrop("settings-backdrop")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, window, cx| view.close_settings(window, cx)),
@@ -117,7 +104,13 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.settings_header(palette, cx))
+            .child(modal_header(
+                palette,
+                self.locale.text(Text::Settings),
+                "close-settings",
+                false,
+                cx.listener(|view, _, window, cx| view.close_settings(window, cx)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -135,50 +128,6 @@ impl Workspace {
                             .child(content),
                     ),
             )
-    }
-
-    fn settings_header(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        div()
-            .h(px(44.))
-            .flex_shrink_0()
-            .pl_4()
-            .pr(px(6.))
-            .border_b_1()
-            .border_color(rgb(palette.line))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.locale.text(Text::Settings)),
-            )
-            .child(self.settings_close_button(palette, cx))
-    }
-
-    fn settings_close_button(&self, palette: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        div()
-            .id("close-settings")
-            .size(px(32.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .text_size(px(18.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(palette.muted))
-            .cursor_default()
-            .tab_index(0)
-            .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
-            .active(move |style| style.bg(rgb(palette.highlight)))
-            .focus(move |style| style.border_color(rgb(palette.muted)))
-            .on_click(cx.listener(|view, _, window, cx| view.close_settings(window, cx)))
-            .child("×")
     }
 
     fn settings_nav(
