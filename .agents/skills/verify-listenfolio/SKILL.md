@@ -62,8 +62,8 @@ ListenFolio renders directly via GPUI/Direct3D without native Win32 child contro
 Named targets (resolved from live logical window dimensions and layout constants in `src/app/ui.rs`, `src/app/ui/sidebar.rs`, and `src/app/ui/settings.rs`):
 
 - Toolbar: `toggle-theme`, `toggle-vocabulary`, `open-settings`
-- Sidebar: `new-task`, `history-first`, `environment-check`, `transcription-acceleration`, `terminal-toggle`
-- Settings modal: `settings-close`, `settings-tab-general`, `settings-tab-dictionary`, `settings-tab-anki`, `settings-tab-environment`, `settings-tab-acceleration`
+- Sidebar: `new-task`, `history-first`, `environment-check`, `terminal-toggle`
+- Settings modal: `settings-close`, `settings-tab-general`, `settings-tab-dictionary`, `settings-tab-anki`, `settings-tab-environment`
 - General settings controls: `settings-language-en`, `settings-language-zh-Hant`, `settings-language-zh-Hans`, `settings-language-ja`, `settings-radial-labeled`, `settings-radial-compact`
 - Vocabulary drawer: `vocabulary-export-anki`
 

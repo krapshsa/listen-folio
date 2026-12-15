@@ -8,13 +8,13 @@ Settings and preferences let a user toggle light/dark mode from the toolbar, ope
 - `settings-open-close` opens the Settings modal from the toolbar or sidebar triggers and closes it with `Escape` or the close button.
 - `settings-language` changes UI copy immediately across all panes and writes `data/config/locale`.
 - `settings-radial-style` switches between labeled and compact radial styles and writes `data/config/radial-menu`.
-- `settings-tabs` switches between General, Dictionary, Anki, Setup, and GPU acceleration panes.
+- `settings-tabs` switches between General, Dictionary, Anki, and Setup panes.
 
 ## How to get to it (user POV)
 
 - Click the theme icon button in the top-right toolbar.
 - Click the menu (`≡`) settings button in the top-right toolbar (opens General tab).
-- Click the `Setup` or `Accel` rows in the bottom-left sidebar footer (opens Setup or GPU acceleration tabs directly).
+- Click the `Setup` row in the bottom-left sidebar footer (opens Setup tab directly).
 - Press `Escape` or click `×` (or the modal backdrop) to close Settings.
 
 ## Driving it with control-listenfolio.ps1
@@ -36,4 +36,4 @@ Preconditions:
 
 - Theme transitions animate over 240ms (`TRANSITION_DURATION`); wait at least 450–500ms after `toggle-theme` before capturing a screenshot so the final palette settles.
 - Language and radial-style target coordinates assume the default `1140x780` window and unscrolled General settings pane.
-- Opening Settings via the sidebar `Setup` or `Accel` rows lands on `Environment` or `Acceleration`, not `General`; click `settings-tab-general` first if testing General controls from those entry points.
+- Opening Settings via the sidebar `Setup` row lands on `Environment`, not `General`; click `settings-tab-general` first if testing General controls from that entry point.

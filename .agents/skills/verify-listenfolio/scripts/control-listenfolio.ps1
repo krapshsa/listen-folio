@@ -284,15 +284,13 @@ function Resolve-TargetLogicalPoint {
         'open-settings'              { return @(($w - 162.0), 22.0) }
         'new-task'                   { return @(116.0, 76.0) }
         'history-first'              { return @(100.0, 128.0) }
-        'environment-check'          { return @(116.0, ($h - 102.0)) }
-        'transcription-acceleration' { return @(116.0, ($h - 68.0)) }
+        'environment-check'          { return @(116.0, ($h - 81.0)) }
         'terminal-toggle'            { return @(116.0, ($h - 32.0)) }
         'settings-close'             { return @(($modalLeft + $modalW - 22.0), ($modalTop + 22.0)) }
         'settings-tab-general'       { return @($navX, ($navTop + 16.0)) }
         'settings-tab-dictionary'    { return @($navX, ($navTop + 50.0)) }
         'settings-tab-anki'          { return @($navX, ($navTop + 84.0)) }
         'settings-tab-environment'   { return @($navX, ($navTop + 118.0)) }
-        'settings-tab-acceleration'  { return @($navX, ($navTop + 152.0)) }
         'settings-language-en'       { return @(($paneLeft + 120.0), ($modalTop + 44.0 + 92.0)) }
         'settings-language-zh-Hant'  { return @(($paneLeft + 120.0), ($modalTop + 44.0 + 136.0)) }
         'settings-language-zh-Hans'  { return @(($paneLeft + 120.0), ($modalTop + 44.0 + 180.0)) }

@@ -14,7 +14,6 @@ const SIDEBAR_WIDTH: f32 = 232.;
 const SIDEBAR_WIDTH_COMPACT: f32 = 164.;
 const SIDEBAR_PADDING_Y: f32 = 16.;
 const FOOTER_ROW_HEIGHT: Pixels = px(32.);
-const FOOTER_ROW_GAP: f32 = 2.;
 const FOOTER_TERMINAL_OFFSET: f32 = 17.; // mt_2 (8) + pt_2 (8) + border_t_1 (1)
 const FOOTER_ICON_SLOT: Pixels = px(16.);
 const CHEVRON_SLOT: Pixels = px(12.);
@@ -26,16 +25,14 @@ pub(super) enum SettingsTab {
     Dictionary,
     Anki,
     Environment,
-    Acceleration,
 }
 
 impl SettingsTab {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 4] = [
         Self::General,
         Self::Dictionary,
         Self::Anki,
         Self::Environment,
-        Self::Acceleration,
     ];
 
     pub(super) fn id(self) -> &'static str {
@@ -44,7 +41,6 @@ impl SettingsTab {
             Self::Dictionary => "settings-tab-dictionary",
             Self::Anki => "settings-tab-anki",
             Self::Environment => "settings-tab-environment",
-            Self::Acceleration => "settings-tab-acceleration",
         }
     }
 
@@ -54,7 +50,6 @@ impl SettingsTab {
             Self::Dictionary => Text::Dictionary,
             Self::Anki => Text::AnkiTab,
             Self::Environment => Text::Environment,
-            Self::Acceleration => Text::GpuAcceleration,
         }
     }
 }
@@ -93,35 +88,9 @@ impl FooterMetrics {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Trigger {
-    Environment,
-    Acceleration,
-}
-
-impl Trigger {
-    fn title(self) -> Text {
-        match self {
-            Self::Environment => Text::Environment,
-            Self::Acceleration => Text::Acceleration,
-        }
-    }
-
-    fn icon(self, color: Hsla) -> AnyElement {
-        match self {
-            Self::Environment => pulse_icon(color),
-            Self::Acceleration => chip_icon(color),
-        }
-    }
-
-    pub(super) fn center_from_bottom(self) -> f32 {
-        let row_height = f32::from(FOOTER_ROW_HEIGHT);
-        let terminal_block = SIDEBAR_PADDING_Y + row_height + FOOTER_TERMINAL_OFFSET;
-        match self {
-            Self::Acceleration => terminal_block + row_height / 2.,
-            Self::Environment => terminal_block + row_height + FOOTER_ROW_GAP + row_height / 2.,
-        }
-    }
+pub(super) fn environment_center_from_bottom() -> f32 {
+    let row_height = f32::from(FOOTER_ROW_HEIGHT);
+    SIDEBAR_PADDING_Y + row_height + FOOTER_TERMINAL_OFFSET + row_height / 2.
 }
 
 pub(in crate::app) struct SidebarStatus {
@@ -129,7 +98,6 @@ pub(in crate::app) struct SidebarStatus {
     return_focus: Option<FocusHandle>,
     dismissed_callouts: [bool; callout::COUNT],
     environment_focus: FocusHandle,
-    acceleration_focus: FocusHandle,
     panel_focus: FocusHandle,
 }
 
@@ -140,7 +108,6 @@ impl SidebarStatus {
             return_focus: None,
             dismissed_callouts: [false; callout::COUNT],
             environment_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            acceleration_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             panel_focus: cx.focus_handle(),
         }
     }
@@ -151,13 +118,6 @@ impl SidebarStatus {
 
     pub(super) fn panel_focus(&self) -> &FocusHandle {
         &self.panel_focus
-    }
-
-    fn trigger_focus(&self, trigger: Trigger) -> &FocusHandle {
-        match trigger {
-            Trigger::Environment => &self.environment_focus,
-            Trigger::Acceleration => &self.acceleration_focus,
-        }
     }
 }
 
@@ -220,24 +180,7 @@ impl Workspace {
             .pt_2()
             .border_t_1()
             .border_color(rgb(palette.line))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(self.settings_trigger(
-                        Trigger::Environment,
-                        self.environment_summary(),
-                        metrics,
-                        cx,
-                    ))
-                    .child(self.settings_trigger(
-                        Trigger::Acceleration,
-                        self.acceleration_summary(),
-                        metrics,
-                        cx,
-                    )),
-            )
+            .child(self.environment_trigger(self.environment_summary(), metrics, cx))
             .child(
                 div()
                     .mt_2()
@@ -248,20 +191,15 @@ impl Workspace {
             )
     }
 
-    fn settings_trigger(
+    fn environment_trigger(
         &self,
-        trigger: Trigger,
         (summary, tone): (SharedString, Tone),
         metrics: FooterMetrics,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette();
-        let title = self.locale.text(trigger.title());
+        let title = self.locale.text(Text::Environment);
         let tooltip = SharedString::from(format!("{title} · {summary}"));
-        let id = match trigger {
-            Trigger::Environment => "environment-check",
-            Trigger::Acceleration => "transcription-acceleration",
-        };
         let chrome_color: Hsla = rgb(palette.muted).into();
         let leading = div()
             .flex_1()
@@ -269,24 +207,20 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(metrics.row_gap)
-            .child(trigger.icon(chrome_color))
+            .child(pulse_icon(chrome_color))
             .child(div().min_w_0().truncate().child(title));
 
-        footer_row(id, palette, metrics)
+        footer_row("environment-check", palette, metrics)
             .gap(metrics.trailing_gap)
-            .track_focus(self.sidebar_status.trigger_focus(trigger))
+            .track_focus(&self.sidebar_status.environment_focus)
             .child(leading)
             .child(status_badge(summary, tone, palette, metrics))
             .child(chevron_icon(chrome_color))
             .tooltip(move |_, cx| text_tooltip(tooltip.clone(), palette, cx))
-            .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                let target_tab = match trigger {
-                    Trigger::Environment => SettingsTab::Environment,
-                    Trigger::Acceleration => SettingsTab::Acceleration,
-                };
+            .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
                 let return_focus = matches!(event, ClickEvent::Keyboard(_))
-                    .then(|| view.sidebar_status.trigger_focus(trigger).clone());
-                view.open_settings(target_tab, return_focus, window, cx);
+                    .then(|| view.sidebar_status.environment_focus.clone());
+                view.open_settings(SettingsTab::Environment, return_focus, window, cx);
             }))
     }
 
@@ -481,50 +415,6 @@ fn pulse_icon(color: Hsla) -> AnyElement {
             path.line_to(origin + point(px(x), px(y)));
         }
     })
-}
-
-fn chip_icon(color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(ICON_STROKE);
-            draw_chip_outline(&mut path, bounds.origin);
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-            let die = Bounds::new(
-                bounds.origin + point(px(6.75), px(6.75)),
-                size(px(2.5), px(2.5)),
-            );
-            window.paint_quad(fill(die, color).corner_radii(px(0.5)));
-        },
-    )
-    .size(FOOTER_ICON_SLOT)
-    .flex_shrink_0()
-    .into_any_element()
-}
-
-fn draw_chip_outline(path: &mut PathBuilder, origin: Point<Pixels>) {
-    path.add_polygon(
-        &[
-            origin + point(px(4.5), px(4.5)),
-            origin + point(px(11.5), px(4.5)),
-            origin + point(px(11.5), px(11.5)),
-            origin + point(px(4.5), px(11.5)),
-        ],
-        true,
-    );
-    for offset in [6.25, 9.75] {
-        for (start, end) in [
-            ((offset, 2.), (offset, 4.5)),
-            ((offset, 11.5), (offset, 14.)),
-            ((2., offset), (4.5, offset)),
-            ((11.5, offset), (14., offset)),
-        ] {
-            path.move_to(origin + point(px(start.0), px(start.1)));
-            path.line_to(origin + point(px(end.0), px(end.1)));
-        }
-    }
 }
 
 fn terminal_icon(color: Hsla) -> AnyElement {

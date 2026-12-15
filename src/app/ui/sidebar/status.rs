@@ -23,10 +23,6 @@ impl Workspace {
         (self.locale.text(text).into(), tone)
     }
 
-    pub(super) fn acceleration_summary(&self) -> (SharedString, Tone) {
-        acceleration_status(&self.gpu, self.locale)
-    }
-
     pub(in crate::app::ui) fn model_download_button(
         &self,
         kind: ModelKind,
@@ -317,144 +313,82 @@ impl Workspace {
             })
     }
 
-    pub(in crate::app::ui) fn acceleration_details(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette();
-        let processor = match self.gpu {
-            GpuState::Ready => "Vulkan GPU",
-            GpuState::Unavailable | GpuState::Failed => "CPU",
-        };
-        let (status, tone) = self.gpu_status();
+    pub(in crate::app::ui) fn compute_device_badge(&self, palette: Palette) -> Div {
+        let (label, tone) = compute_device_status(&self.gpu, self.gpu_display_name());
+        let color = tone.color(palette);
         div()
+            .h(px(24.))
+            .px_2()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(4.))
+            .bg(tone.badge_bg(palette))
+            .when(tone.has_dot(), |badge| {
+                badge.child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(color))
+            })
             .child(
-                detail_row(
-                    palette,
-                    self.locale.text(Text::CurrentProcessor),
-                    (processor, Tone::Neutral),
-                )
-                .border_b_1()
-                .border_color(rgb(palette.line)),
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(label),
             )
-            .child(detail_row(
-                palette,
-                self.locale.text(Text::GpuAcceleration),
-                (status, tone),
-            ))
-            .when_some(self.gpu_failure_notice(cx), |pane, notice| {
-                pane.child(notice)
-            })
-            .when_some(
-                self.gpu_primary_retry_button("settings-gpu-retry", cx),
-                |pane, button| pane.child(div().mt_2().mb_2().flex().child(button)),
-            )
-            .child(self.acceleration_hardware_rows(palette))
     }
 
-    fn acceleration_hardware_rows(&self, palette: Palette) -> Div {
-        let not_detected = self.locale.text(Text::NotDetected);
-        let gpu_name = self.gpu_display_name();
-        let Some(name) = gpu_name else {
-            return div()
-                .child(divided_detail_row(
-                    palette,
-                    self.locale.text(Text::GraphicsCard),
-                    not_detected,
-                ))
-                .when(self.hardware.ram_bytes > 0, |rows| {
-                    rows.child(divided_detail_row(
-                        palette,
-                        self.locale.text(Text::SystemMemory),
-                        &format!("{} GB", self.hardware.ram_gb()),
-                    ))
-                })
-                .child(divided_detail_row(
-                    palette,
-                    self.locale.text(Text::CpuThreads),
-                    &self.hardware.cpu_threads.to_string(),
-                ));
-        };
-
-        let discrete_vram = self
-            .hardware
-            .gpu
-            .as_ref()
-            .filter(|gpu| gpu.discrete)
-            .map(|gpu| format!("{} GB", gpu.vram_gb()));
-
-        div()
-            .child(divided_detail_row(
-                palette,
-                self.locale.text(Text::GraphicsCard),
-                name,
-            ))
-            .when_some(discrete_vram, |rows, vram| {
-                rows.child(divided_detail_row(
-                    palette,
-                    self.locale.text(Text::VideoMemory),
-                    &vram,
-                ))
-            })
-            .when(self.hardware.ram_bytes > 0, |rows| {
-                rows.child(divided_detail_row(
-                    palette,
-                    self.locale.text(Text::SystemMemory),
-                    &format!("{} GB", self.hardware.ram_gb()),
-                ))
-            })
-            .child(divided_detail_row(
-                palette,
-                self.locale.text(Text::CpuThreads),
-                &self.hardware.cpu_threads.to_string(),
-            ))
-    }
-
-    fn gpu_status(&self) -> (&'static str, Tone) {
-        let (status, tone) = match self.gpu {
-            GpuState::Unavailable => (Text::Unavailable, Tone::Neutral),
-            GpuState::Ready => (Text::VulkanEnabled, Tone::Ready),
-            GpuState::Failed => (Text::AccelerationRunFailed, Tone::Attention),
-        };
-        (self.locale.text(status), tone)
-    }
-
-    fn gpu_failure_notice(&self, cx: &Context<Self>) -> Option<Div> {
-        let palette = self.palette();
+    pub(in crate::app::ui) fn gpu_failure_banner(&self, cx: &Context<Self>) -> Option<Div> {
         if !matches!(self.gpu, GpuState::Failed) {
             return None;
         }
-        let explanation = Text::CpuAfterRunFailed;
+        let palette = self.palette();
+        let retry_action = self
+            .gpu_outline_retry_button("settings-gpu-retry", cx)
+            .map(|control| control.h(px(28.)).px_3().text_size(px(12.)));
         let diagnostics = outline_button(
             palette,
             "view-acceleration-diagnostic-log",
             self.locale.text(Text::ViewDiagnosticLog),
         )
+        .h(px(28.))
+        .px_3()
+        .text_size(px(12.))
         .on_click(cx.listener(|view, _, window, cx| {
             view.close_settings(window, cx);
             view.open_terminal(cx);
         }));
         Some(
-            detail_note(palette, self.locale.text(explanation))
-                .child(div().mt_2().flex().child(diagnostics)),
+            div()
+                .px_3()
+                .py_2p5()
+                .rounded_md()
+                .bg(Hsla::from(rgb(palette.review)).opacity(0.08))
+                .border_1()
+                .border_color(Hsla::from(rgb(palette.review)).opacity(0.35))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .whitespace_normal()
+                        .child(self.locale.text(Text::CpuAfterRunFailed)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .when_some(retry_action, |row, control| row.child(control))
+                        .child(diagnostics),
+                ),
         )
     }
 
     fn can_retry_gpu(&self) -> bool {
         matches!(self.gpu, GpuState::Failed)
-    }
-
-    pub(in crate::app::ui) fn gpu_primary_retry_button(
-        &self,
-        id: &'static str,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if !self.can_retry_gpu() {
-            return None;
-        }
-        let palette = self.palette();
-        let control = button(palette, id, self.locale.text(Text::RetryAcceleration), true)
-            .cursor_default()
-            .tab_index(0)
-            .focus(move |style| style.border_2().border_color(rgb(palette.muted)));
-        Some(self.wire_gpu_retry_button(control, cx))
     }
 
     pub(in crate::app::ui) fn gpu_outline_retry_button(
@@ -560,13 +494,16 @@ pub(in crate::app::ui) fn format_transfer(
     }
 }
 
-fn acceleration_status(gpu: &GpuState, locale: Locale) -> (SharedString, Tone) {
+fn compute_device_status(gpu: &GpuState, gpu_name: Option<&str>) -> (SharedString, Tone) {
     match gpu {
-        GpuState::Ready => (SharedString::new_static("Vulkan"), Tone::Ready),
-        GpuState::Failed => (
-            locale.text(Text::AccelerationFailedBadge).into(),
-            Tone::Attention,
-        ),
+        GpuState::Ready => {
+            let label = match gpu_name {
+                Some(name) => SharedString::from(format!("Vulkan · {name}")),
+                None => SharedString::new_static("Vulkan"),
+            };
+            (label, Tone::Ready)
+        }
+        GpuState::Failed => (SharedString::new_static("CPU"), Tone::Attention),
         GpuState::Unavailable => (SharedString::new_static("CPU"), Tone::Neutral),
     }
 }
@@ -609,32 +546,6 @@ fn environment_status_with_failures(
             }
         }
     }
-}
-
-fn detail_row(palette: Palette, title: &'static str, (status, tone): (&str, Tone)) -> Div {
-    div()
-        .py_2()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(div().min_w_0().child(title))
-        .child(
-            div()
-                .max_w(relative(0.48))
-                .flex_shrink_0()
-                .text_right()
-                .text_color(tone.color(palette))
-                .text_size(px(12.))
-                .whitespace_normal()
-                .child(status.to_owned()),
-        )
-}
-
-fn divided_detail_row(palette: Palette, title: &'static str, value: &str) -> Div {
-    detail_row(palette, title, (value, Tone::Neutral))
-        .border_t_1()
-        .border_color(rgb(palette.line))
 }
 
 pub(in crate::app::ui) fn detail_note(palette: Palette, note: impl Into<SharedString>) -> Div {
@@ -682,21 +593,23 @@ pub(in crate::app::ui) fn labeled_progress_row(
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuState, Locale, Model, Text, Tone, ToolStatus, acceleration_status, environment_status,
+        GpuState, Model, Text, Tone, ToolStatus, compute_device_status, environment_status,
     };
 
     #[test]
-    fn acceleration_status_reflects_vulkan_cpu_and_failures() {
-        let (cpu, tone) = acceleration_status(&GpuState::Unavailable, Locale::English);
+    fn compute_device_status_reflects_vulkan_cpu_and_failures() {
+        let (cpu, tone) = compute_device_status(&GpuState::Unavailable, Some("Intel UHD 770"));
         assert_eq!(cpu.as_ref(), "CPU");
         assert!(matches!(tone, Tone::Neutral));
 
-        let (ready, tone) = acceleration_status(&GpuState::Ready, Locale::English);
-        assert_eq!(ready.as_ref(), "Vulkan");
+        let (ready, tone) =
+            compute_device_status(&GpuState::Ready, Some("NVIDIA GeForce RTX 4080"));
+        assert_eq!(ready.as_ref(), "Vulkan · NVIDIA GeForce RTX 4080");
         assert!(matches!(tone, Tone::Ready));
 
-        let (failed, tone) = acceleration_status(&GpuState::Failed, Locale::English);
-        assert_eq!(failed.as_ref(), "Failed");
+        let (failed, tone) =
+            compute_device_status(&GpuState::Failed, Some("NVIDIA GeForce RTX 4080"));
+        assert_eq!(failed.as_ref(), "CPU");
         assert!(matches!(tone, Tone::Attention));
     }
 

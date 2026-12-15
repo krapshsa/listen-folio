@@ -1043,7 +1043,7 @@ impl Workspace {
                 .border_color(gpui::transparent_black())
                 .focus(move |style| style.border_color(rgb(palette.muted)))
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.open_settings(SettingsTab::Acceleration, None, window, cx);
+                    view.open_settings(SettingsTab::Environment, None, window, cx);
                 })),
             )
     }

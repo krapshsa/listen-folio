@@ -1,4 +1,4 @@
-use super::{SettingsTab, Trigger, sidebar_width};
+use super::{SettingsTab, environment_center_from_bottom, sidebar_width};
 use crate::{
     app::{Model, Workspace},
     app::ui::text_tooltip,
@@ -27,12 +27,6 @@ impl SetupCallout {
         self as usize
     }
 
-    fn trigger(self) -> Trigger {
-        match self {
-            Self::ModelAndTools | Self::Model | Self::Tools => Trigger::Environment,
-        }
-    }
-
     fn target_tab(self) -> SettingsTab {
         match self {
             Self::ModelAndTools | Self::Model | Self::Tools => SettingsTab::Environment,
@@ -53,7 +47,7 @@ impl Workspace {
         let message = self.callout_message(callout);
         let dismiss_tip = self.locale.text(Text::Later);
         let arrow_center = ARROW_BOTTOM + ARROW_HEIGHT / 2.;
-        let bottom = (callout.trigger().center_from_bottom() - arrow_center).max(12.);
+        let bottom = (environment_center_from_bottom() - arrow_center).max(12.);
         let target_tab = callout.target_tab();
 
         Some(

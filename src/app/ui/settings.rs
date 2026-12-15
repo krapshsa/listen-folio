@@ -1,6 +1,5 @@
 mod anki_pane;
 mod dictionary_pane;
-mod gpu_card;
 mod update_pane;
 
 use super::{
@@ -9,7 +8,7 @@ use super::{
     toolbar_icon_button,
 };
 use crate::{
-    app::{AppUpdateState, GpuState, Model, Workspace},
+    app::{AppUpdateState, Model, Workspace},
     i18n::Text,
     import::{Tool, ToolStatus},
 };
@@ -92,7 +91,6 @@ impl Workspace {
             SettingsTab::Dictionary => self.dictionary_settings_pane(cx),
             SettingsTab::Anki => self.anki_settings_pane(cx),
             SettingsTab::Environment => self.environment_settings_pane(cx),
-            SettingsTab::Acceleration => self.acceleration_settings_pane(cx),
         };
         div()
             .id("settings-modal")
@@ -291,14 +289,7 @@ impl Workspace {
                             | ToolStatus::Failed
                     )
                 });
-                if model_attention || tools_attention {
-                    Tone::Attention
-                } else {
-                    Tone::Neutral
-                }
-            }
-            SettingsTab::Acceleration => {
-                if self.gpu_needs_attention() {
+                if model_attention || tools_attention || self.gpu_needs_attention() {
                     Tone::Attention
                 } else {
                     Tone::Neutral
@@ -367,12 +358,24 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
-            .child(section_heading(
-                palette,
-                self.locale.text(Text::SpeechModel),
-                self.locale.text(Text::ModelSetupHint),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(section_heading(
+                        palette,
+                        self.locale.text(Text::SpeechModel),
+                        self.locale.text(Text::ModelSetupHint),
+                    ))
+                    .child(self.compute_device_badge(palette)),
+            )
             .child(self.model_details(cx))
+            .when_some(self.gpu_failure_banner(cx), |pane, banner| {
+                pane.child(banner)
+            })
     }
 
     fn tools_settings_pane(&self, cx: &Context<Self>) -> Div {
@@ -423,35 +426,6 @@ impl Workspace {
                     ),
             )
             .child(div().children(Tool::ALL.map(|tool| self.tool_details(tool, cx))))
-    }
-
-    fn acceleration_settings_pane(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette();
-        let gpu_active = matches!(self.gpu, GpuState::Ready);
-        let gpu_name = self.gpu_display_name();
-        let subtitle = match gpu_name {
-            Some(name) if gpu_active => self.locale.with_value(Text::GpuAccelerationReadyHint, name),
-            Some(name) => self.locale.with_value(Text::GpuAccelerationHint, name),
-            None => self.locale.text(Text::GpuAccelerationUnavailableHint).into(),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section_heading(
-                palette,
-                self.locale.text(Text::GpuAcceleration),
-                subtitle,
-            ))
-            .when_some(gpu_name, |pane, name| {
-                pane.child(gpu_card::gpu_showcase_card(
-                    name,
-                    gpu_active,
-                    palette,
-                    self.theme,
-                ))
-            })
-            .child(self.acceleration_details(cx))
     }
 }
 

@@ -38,5 +38,5 @@ Each feature file starts with an H1 title and one paragraph describing user-visi
 
 - [Settings and preferences](./settings-and-preferences.md) covers theme toggling, Settings modal navigation, interface language switching, radial menu style, and config persistence.
 - [History and transcript reading](./history-and-transcript.md) covers opening a transcript from the sidebar, transcript layout, vocabulary drawer, Anki export modal, and diagnostic log panel.
-- [Vulkan GPU acceleration](./vulkan-gpu-worker.md) covers discrete GPU + `vulkan-1.dll` detection, sidebar acceleration status, and the GPU acceleration settings tab.
+- [Vulkan GPU acceleration](./vulkan-gpu-worker.md) covers discrete GPU + `vulkan-1.dll` detection and the compact compute badge in Settings → Setup.
 - [Portable isolation and diagnostics](./portable-isolation-and-logs.md) covers portable `data/` directory isolation, UTF-8 diagnostic log creation, and clean startup without errors.
