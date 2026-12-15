@@ -89,11 +89,8 @@ pub(super) fn icon_angle(darkness: f32) -> f32 {
 
 impl Theme {
     pub fn preferred(appearance: WindowAppearance) -> Self {
-        let saved =
-            app_dirs::config_dir().and_then(|dir| std::fs::read_to_string(dir.join("theme")));
-        let saved = match saved {
-            Ok(saved) => Some(saved),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        let saved = match app_dirs::read_config("theme") {
+            Ok(saved) => saved,
             Err(error) => {
                 log::warn!(target: "Theme", "Failed to read theme preference: {error}");
                 None

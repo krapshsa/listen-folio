@@ -78,6 +78,12 @@ impl Lookup {
         }
     }
 
+    fn set_span(&mut self, span: WordSpan) {
+        self.row = span.row;
+        self.column = span.start_column;
+        self.end_column = (span.end_column > span.start_column).then_some(span.end_column);
+    }
+
     pub(super) fn text(&self) -> &str {
         &self.text
     }
@@ -148,10 +154,7 @@ pub(super) fn adjust_lookups_after_merge(lookups: &mut Vec<Lookup>, span: WordSp
         match remap_span_after_merge(before, span) {
             Some(next) => {
                 if next != before {
-                    lookup.row = next.row;
-                    lookup.column = next.start_column;
-                    lookup.end_column =
-                        (next.end_column > next.start_column).then_some(next.end_column);
+                    lookup.set_span(next);
                     changed = true;
                 }
                 true
@@ -193,9 +196,7 @@ pub(super) fn remap_lookups_after_split(
             end_column: end_col,
         };
         if next != before {
-            lookup.row = next.row;
-            lookup.column = next.start_column;
-            lookup.end_column = (next.end_column > next.start_column).then_some(next.end_column);
+            lookup.set_span(next);
             changed = true;
         }
         true
@@ -544,10 +545,7 @@ impl Workspace {
             let Some(next) = remap_span_after_merge(card.lookup.span(), span) else {
                 return false;
             };
-            card.lookup.row = next.row;
-            card.lookup.column = next.start_column;
-            card.lookup.end_column =
-                (next.end_column > next.start_column).then_some(next.end_column);
+            card.lookup.set_span(next);
             true
         });
         self.vocabulary_selection = self

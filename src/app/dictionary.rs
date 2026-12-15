@@ -12,7 +12,7 @@ use listenfolio_transcription::transcript::Word;
 use std::{
     cmp::Reverse,
     collections::HashMap,
-    fs, io,
+    io,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -121,14 +121,13 @@ impl DictionaryLanguage {
     }
 
     fn load(directory: &Path, fallback: Self) -> io::Result<Self> {
-        match fs::read_to_string(directory.join("dictionary-language")) {
-            Ok(saved) => Ok(Self::ALL
-                .into_iter()
-                .find(|language| language.id() == saved.trim())
-                .unwrap_or(fallback)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(fallback),
-            Err(error) => Err(error),
-        }
+        Ok(app_dirs::read_config_in(directory, "dictionary-language")?
+            .and_then(|saved| {
+                Self::ALL
+                    .into_iter()
+                    .find(|language| language.id() == saved.trim())
+            })
+            .unwrap_or(fallback))
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {
@@ -434,29 +433,40 @@ pub(super) fn normalize_term(text: &str) -> Option<String> {
     )
 }
 
-fn lookup(
-    term: &str,
+fn lookup_with_fallback<'a, T>(
     language: DictionaryLanguage,
-    indices: &[Option<Arc<PackIndex>>; DictionaryPack::ALL.len()],
-) -> Option<Definition> {
+    indices: &'a [Option<Arc<PackIndex>>; DictionaryPack::ALL.len()],
+    probe: impl Fn(&'a PackIndex, Option<&'a PackIndex>) -> Option<T>,
+) -> Option<(DictionaryPack, T)> {
     let primary = language.primary_pack();
     let fallback = language.fallback_pack();
     let primary_index = indices[primary as usize].as_deref();
     let fallback_index = fallback.and_then(|pack| indices[pack as usize].as_deref());
 
     if let Some(index) = primary_index
-        && let Some((headword, glosses)) = lookup_in_pack(term, index, fallback_index)
+        && let Some(found) = probe(index, fallback_index)
     {
-        return Some(build_definition(headword, glosses, primary, language));
+        return Some((primary, found));
     }
 
     if let (Some(pack), Some(index)) = (fallback, fallback_index)
-        && let Some((headword, glosses)) = lookup_in_pack(term, index, None)
+        && let Some(found) = probe(index, None)
     {
-        return Some(build_definition(headword, glosses, pack, language));
+        return Some((pack, found));
     }
 
     None
+}
+
+fn lookup(
+    term: &str,
+    language: DictionaryLanguage,
+    indices: &[Option<Arc<PackIndex>>; DictionaryPack::ALL.len()],
+) -> Option<Definition> {
+    let (pack, (headword, glosses)) = lookup_with_fallback(language, indices, |index, extra| {
+        lookup_in_pack(term, index, extra)
+    })?;
+    Some(build_definition(headword, glosses, pack, language))
 }
 
 fn lookup_in_pack<'a>(
@@ -576,22 +586,10 @@ fn lookup_contiguous_headword(
     language: DictionaryLanguage,
     indices: &[Option<Arc<PackIndex>>; DictionaryPack::ALL.len()],
 ) -> Option<String> {
-    let primary = language.primary_pack();
-    let fallback = language.fallback_pack();
-    let primary_index = indices[primary as usize].as_deref();
-    let fallback_index = fallback.and_then(|pack| indices[pack as usize].as_deref());
-
-    if let Some(index) = primary_index
-        && let Some((headword, _)) = lookup_contiguous_in_pack(term, index, fallback_index)
-    {
-        return Some(headword.to_owned());
-    }
-    if let Some(index) = fallback_index
-        && let Some((headword, _)) = lookup_contiguous_in_pack(term, index, None)
-    {
-        return Some(headword.to_owned());
-    }
-    None
+    let (_, (headword, _)) = lookup_with_fallback(language, indices, |index, extra| {
+        lookup_contiguous_in_pack(term, index, extra)
+    })?;
+    Some(headword.to_owned())
 }
 
 fn lookup_separable_headword(
@@ -599,22 +597,10 @@ fn lookup_separable_headword(
     language: DictionaryLanguage,
     indices: &[Option<Arc<PackIndex>>; DictionaryPack::ALL.len()],
 ) -> Option<String> {
-    let primary = language.primary_pack();
-    let fallback = language.fallback_pack();
-    let primary_index = indices[primary as usize].as_deref();
-    let fallback_index = fallback.and_then(|pack| indices[pack as usize].as_deref());
-
-    if let Some(index) = primary_index
-        && let Some((headword, _)) = lookup_separable_in_pack(tokens, index, fallback_index)
-    {
-        return Some(headword.to_owned());
-    }
-    if let Some(index) = fallback_index
-        && let Some((headword, _)) = lookup_separable_in_pack(tokens, index, None)
-    {
-        return Some(headword.to_owned());
-    }
-    None
+    let (_, (headword, _)) = lookup_with_fallback(language, indices, |index, extra| {
+        lookup_separable_in_pack(tokens, index, extra)
+    })?;
+    Some(headword.to_owned())
 }
 
 fn is_phrasal_particle(token: &str) -> bool {

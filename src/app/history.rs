@@ -19,6 +19,7 @@ use std::{
 };
 
 mod rename;
+pub(super) use rename::reserved_device_name;
 use rename::Title as RenameTitle;
 
 pub(super) const DOCUMENT_TITLE_LINE_HEIGHT: Pixels = px(38.);
@@ -112,6 +113,44 @@ impl Entry {
         read_json(&self.folder.join(TRANSCRIPT)).map(Document::from_paragraphs)
     }
 
+    fn lock_history_verified(&self, stale_message: &'static str) -> Result<(File, Metadata)> {
+        let root = self
+            .folder
+            .parent()
+            .context("Missing parent directory for transcript")?;
+        let lock = lock_history(root).context("Failed to lock transcript history directory")?;
+        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
+        ensure!(metadata.created_at == self.metadata.created_at, "{stale_message}");
+        Ok((lock, metadata))
+    }
+
+    fn persist_transcript_with_vocabulary(
+        &self,
+        transcript: &Transcript,
+        vocabulary: Option<&[Lookup]>,
+    ) -> Result<()> {
+        let transcript_path = self.folder.join(TRANSCRIPT);
+        let previous_transcript = match vocabulary {
+            Some(_) => Some(fs::read(&transcript_path).with_context(|| {
+                format!(
+                    "Failed to read original transcript \"{}\"",
+                    transcript_path.display()
+                )
+            })?),
+            None => None,
+        };
+        write_json(&transcript_path, transcript)?;
+        if let Some(lookups) = vocabulary
+            && let Err(error) = write_json(&self.folder.join(VOCABULARY), lookups)
+        {
+            if let Some(previous) = previous_transcript {
+                let _ = crate::app_dirs::write_atomic(&transcript_path, &previous);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn load_document_for_open(&self) -> Result<(Document, Result<Vec<Lookup>>)> {
         let transcript: Transcript = read_json(&self.folder.join(TRANSCRIPT))?;
         let (split_transcript, split_map) = transcript.split_long_paragraphs();
@@ -122,16 +161,9 @@ impl Entry {
             ));
         }
 
-        let root = self
-            .folder
-            .parent()
-            .context("Missing parent directory for transcript")?;
-        let _lock = lock_history(root)?;
-        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
-        ensure!(
-            metadata.created_at == self.metadata.created_at,
-            "Transcript changed on disk; reopen ListenFolio and try again."
-        );
+        let (_lock, _) = self.lock_history_verified(
+            "Transcript changed on disk; reopen ListenFolio and try again.",
+        )?;
         let locked_transcript: Transcript = read_json(&self.folder.join(TRANSCRIPT))?;
         let vocabulary = self.load_vocabulary();
         let Ok(mut lookups) = vocabulary else {
@@ -142,8 +174,10 @@ impl Entry {
             return Ok((Document::from_paragraphs(split_transcript), Ok(lookups)));
         }
         let vocab_changed = vocabulary::remap_lookups_after_split(&mut lookups, &split_map);
-        if let Err(error) = self.persist_split_transcript(&split_transcript, &lookups, vocab_changed)
-        {
+        if let Err(error) = self.persist_transcript_with_vocabulary(
+            &split_transcript,
+            vocab_changed.then_some(lookups.as_slice()),
+        ) {
             log::warn!(
                 target: "History",
                 "Failed to persist split paragraphs for \"{}\": {error:#}",
@@ -151,35 +185,6 @@ impl Entry {
             );
         }
         Ok((Document::from_paragraphs(split_transcript), Ok(lookups)))
-    }
-
-    fn persist_split_transcript(
-        &self,
-        transcript: &Transcript,
-        lookups: &[Lookup],
-        vocab_changed: bool,
-    ) -> Result<()> {
-        let transcript_path = self.folder.join(TRANSCRIPT);
-        let previous_transcript = if vocab_changed {
-            Some(fs::read(&transcript_path).with_context(|| {
-                format!(
-                    "Failed to read original transcript \"{}\"",
-                    transcript_path.display()
-                )
-            })?)
-        } else {
-            None
-        };
-        write_json(&transcript_path, transcript)?;
-        if vocab_changed
-            && let Err(error) = write_json(&self.folder.join(VOCABULARY), lookups)
-        {
-            if let Some(previous) = previous_transcript {
-                let _ = crate::app_dirs::write_atomic(&transcript_path, &previous);
-            }
-            return Err(error);
-        }
-        Ok(())
     }
 
     pub(super) fn load_document_and_vocabulary(&self) -> Result<(Vec<Lookup>, Option<Document>)> {
@@ -196,9 +201,10 @@ impl Entry {
         let (split_transcript, split_map) = transcript.split_long_paragraphs();
         if split_map.changed() {
             let vocab_changed = vocabulary::remap_lookups_after_split(&mut lookups, &split_map);
-            if let Err(error) =
-                self.persist_split_transcript(&split_transcript, &lookups, vocab_changed)
-            {
+            if let Err(error) = self.persist_transcript_with_vocabulary(
+                &split_transcript,
+                vocab_changed.then_some(lookups.as_slice()),
+            ) {
                 log::warn!(
                     target: "History",
                     "Failed to persist split paragraphs for \"{}\": {error:#}",
@@ -214,16 +220,9 @@ impl Entry {
         transcript: &Transcript,
         span: WordSpan,
     ) -> Result<Option<Vec<Lookup>>> {
-        let root = self
-            .folder
-            .parent()
-            .context("Missing parent directory for transcript")?;
-        let _lock = lock_history(root)?;
-        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
-        ensure!(
-            metadata.created_at == self.metadata.created_at,
-            "Transcript changed on disk; reopen ListenFolio and try again."
-        );
+        let (_lock, _) = self.lock_history_verified(
+            "Transcript changed on disk; reopen ListenFolio and try again.",
+        )?;
         let merged_vocabulary = if span.is_merged() {
             let mut saved = self.load_vocabulary()?;
             let changed = vocabulary::adjust_lookups_after_merge(&mut saved, span);
@@ -231,31 +230,11 @@ impl Entry {
         } else {
             None
         };
-        let transcript_path = self.folder.join(TRANSCRIPT);
-        let previous_transcript = if merged_vocabulary.as_ref().is_some_and(|(_, changed)| *changed)
-        {
-            Some(fs::read(&transcript_path).with_context(|| {
-                format!(
-                    "Failed to read original transcript \"{}\"",
-                    transcript_path.display()
-                )
-            })?)
-        } else {
-            None
-        };
-        write_json(&transcript_path, transcript)?;
-        let Some((saved, changed)) = merged_vocabulary else {
-            return Ok(None);
-        };
-        if changed
-            && let Err(error) = write_json(&self.folder.join(VOCABULARY), &saved)
-        {
-            if let Some(previous) = previous_transcript {
-                let _ = crate::app_dirs::write_atomic(&transcript_path, &previous);
-            }
-            return Err(error);
-        }
-        Ok(Some(saved))
+        let vocab_to_write = merged_vocabulary
+            .as_ref()
+            .and_then(|(saved, changed)| changed.then_some(saved.as_slice()));
+        self.persist_transcript_with_vocabulary(transcript, vocab_to_write)?;
+        Ok(merged_vocabulary.map(|(saved, _)| saved))
     }
 
     pub(super) fn load_vocabulary(&self) -> Result<Vec<Lookup>> {
@@ -276,16 +255,9 @@ impl Entry {
         pending: impl Iterator<Item = &'a Lookup>,
         removed: Option<(usize, usize)>,
     ) -> Result<Vec<Lookup>> {
-        let root = self
-            .folder
-            .parent()
-            .context("Missing parent directory for transcript")?;
-        let _lock = lock_history(root)?;
-        let metadata: Metadata = read_json(&self.folder.join(METADATA))?;
-        ensure!(
-            metadata.created_at == self.metadata.created_at,
-            "Transcript changed on disk; reopen ListenFolio and try again."
-        );
+        let (_lock, _) = self.lock_history_verified(
+            "Transcript changed on disk; reopen ListenFolio and try again.",
+        )?;
         let mut saved = self.load_vocabulary()?;
         let previous_len = saved.len();
         saved.retain(|lookup| Some(lookup.position()) != removed);
@@ -331,13 +303,10 @@ impl Entry {
             .folder
             .parent()
             .context("Missing parent directory for transcript")?;
-        let _lock = lock_history(root).context("Failed to lock transcript history directory")?;
+        let (_lock, mut metadata) = self.lock_history_verified(
+            "Transcript moved on disk; reopen ListenFolio and try again.",
+        )?;
         let folder = root.join(&title);
-        let mut metadata: Metadata = read_json(&self.folder.join(METADATA))?;
-        ensure!(
-            metadata.created_at == self.metadata.created_at,
-            "Transcript moved on disk; reopen ListenFolio and try again."
-        );
         if folder != self.folder {
             let parent = root
                 .canonicalize()

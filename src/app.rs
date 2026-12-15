@@ -3509,35 +3509,6 @@ impl ActivityState {
     }
 }
 
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name).trim_end();
-    matches!(
-        base.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
 fn sanitize_filename(raw: &str) -> String {
     const MAX_STEM_CHARS: usize = 160;
     let cleaned: String = raw
@@ -3561,7 +3532,7 @@ fn sanitize_filename(raw: &str) -> String {
     let trimmed = trimmed.trim().trim_matches('.');
     if trimmed.is_empty() {
         "ListenFolio".to_owned()
-    } else if is_windows_reserved_device_name(trimmed) {
+    } else if history::reserved_device_name(trimmed) {
         format!("_{trimmed}")
     } else {
         trimmed.to_owned()
@@ -3569,11 +3540,9 @@ fn sanitize_filename(raw: &str) -> String {
 }
 
 fn load_video_size() -> VideoSize {
-    let saved = crate::app_dirs::config_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("video_size")));
-    match saved {
-        Ok(raw) => VideoSize::from_config(&raw).unwrap_or_default(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => VideoSize::default(),
+    match crate::app_dirs::read_config("video_size") {
+        Ok(Some(raw)) => VideoSize::from_config(&raw).unwrap_or_default(),
+        Ok(None) => VideoSize::default(),
         Err(error) => {
             log::warn!(target: "Theme", "Failed to read video size preference: {error}");
             VideoSize::default()

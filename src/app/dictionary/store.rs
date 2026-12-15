@@ -130,14 +130,7 @@ pub(super) fn write_pack_to_dir(
         write_tsv_atomically(&forms_path(pack, dir), forms.unwrap_or(&empty))?;
     }
 
-    let mut meta =
-        NamedTempFile::new_in(dir).context("Failed to create temporary dictionary version file")?;
-    writeln!(meta, "{INDEX_VERSION}").context("Failed to write dictionary version marker")?;
-    meta.as_file()
-        .sync_all()
-        .context("Failed to sync dictionary version marker")?;
-    meta.persist(meta_path(pack, dir))
-        .map_err(|error| error.error)
+    app_dirs::write_atomic(&meta_path(pack, dir), format!("{INDEX_VERSION}\n").as_bytes())
         .context("Failed to save dictionary version marker")?;
     Ok(())
 }

@@ -2,7 +2,6 @@ use crate::{app_dirs, child_process, diagnostics::ChildLog, import::Tool};
 use anyhow::{Context, Result, ensure};
 use listenfolio_transcription::transcript::TranscriptionControl;
 use std::{
-    fs,
     io::{self, ErrorKind, Read},
     marker::PhantomData,
     path::Path,
@@ -44,16 +43,12 @@ pub fn save_enabled(enabled: bool) -> io::Result<()> {
 }
 
 fn load_enabled_from(directory: &Path) -> io::Result<bool> {
-    match fs::read_to_string(directory.join(VIDEO_OCR_CONFIG)) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            Ok(!(trimmed.eq_ignore_ascii_case("false")
-                || trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("off")))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
-    }
+    Ok(app_dirs::read_config_in(directory, VIDEO_OCR_CONFIG)?.is_none_or(|raw| {
+        let trimmed = raw.trim();
+        !(trimmed.eq_ignore_ascii_case("false")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off"))
+    }))
 }
 
 fn save_enabled_to(directory: &Path, enabled: bool) -> io::Result<()> {
@@ -274,6 +269,7 @@ impl Drop for WinRtGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn video_ocr_preference_defaults_to_enabled_and_round_trips() -> io::Result<()> {

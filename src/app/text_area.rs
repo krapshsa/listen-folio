@@ -1,6 +1,6 @@
+use super::text_input::{TextBuffer, key_blocked_during_ime, text_runs};
 use gpui::{prelude::*, *};
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_TEXT_AREA_BYTES: usize = 512 * 1024;
 const LINE_HEIGHT: Pixels = px(20.);
@@ -26,11 +26,8 @@ struct TextAreaLayout {
 
 pub(super) struct TextArea {
     focus: FocusHandle,
-    text: String,
+    buf: TextBuffer,
     placeholder: &'static str,
-    anchor: usize,
-    cursor: usize,
-    marked: Option<Range<usize>>,
     dragging: bool,
     scroll_y: Pixels,
     ensure_cursor_visible: bool,
@@ -51,11 +48,8 @@ impl TextArea {
     ) -> Self {
         Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            text: String::new(),
+            buf: TextBuffer::default(),
             placeholder,
-            anchor: 0,
-            cursor: 0,
-            marked: None,
             dragging: false,
             scroll_y: px(0.),
             ensure_cursor_visible: false,
@@ -89,17 +83,16 @@ impl TextArea {
     }
 
     pub(super) fn text(&self) -> &str {
-        &self.text
+        &self.buf.text
     }
 
     pub(super) fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.text.clear();
+        self.buf.clear();
         let normalized = normalize_multiline(text);
         let bounded = truncate_to_char_boundary(&normalized, MAX_TEXT_AREA_BYTES);
-        self.text.push_str(bounded);
-        self.cursor = self.text.len();
-        self.anchor = self.cursor;
-        self.marked = None;
+        self.buf.text.push_str(bounded);
+        self.buf.cursor = self.buf.text.len();
+        self.buf.anchor = self.buf.cursor;
         self.scroll_y = px(0.);
         self.ensure_cursor_visible = false;
         self.layout = None;
@@ -107,10 +100,7 @@ impl TextArea {
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.text.clear();
-        self.anchor = 0;
-        self.cursor = 0;
-        self.marked = None;
+        self.buf.clear();
         self.dragging = false;
         self.scroll_y = px(0.);
         self.ensure_cursor_visible = false;
@@ -118,86 +108,52 @@ impl TextArea {
         cx.notify();
     }
 
-    fn select_all(&mut self) {
-        self.anchor = 0;
-        self.cursor = self.text.len();
-    }
-
-    fn selected(&self) -> Range<usize> {
-        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
-    }
-
     fn edit(&mut self, range: Range<usize>, raw_insert: &str) -> Range<usize> {
         let normalized = normalize_multiline(raw_insert);
-        let kept_len = self.text.len().saturating_sub(range.len());
+        let kept_len = self.buf.text.len().saturating_sub(range.len());
         let allowed = MAX_TEXT_AREA_BYTES.saturating_sub(kept_len);
         let insert = truncate_to_char_boundary(&normalized, allowed);
-
-        let start = range.start;
-        self.text.replace_range(range, insert);
-        let end = start + insert.len();
-        self.anchor = end;
-        self.cursor = end;
-        self.marked = None;
+        let inserted = self.buf.replace_range(range, insert);
         self.layout = None;
         self.ensure_cursor_visible = true;
-        start..end
-    }
-
-    fn prev_grapheme(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(index, _)| (index < offset).then_some(index))
-            .unwrap_or(0)
-    }
-
-    fn next_grapheme(&self, offset: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .find_map(|(index, _)| (index > offset).then_some(index))
-            .unwrap_or(self.text.len())
+        inserted
     }
 
     fn line_start(&self, offset: usize) -> usize {
-        self.text[..offset]
-            .rfind('\n')
-            .map_or(0, |pos| pos + 1)
+        self.buf.text[..offset].rfind('\n').map_or(0, |pos| pos + 1)
     }
 
     fn line_end(&self, offset: usize) -> usize {
-        self.text[offset..]
+        self.buf.text[offset..]
             .find('\n')
-            .map_or(self.text.len(), |rel| offset + rel)
+            .map_or(self.buf.text.len(), |rel| offset + rel)
     }
 
     fn move_vertical(&self, delta_lines: isize) -> usize {
         let Some(layout) = &self.layout else {
-            return self.cursor;
+            return self.buf.cursor;
         };
-        if self.text.is_empty() {
+        if self.buf.text.is_empty() {
             return 0;
         }
-        let Some(pos) = position_for_byte_index(&layout.paragraphs, self.cursor) else {
-            return self.cursor;
+        let Some(pos) = position_for_byte_index(&layout.paragraphs, self.buf.cursor) else {
+            return self.buf.cursor;
         };
         let target_y = (pos.y + LINE_HEIGHT * (delta_lines as f32) + LINE_HEIGHT * 0.5)
             .clamp(px(0.), (layout.content_height - px(1.)).max(px(0.)));
-        index_for_content_point(&self.text, &layout.paragraphs, point(pos.x, target_y))
+        index_for_content_point(&self.buf.text, &layout.paragraphs, point(pos.x, target_y))
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let ctrl_or_cmd = key.modifiers.control || key.modifiers.platform;
-        if self.marked.is_some()
-            && super::text_input::key_blocked_during_ime(ctrl_or_cmd, key.key.as_str())
-        {
+        if self.buf.marked.is_some() && key_blocked_during_ime(ctrl_or_cmd, key.key.as_str()) {
             cx.stop_propagation();
             return;
         }
-        let selection = self.selected();
+        let selection = self.buf.selected();
         match (ctrl_or_cmd, key.key.as_str()) {
-            (true, "a") => self.select_all(),
+            (true, "a") => self.buf.select_all(),
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.edit(selection, &text);
@@ -206,7 +162,7 @@ impl TextArea {
             (true, "c" | "x") => {
                 if !selection.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.text[selection.clone()].to_owned(),
+                        self.buf.text[selection.clone()].to_owned(),
                     ));
                     if key.key == "x" {
                         self.edit(selection, "");
@@ -219,7 +175,7 @@ impl TextArea {
             (_, "escape") => cx.emit(Cancelled),
             (_, "backspace") => {
                 let range = if selection.is_empty() {
-                    self.prev_grapheme(self.cursor)..self.cursor
+                    self.buf.prev_grapheme(self.buf.cursor)..self.buf.cursor
                 } else {
                     selection
                 };
@@ -227,25 +183,25 @@ impl TextArea {
             }
             (_, "delete") => {
                 let range = if selection.is_empty() {
-                    self.cursor..self.next_grapheme(self.cursor)
+                    self.buf.cursor..self.buf.next_grapheme(self.buf.cursor)
                 } else {
                     selection
                 };
                 self.edit(range, "");
             }
             (_, "left" | "right" | "up" | "down" | "home" | "end") if !key.modifiers.alt => {
-                self.cursor = match key.key.as_str() {
+                self.buf.cursor = match key.key.as_str() {
                     "left" if !key.modifiers.shift && !selection.is_empty() => selection.start,
                     "right" if !key.modifiers.shift && !selection.is_empty() => selection.end,
-                    "left" => self.prev_grapheme(self.cursor),
-                    "right" => self.next_grapheme(self.cursor),
+                    "left" => self.buf.prev_grapheme(self.buf.cursor),
+                    "right" => self.buf.next_grapheme(self.buf.cursor),
                     "up" => self.move_vertical(-1),
                     "down" => self.move_vertical(1),
-                    "home" => self.line_start(self.cursor),
-                    _ => self.line_end(self.cursor),
+                    "home" => self.line_start(self.buf.cursor),
+                    _ => self.line_end(self.buf.cursor),
                 };
                 if !key.modifiers.shift {
-                    self.anchor = self.cursor;
+                    self.buf.anchor = self.buf.cursor;
                 }
                 self.ensure_cursor_visible = true;
             }
@@ -255,47 +211,16 @@ impl TextArea {
         cx.notify();
     }
 
-    fn utf16(&self, offset: usize) -> usize {
-        self.text[..offset].encode_utf16().count()
-    }
-
-    fn byte_offset(text: &str, units: usize) -> usize {
-        let mut count = 0;
-        for (index, ch) in text.char_indices() {
-            if count >= units {
-                return index;
-            }
-            count += ch.len_utf16();
-        }
-        text.len()
-    }
-
-    fn bytes(&self, range: Range<usize>) -> Range<usize> {
-        let (start, end) = if range.start <= range.end {
-            (range.start, range.end)
-        } else {
-            (range.end, range.start)
-        };
-        Self::byte_offset(&self.text, start)..Self::byte_offset(&self.text, end)
-    }
-
-    fn edit_range(&self, utf16: Option<Range<usize>>) -> Range<usize> {
-        utf16
-            .map(|range| self.bytes(range))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selected())
-    }
-
     fn index_for_window_point(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.layout.as_ref()?;
-        if self.text.is_empty() {
+        if self.buf.text.is_empty() {
             return Some(0);
         }
         let local = point(
             position.x - layout.viewport_bounds.left(),
             position.y - layout.viewport_bounds.top() + layout.scroll_y,
         );
-        Some(index_for_content_point(&self.text, &layout.paragraphs, local))
+        Some(index_for_content_point(&self.buf.text, &layout.paragraphs, local))
     }
 }
 
@@ -307,9 +232,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = self.bytes(range);
-        *actual = Some(self.utf16(bytes.start)..self.utf16(bytes.end));
-        Some(self.text[bytes].to_owned())
+        self.buf.text_for_range(range, actual)
     }
 
     fn selected_text_range(
@@ -318,21 +241,15 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = self.selected();
-        Some(UTF16Selection {
-            range: self.utf16(range.start)..self.utf16(range.end),
-            reversed: self.cursor < self.anchor,
-        })
+        self.buf.selected_text_range()
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked
-            .as_ref()
-            .map(|range| self.utf16(range.start)..self.utf16(range.end))
+        self.buf.marked_text_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+        self.buf.marked = None;
     }
 
     fn replace_text_in_range(
@@ -342,7 +259,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(self.edit_range(range), text);
+        self.edit(self.buf.edit_range(range), text);
         cx.notify();
     }
 
@@ -354,13 +271,8 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = self.edit(self.edit_range(range), text);
-        if let Some(selection) = selected {
-            let inserted = &self.text[marked.clone()];
-            self.anchor = marked.start + Self::byte_offset(inserted, selection.start);
-            self.cursor = marked.start + Self::byte_offset(inserted, selection.end);
-        }
-        self.marked = (!marked.is_empty()).then_some(marked);
+        let marked = self.edit(self.buf.edit_range(range), text);
+        self.buf.apply_marked(marked, selected);
         cx.notify();
     }
 
@@ -372,7 +284,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if let Some(layout) = self.layout.as_ref() {
-            let bytes = self.bytes(range);
+            let bytes = self.buf.bytes(range);
             if let Some(pos) = position_for_byte_index(&layout.paragraphs, bytes.start) {
                 let top_left = point(
                     layout.viewport_bounds.left() + pos.x,
@@ -396,23 +308,23 @@ impl EntityInputHandler for TextArea {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let byte_index = self.index_for_window_point(position)?;
-        Some(self.utf16(byte_index))
+        Some(self.buf.utf16(byte_index))
     }
 }
 
 impl Render for TextArea {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let is_empty = self.text.is_empty();
+        let is_empty = self.buf.text.is_empty();
         let display_text: SharedString = if is_empty {
             self.placeholder.into()
         } else {
-            self.text.clone().into()
+            self.buf.text.clone().into()
         };
         let color = rgb(if is_empty { self.muted } else { self.ink });
-        let cursor = self.cursor;
-        let selected = self.selected();
-        let marked = (!is_empty).then(|| self.marked.clone()).flatten();
+        let cursor = self.buf.cursor;
+        let selected = self.buf.selected();
+        let marked = (!is_empty).then(|| self.buf.marked.clone()).flatten();
         let focus = self.focus.clone();
         let selection_color = rgb(self.selection);
         let ink = rgb(self.ink);
@@ -452,12 +364,12 @@ impl Render for TextArea {
                 MouseButton::Left,
                 cx.listener(|area, event: &MouseDownEvent, window, cx| {
                     area.focus(window, cx);
-                    area.marked = None;
+                    area.buf.marked = None;
                     area.dragging = true;
                     if let Some(index) = area.index_for_window_point(event.position) {
-                        area.cursor = index;
+                        area.buf.cursor = index;
                         if !event.modifiers.shift {
-                            area.anchor = index;
+                            area.buf.anchor = index;
                         }
                         area.ensure_cursor_visible = true;
                     }
@@ -473,9 +385,9 @@ impl Render for TextArea {
                     return;
                 }
                 if let Some(index) = area.index_for_window_point(event.position)
-                    && index != area.cursor
+                    && index != area.buf.cursor
                 {
-                    area.cursor = index;
+                    area.buf.cursor = index;
                     area.ensure_cursor_visible = true;
                     cx.notify();
                 }
@@ -492,7 +404,7 @@ impl Render for TextArea {
                         let style = window.text_style();
                         let font_size = style.font_size.to_pixels(window.rem_size());
                         let wrap_width = (bounds.size.width - px(4.)).max(px(40.));
-                        let runs = super::text_input::text_runs(
+                        let runs = text_runs(
                             display_text.len(),
                             marked.clone(),
                             &style.font(),
@@ -627,22 +539,7 @@ fn normalize_multiline(text: &str) -> String {
 }
 
 fn truncate_to_char_boundary(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn clamp_char_boundary(text: &str, index: usize) -> usize {
-    let mut bounded = index.min(text.len());
-    while bounded > 0 && !text.is_char_boundary(bounded) {
-        bounded -= 1;
-    }
-    bounded
+    &text[..TextBuffer::clamp_char_boundary(text, max_bytes)]
 }
 
 fn position_for_byte_index(paragraphs: &[ShapedParagraph], index: usize) -> Option<Point<Pixels>> {
@@ -687,7 +584,7 @@ fn index_for_content_point(
     let local_ix = match para.line.closest_index_for_position(rel_pos, LINE_HEIGHT) {
         Ok(ix) | Err(ix) => ix,
     };
-    clamp_char_boundary(text, para.byte_start.saturating_add(local_ix))
+    TextBuffer::clamp_char_boundary(text, para.byte_start.saturating_add(local_ix))
 }
 
 fn paint_selection(

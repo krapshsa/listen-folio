@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    fs::{self, File},
+    fs,
     io,
     path::{Path, PathBuf},
 };
@@ -134,14 +134,13 @@ impl ModelKind {
 }
 
 pub fn load_preferred(recommended: ModelKind) -> ModelKind {
-    let saved = app_dirs::config_dir().and_then(|dir| fs::read_to_string(dir.join("model")));
-    match saved {
-        Ok(id) => {
+    match app_dirs::read_config("model") {
+        Ok(Some(id)) => {
             if let Some(kind) = ModelKind::from_id(&id) {
                 return kind;
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(None) => {}
         Err(error) => log::warn!(target: "Transcribe2", "Failed to read model preference: {error}"),
     }
     if ModelKind::Transcribe2.is_present() {
@@ -165,20 +164,10 @@ pub enum Check {
 
 pub fn check(kind: ModelKind, use_vulkan: bool) -> Result<Check> {
     let path = kind.path()?;
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Check::Missing),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
-        }
-    };
-
-    if file.metadata()?.len() != kind.byte_len() {
-        return Ok(Check::Invalid);
-    }
-
-    if mirror::sha256_reader(file)? != kind.sha256() {
-        return Ok(Check::Invalid);
+    match mirror::verify_file_sha256(&path, kind.byte_len(), kind.sha256())? {
+        mirror::FileVerify::Missing => return Ok(Check::Missing),
+        mirror::FileVerify::Invalid => return Ok(Check::Invalid),
+        mirror::FileVerify::Valid => {}
     }
 
     let flavor = EngineFlavor::preferred(use_vulkan);
@@ -209,27 +198,17 @@ pub fn download(
     progress(engine_bytes);
 
     let path = kind.path()?;
-    if !is_verified_model(&path, kind) {
+    let verified = matches!(
+        mirror::verify_file_sha256(&path, kind.byte_len(), kind.sha256()),
+        Ok(mirror::FileVerify::Valid)
+    );
+    if !verified {
         download_model_from_mirrors(kind, &path, |bytes| {
             progress(engine_bytes.saturating_add(bytes));
         })?;
     }
     progress(engine_bytes.saturating_add(kind.byte_len()));
     Ok(path)
-}
-
-fn is_verified_model(path: &Path, kind: ModelKind) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    meta.is_file()
-        && meta.len() == kind.byte_len()
-        && mirror::sha256_reader(file)
-            .ok()
-            .is_some_and(|hash| hash == kind.sha256())
 }
 
 fn download_model_from_mirrors(

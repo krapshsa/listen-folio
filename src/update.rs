@@ -189,11 +189,8 @@ pub(crate) fn save_auto_check(enabled: bool) -> io::Result<()> {
 }
 
 fn load_auto_check_from(directory: &Path) -> io::Result<bool> {
-    match fs::read_to_string(directory.join(AUTO_CHECK_CONFIG)) {
-        Ok(raw) => Ok(!matches!(raw.trim(), "false" | "0" | "off")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
-    }
+    Ok(app_dirs::read_config_in(directory, AUTO_CHECK_CONFIG)?
+        .is_none_or(|raw| !matches!(raw.trim(), "false" | "0" | "off")))
 }
 
 fn save_auto_check_to(directory: &Path, enabled: bool) -> io::Result<()> {
@@ -881,7 +878,7 @@ fn resolve_asset_sha256(
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
-        .filter(|sha| is_sha256_hex(sha))
+        .filter(|sha| mirror::is_sha256_hex(sha))
     {
         return Ok(digest.to_ascii_lowercase());
     }
@@ -893,7 +890,7 @@ fn resolve_asset_sha256(
     };
     let text = fetch_checksum(url)?;
     let allow_bare_hash = checksum_name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAMES[0]);
-    parse_sha256_checksum(&text, WINDOWS_ASSET_NAME, allow_bare_hash)
+    mirror::parse_sha256_checksum(&text, WINDOWS_ASSET_NAME, allow_bare_hash)
         .map(|sha| sha.to_ascii_lowercase())
         .ok_or_else(|| {
             UpdateError::new(
@@ -901,43 +898,6 @@ fn resolve_asset_sha256(
                 anyhow!("Checksum file missing valid SHA-256 for {WINDOWS_ASSET_NAME}"),
             )
         })
-}
-
-fn parse_sha256_checksum<'a>(
-    content: &'a str,
-    target_name: &str,
-    allow_bare_hash: bool,
-) -> Option<&'a str> {
-    let non_empty: Vec<&str> = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let single_line = non_empty.len() == 1;
-    for line in non_empty {
-        let mut parts = line.split_whitespace();
-        let Some(first) = parts.next() else {
-            continue;
-        };
-        if !is_sha256_hex(first) {
-            continue;
-        }
-        match parts.next() {
-            Some(name) => {
-                let normalized = name.trim_start_matches('*').trim_start_matches("./");
-                if normalized.eq_ignore_ascii_case(target_name) {
-                    return Some(first);
-                }
-            }
-            None if single_line && allow_bare_hash => return Some(first),
-            None => {}
-        }
-    }
-    None
-}
-
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn format_release_notes(raw: &str) -> Option<String> {
@@ -1432,16 +1392,16 @@ mod tests {
     fn parse_sha256_checksum_requires_filename_for_sha256sums_manifest() {
         let sha = "a1b2c3d4".repeat(8);
         assert_eq!(
-            parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, true),
+            mirror::parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, true),
             Some(sha.as_str())
         );
         assert_eq!(
-            parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, false),
+            mirror::parse_sha256_checksum(&sha, WINDOWS_ASSET_NAME, false),
             None
         );
         let named = format!("{sha}  {WINDOWS_ASSET_NAME}\n");
         assert_eq!(
-            parse_sha256_checksum(&named, WINDOWS_ASSET_NAME, false),
+            mirror::parse_sha256_checksum(&named, WINDOWS_ASSET_NAME, false),
             Some(sha.as_str())
         );
     }

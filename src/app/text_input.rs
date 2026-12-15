@@ -5,14 +5,138 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Submitted;
 pub(super) struct Cancelled;
 
+#[derive(Default)]
+pub(super) struct TextBuffer {
+    pub(super) text: String,
+    pub(super) anchor: usize,
+    pub(super) cursor: usize,
+    pub(super) marked: Option<Range<usize>>,
+}
+
+impl TextBuffer {
+    pub(super) fn clear(&mut self) {
+        self.text.clear();
+        self.anchor = 0;
+        self.cursor = 0;
+        self.marked = None;
+    }
+
+    pub(super) fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    pub(super) fn selected(&self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    pub(super) fn replace_range(&mut self, range: Range<usize>, insert: &str) -> Range<usize> {
+        let start = range.start;
+        self.text.replace_range(range, insert);
+        let end = start + insert.len();
+        self.anchor = end;
+        self.cursor = end;
+        self.marked = None;
+        start..end
+    }
+
+    pub(super) fn apply_marked(&mut self, marked: Range<usize>, selected: Option<Range<usize>>) {
+        if let Some(selection) = selected {
+            let inserted = &self.text[marked.clone()];
+            self.anchor = marked.start + Self::byte_offset(inserted, selection.start);
+            self.cursor = marked.start + Self::byte_offset(inserted, selection.end);
+        }
+        self.marked = (!marked.is_empty()).then_some(marked);
+    }
+
+    pub(super) fn prev_grapheme(&self, offset: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .rev()
+            .find_map(|(index, _)| (index < offset).then_some(index))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn next_grapheme(&self, offset: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .find_map(|(index, _)| (index > offset).then_some(index))
+            .unwrap_or(self.text.len())
+    }
+
+    pub(super) fn utf16(&self, offset: usize) -> usize {
+        self.text[..offset].encode_utf16().count()
+    }
+
+    pub(super) fn byte_offset(text: &str, units: usize) -> usize {
+        let mut count = 0;
+        for (index, ch) in text.char_indices() {
+            if count >= units {
+                return index;
+            }
+            count += ch.len_utf16();
+        }
+        text.len()
+    }
+
+    pub(super) fn clamp_char_boundary(text: &str, index: usize) -> usize {
+        let mut bounded = index.min(text.len());
+        while bounded > 0 && !text.is_char_boundary(bounded) {
+            bounded -= 1;
+        }
+        bounded
+    }
+
+    pub(super) fn bytes_in(text: &str, range: Range<usize>) -> Range<usize> {
+        let (start, end) = if range.start <= range.end {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+        Self::byte_offset(text, start)..Self::byte_offset(text, end)
+    }
+
+    pub(super) fn bytes(&self, range: Range<usize>) -> Range<usize> {
+        Self::bytes_in(&self.text, range)
+    }
+
+    pub(super) fn edit_range(&self, utf16: Option<Range<usize>>) -> Range<usize> {
+        utf16
+            .map(|range| self.bytes(range))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selected())
+    }
+
+    pub(super) fn text_for_range(
+        &self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+    ) -> Option<String> {
+        let bytes = self.bytes(range);
+        *actual = Some(self.utf16(bytes.start)..self.utf16(bytes.end));
+        Some(self.text[bytes].to_owned())
+    }
+
+    pub(super) fn selected_text_range(&self) -> Option<UTF16Selection> {
+        let range = self.selected();
+        Some(UTF16Selection {
+            range: self.utf16(range.start)..self.utf16(range.end),
+            reversed: self.cursor < self.anchor,
+        })
+    }
+
+    pub(super) fn marked_text_range(&self) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|range| self.utf16(range.start)..self.utf16(range.end))
+    }
+}
+
 pub(super) struct TextInput {
     focus: FocusHandle,
-    text: String,
+    buf: TextBuffer,
     placeholder: &'static str,
     read_only: bool,
-    anchor: usize,
-    cursor: usize,
-    marked: Option<Range<usize>>,
     layout: Option<(ShapedLine, Bounds<Pixels>)>,
     last_bounds: Option<Bounds<Pixels>>,
     ink: u32,
@@ -37,12 +161,9 @@ impl TextInput {
     ) -> Self {
         Self {
             focus: cx.focus_handle(),
-            text: String::new(),
+            buf: TextBuffer::default(),
             placeholder,
             read_only: false,
-            anchor: 0,
-            cursor: 0,
-            marked: None,
             layout: None,
             last_bounds: None,
             ink: palette.ink,
@@ -66,8 +187,7 @@ impl TextInput {
     }
 
     pub(super) fn select_all(&mut self) {
-        self.anchor = 0;
-        self.cursor = self.text.len();
+        self.buf.select_all();
     }
 
     pub(super) fn set_palette(&mut self, palette: super::theme::Palette, cx: &mut Context<Self>) {
@@ -83,7 +203,7 @@ impl TextInput {
     }
 
     pub(super) fn text(&self) -> &str {
-        &self.text
+        &self.buf.text
     }
 
     pub(super) fn set_read_only(&mut self, read_only: bool) {
@@ -91,39 +211,27 @@ impl TextInput {
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.text.clear();
-        self.anchor = 0;
-        self.cursor = 0;
-        self.marked = None;
+        self.buf.clear();
         self.layout = None;
         cx.notify();
     }
 
     pub(super) fn edit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.clear(cx);
-        self.text.push_str(&Self::sanitize_single_line(text));
-        self.cursor = self.text.len();
-        self.anchor = self.cursor;
+        self.buf.text.push_str(&Self::sanitize_single_line(text));
+        self.buf.cursor = self.buf.text.len();
+        self.buf.anchor = self.buf.cursor;
     }
 
     fn sanitize_single_line(text: &str) -> String {
         text.replace(['\r', '\n'], " ")
     }
 
-    fn selected(&self) -> Range<usize> {
-        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
-    }
-
     fn edit(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
         let text = Self::sanitize_single_line(text);
-        let start = range.start;
-        self.text.replace_range(range, &text);
-        let end = start + text.len();
-        self.anchor = end;
-        self.cursor = end;
-        self.marked = None;
+        let inserted = self.buf.replace_range(range, &text);
         self.layout = None;
-        start..end
+        inserted
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -132,26 +240,13 @@ impl TextInput {
         }
         let key = &event.keystroke;
         let ctrl_or_cmd = key.modifiers.control || key.modifiers.platform;
-        if self.marked.is_some() && key_blocked_during_ime(ctrl_or_cmd, key.key.as_str()) {
+        if self.buf.marked.is_some() && key_blocked_during_ime(ctrl_or_cmd, key.key.as_str()) {
             cx.stop_propagation();
             return;
         }
-        let selection = self.selected();
-        let before = || {
-            self.text
-                .grapheme_indices(true)
-                .rev()
-                .find_map(|(index, _)| (index < self.cursor).then_some(index))
-                .unwrap_or(0)
-        };
-        let after = || {
-            self.text
-                .grapheme_indices(true)
-                .find_map(|(index, _)| (index > self.cursor).then_some(index))
-                .unwrap_or(self.text.len())
-        };
+        let selection = self.buf.selected();
         match (ctrl_or_cmd, key.key.as_str()) {
-            (true, "a") => self.select_all(),
+            (true, "a") => self.buf.select_all(),
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.edit(selection, &text);
@@ -160,7 +255,7 @@ impl TextInput {
             (true, "c" | "x") => {
                 if !selection.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.text[selection.clone()].to_owned(),
+                        self.buf.text[selection.clone()].to_owned(),
                     ));
                     if key.key == "x" {
                         self.edit(selection, "");
@@ -171,7 +266,7 @@ impl TextInput {
             (_, "escape") => cx.emit(Cancelled),
             (_, "backspace") => {
                 let range = if selection.is_empty() {
-                    before()..self.cursor
+                    self.buf.prev_grapheme(self.buf.cursor)..self.buf.cursor
                 } else {
                     selection
                 };
@@ -179,72 +274,29 @@ impl TextInput {
             }
             (_, "delete") => {
                 let range = if selection.is_empty() {
-                    self.cursor..after()
+                    self.buf.cursor..self.buf.next_grapheme(self.buf.cursor)
                 } else {
                     selection
                 };
                 self.edit(range, "");
             }
             (_, "left" | "right" | "home" | "end") if !key.modifiers.alt => {
-                self.cursor = match key.key.as_str() {
+                self.buf.cursor = match key.key.as_str() {
                     "left" if !key.modifiers.shift && !selection.is_empty() => selection.start,
                     "right" if !key.modifiers.shift && !selection.is_empty() => selection.end,
-                    "left" => before(),
-                    "right" => after(),
+                    "left" => self.buf.prev_grapheme(self.buf.cursor),
+                    "right" => self.buf.next_grapheme(self.buf.cursor),
                     "home" => 0,
-                    _ => self.text.len(),
+                    _ => self.buf.text.len(),
                 };
                 if !key.modifiers.shift {
-                    self.anchor = self.cursor;
+                    self.buf.anchor = self.buf.cursor;
                 }
             }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
-    }
-
-    fn utf16(&self, offset: usize) -> usize {
-        self.text[..offset].encode_utf16().count()
-    }
-
-    fn byte_offset(text: &str, units: usize) -> usize {
-        let mut count = 0;
-        for (index, ch) in text.char_indices() {
-            if count >= units {
-                return index;
-            }
-            count += ch.len_utf16();
-        }
-        text.len()
-    }
-
-    fn clamp_char_boundary(text: &str, index: usize) -> usize {
-        let mut bounded = index.min(text.len());
-        while bounded > 0 && !text.is_char_boundary(bounded) {
-            bounded -= 1;
-        }
-        bounded
-    }
-
-    fn bytes_in(text: &str, range: Range<usize>) -> Range<usize> {
-        let (start, end) = if range.start <= range.end {
-            (range.start, range.end)
-        } else {
-            (range.end, range.start)
-        };
-        Self::byte_offset(text, start)..Self::byte_offset(text, end)
-    }
-
-    fn bytes(&self, range: Range<usize>) -> Range<usize> {
-        Self::bytes_in(&self.text, range)
-    }
-
-    fn edit_range(&self, utf16: Option<Range<usize>>) -> Range<usize> {
-        utf16
-            .map(|range| self.bytes(range))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selected())
     }
 }
 
@@ -256,9 +308,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = self.bytes(range);
-        *actual = Some(self.utf16(bytes.start)..self.utf16(bytes.end));
-        Some(self.text[bytes].to_owned())
+        self.buf.text_for_range(range, actual)
     }
 
     fn selected_text_range(
@@ -267,21 +317,15 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = self.selected();
-        Some(UTF16Selection {
-            range: self.utf16(range.start)..self.utf16(range.end),
-            reversed: self.cursor < self.anchor,
-        })
+        self.buf.selected_text_range()
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked
-            .as_ref()
-            .map(|range| self.utf16(range.start)..self.utf16(range.end))
+        self.buf.marked_text_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+        self.buf.marked = None;
     }
 
     fn replace_text_in_range(
@@ -294,7 +338,7 @@ impl EntityInputHandler for TextInput {
         if self.read_only {
             return;
         }
-        self.edit(self.edit_range(range), text);
+        self.edit(self.buf.edit_range(range), text);
         cx.notify();
     }
 
@@ -309,13 +353,8 @@ impl EntityInputHandler for TextInput {
         if self.read_only {
             return;
         }
-        let marked = self.edit(self.edit_range(range), text);
-        if let Some(selection) = selected {
-            let inserted = &self.text[marked.clone()];
-            self.anchor = marked.start + Self::byte_offset(inserted, selection.start);
-            self.cursor = marked.start + Self::byte_offset(inserted, selection.end);
-        }
-        self.marked = (!marked.is_empty()).then_some(marked);
+        let marked = self.edit(self.buf.edit_range(range), text);
+        self.buf.apply_marked(marked, selected);
         cx.notify();
     }
 
@@ -327,7 +366,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if let Some((line, bounds)) = self.layout.as_ref() {
-            let range = self.bytes(range);
+            let range = self.buf.bytes(range);
             return Some(Bounds::from_corners(
                 point(bounds.left() + line.x_for_index(range.start), bounds.top()),
                 point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
@@ -348,31 +387,35 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let (line, bounds) = self.layout.as_ref()?;
-        if self.text.is_empty() {
+        if self.buf.text.is_empty() {
             return Some(0);
         }
-        let byte_index =
-            Self::clamp_char_boundary(&self.text, line.closest_index_for_x(position.x - bounds.left()));
-        Some(self.utf16(byte_index))
+        let byte_index = TextBuffer::clamp_char_boundary(
+            &self.buf.text,
+            line.closest_index_for_x(position.x - bounds.left()),
+        );
+        Some(self.buf.utf16(byte_index))
     }
 }
 
 impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let text: SharedString = if self.text.is_empty() {
+        let text: SharedString = if self.buf.text.is_empty() {
             self.placeholder.into()
         } else {
-            self.text.clone().into()
+            self.buf.text.clone().into()
         };
-        let color = rgb(if self.text.is_empty() {
+        let color = rgb(if self.buf.text.is_empty() {
             self.muted
         } else {
             self.ink
         });
-        let cursor = self.cursor;
-        let selected = self.selected();
-        let marked = (!self.text.is_empty()).then(|| self.marked.clone()).flatten();
+        let cursor = self.buf.cursor;
+        let selected = self.buf.selected();
+        let marked = (!self.buf.text.is_empty())
+            .then(|| self.buf.marked.clone())
+            .flatten();
         let focus = self.focus.clone();
         let selection_color = rgb(self.selection);
         let ink = rgb(self.ink);
@@ -387,18 +430,18 @@ impl Render for TextInput {
                 MouseButton::Left,
                 cx.listener(|input, event: &MouseDownEvent, window, cx| {
                     input.focus(window, cx);
-                    input.marked = None;
+                    input.buf.marked = None;
                     if let Some((line, bounds)) = &input.layout {
-                        input.cursor = if input.text.is_empty() {
+                        input.buf.cursor = if input.buf.text.is_empty() {
                             0
                         } else {
-                            Self::clamp_char_boundary(
-                                &input.text,
+                            TextBuffer::clamp_char_boundary(
+                                &input.buf.text,
                                 line.closest_index_for_x(event.position.x - bounds.left()),
                             )
                         };
                         if !event.modifiers.shift {
-                            input.anchor = input.cursor;
+                            input.buf.anchor = input.buf.cursor;
                         }
                     }
                     cx.notify();
@@ -516,25 +559,25 @@ pub(super) fn text_runs(
 mod tests {
     use std::ops::Range;
 
-    use super::{TextInput, key_blocked_during_ime, text_runs};
+    use super::{TextBuffer, TextInput, key_blocked_during_ime, text_runs};
 
     #[test]
     fn normalizes_inverted_and_out_of_bounds_utf16_ranges() {
         let text = "a中😀b";
-        let reversed = TextInput::bytes_in(text, Range { start: 4, end: 1 });
+        let reversed = TextBuffer::bytes_in(text, Range { start: 4, end: 1 });
         assert_eq!(&text[reversed], "中😀");
-        let past_end = TextInput::bytes_in(text, Range { start: 99, end: 2 });
+        let past_end = TextBuffer::bytes_in(text, Range { start: 99, end: 2 });
         assert_eq!(&text[past_end], "😀b");
     }
 
     #[test]
     fn clamps_indices_to_valid_utf8_boundaries() {
         let text = "中a";
-        assert_eq!(TextInput::clamp_char_boundary(text, 0), 0);
-        assert_eq!(TextInput::clamp_char_boundary(text, 1), 0);
-        assert_eq!(TextInput::clamp_char_boundary(text, 2), 0);
-        assert_eq!(TextInput::clamp_char_boundary(text, 3), 3);
-        assert_eq!(TextInput::clamp_char_boundary(text, 99), 4);
+        assert_eq!(TextBuffer::clamp_char_boundary(text, 0), 0);
+        assert_eq!(TextBuffer::clamp_char_boundary(text, 1), 0);
+        assert_eq!(TextBuffer::clamp_char_boundary(text, 2), 0);
+        assert_eq!(TextBuffer::clamp_char_boundary(text, 3), 3);
+        assert_eq!(TextBuffer::clamp_char_boundary(text, 99), 4);
     }
 
     #[test]

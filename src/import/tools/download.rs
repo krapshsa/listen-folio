@@ -104,7 +104,7 @@ pub(super) fn install(tool: Tool, mut progress: impl FnMut(ToolProgress)) -> Res
 fn fetch_yt_dlp_sha256(agent: &ureq::Agent) -> Result<String> {
     let checksums = fetch_text_with(agent, &format!("{YT_DLP_BASE_URL}/SHA2-256SUMS"))
         .context("Failed to fetch yt-dlp SHA-256 checksums")?;
-    parse_sha256_for_file(&checksums, "yt-dlp.exe")
+    mirror::parse_sha256_checksum(&checksums, "yt-dlp.exe", false)
         .context("SHA2-256SUMS is missing checksum for yt-dlp.exe")
         .map(str::to_owned)
 }
@@ -199,27 +199,24 @@ fn update_check_agent() -> ureq::Agent {
     mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12))
 }
 
-fn fetch_text_with(agent: &ureq::Agent, url: &str) -> Result<String> {
-    let response = agent.get(url).call()?;
+fn read_bounded_text(response: ureq::Response, limit: u64) -> Result<String> {
     let mut text = String::new();
-    response
-        .into_reader()
-        .take(256 * 1024)
-        .read_to_string(&mut text)?;
+    response.into_reader().take(limit).read_to_string(&mut text)?;
     Ok(text)
 }
 
+fn fetch_text_with(agent: &ureq::Agent, url: &str) -> Result<String> {
+    read_bounded_text(agent.get(url).call()?, 256 * 1024)
+}
+
 fn fetch_github_json(agent: &ureq::Agent, url: &str) -> Result<String> {
-    let response = agent
-        .get(url)
-        .set("Accept", "application/vnd.github+json")
-        .call()?;
-    let mut body = String::new();
-    response
-        .into_reader()
-        .take(512 * 1024)
-        .read_to_string(&mut body)?;
-    Ok(body)
+    read_bounded_text(
+        agent
+            .get(url)
+            .set("Accept", "application/vnd.github+json")
+            .call()?,
+        512 * 1024,
+    )
 }
 
 fn parse_remote_release_version(content: &str) -> Option<&str> {
@@ -327,33 +324,20 @@ fn parse_ffmpeg_release_version(json: &str) -> Result<String> {
         .context("Invalid FFmpeg release version format")
 }
 
-fn parse_ffmpeg_release(json: &str) -> Result<(String, String)> {
-    let release: GitHubRelease =
-        serde_json::from_str(json).context("Invalid FFmpeg release JSON")?;
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|asset| is_ffmpeg_archive_asset(&asset.name))
-        .context("Latest FFmpeg release is missing the Windows essentials 7z archive")?;
-    verify_github_asset(asset, FFMPEG_DOWNLOAD_PREFIX, "FFmpeg")
-}
-
-fn parse_quickjs_release(json: &str) -> Result<(String, String)> {
-    let release: GitHubRelease =
-        serde_json::from_str(json).context("Invalid QuickJS release JSON")?;
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|asset| asset.name == QUICKJS_ASSET_NAME)
-        .context("Latest QuickJS release is missing the Windows x64 executable")?;
-    verify_github_asset(asset, QUICKJS_DOWNLOAD_PREFIX, "QuickJS")
-}
-
-fn verify_github_asset(
-    asset: GitHubAsset,
-    download_prefix: &str,
+fn parse_github_release_asset(
+    json: &str,
     label: &str,
+    download_prefix: &str,
+    missing_message: &'static str,
+    matches_asset: impl Fn(&str) -> bool,
 ) -> Result<(String, String)> {
+    let release: GitHubRelease =
+        serde_json::from_str(json).with_context(|| format!("Invalid {label} release JSON"))?;
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|asset| matches_asset(&asset.name))
+        .context(missing_message)?;
     ensure!(
         asset.browser_download_url.starts_with(download_prefix),
         "{label} download URL is not from the expected official source"
@@ -362,26 +346,30 @@ fn verify_github_asset(
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
-        .filter(|sha| is_sha256_hex(sha))
+        .filter(|sha| mirror::is_sha256_hex(sha))
         .with_context(|| format!("Latest {label} release is missing a valid SHA-256 digest"))?
         .to_owned();
     Ok((asset.browser_download_url, digest))
 }
 
-fn parse_sha256_for_file<'a>(content: &'a str, target_name: &str) -> Option<&'a str> {
-    content.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let digest = parts.next()?;
-        let name = parts
-            .next()?
-            .trim_start_matches('*')
-            .trim_start_matches("./");
-        (is_sha256_hex(digest) && name.eq_ignore_ascii_case(target_name)).then_some(digest)
-    })
+fn parse_ffmpeg_release(json: &str) -> Result<(String, String)> {
+    parse_github_release_asset(
+        json,
+        "FFmpeg",
+        FFMPEG_DOWNLOAD_PREFIX,
+        "Latest FFmpeg release is missing the Windows essentials 7z archive",
+        is_ffmpeg_archive_asset,
+    )
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn parse_quickjs_release(json: &str) -> Result<(String, String)> {
+    parse_github_release_asset(
+        json,
+        "QuickJS",
+        QUICKJS_DOWNLOAD_PREFIX,
+        "Latest QuickJS release is missing the Windows x64 executable",
+        |name| name == QUICKJS_ASSET_NAME,
+    )
 }
 
 #[cfg(test)]
@@ -394,7 +382,7 @@ mod tests {
         let other = "b".repeat(64);
         let body = format!("{other}  yt-dlp_linux\n{sha}  yt-dlp.exe\n");
         assert_eq!(
-            parse_sha256_for_file(&body, "yt-dlp.exe"),
+            mirror::parse_sha256_checksum(&body, "yt-dlp.exe", false),
             Some(sha.as_str())
         );
     }
@@ -404,7 +392,7 @@ mod tests {
         let sha = "0123456789abcdef".repeat(4);
         let body = format!("{sha} *./yt-dlp.exe\n");
         assert_eq!(
-            parse_sha256_for_file(&body, "yt-dlp.exe"),
+            mirror::parse_sha256_checksum(&body, "yt-dlp.exe", false),
             Some(sha.as_str())
         );
     }

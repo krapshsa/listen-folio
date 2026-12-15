@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, Seek, Write},
+    io::{BufReader, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::Duration,
@@ -167,10 +167,10 @@ pub fn check_engine(flavor: EngineFlavor) -> Result<EngineCheck> {
     let dir = engine_dir(flavor)?;
     let mut any_missing = false;
     for file in flavor.files() {
-        match check_file(&dir.join(file.name), file.bytes, file.sha256)? {
-            FileCheck::Valid => {}
-            FileCheck::Missing => any_missing = true,
-            FileCheck::Invalid => return Ok(EngineCheck::Invalid),
+        match mirror::verify_file_sha256(&dir.join(file.name), file.bytes, file.sha256)? {
+            mirror::FileVerify::Valid => {}
+            mirror::FileVerify::Missing => any_missing = true,
+            mirror::FileVerify::Invalid => return Ok(EngineCheck::Invalid),
         }
     }
     if any_missing {
@@ -368,28 +368,31 @@ fn millis_clamped(ms: i64, limit: Option<Duration>) -> Duration {
 
 fn align_token_confidence(words: &[CrispWord], tokens: &[CrispToken]) -> Vec<Option<f32>> {
     let mut confidences = Vec::with_capacity(words.len());
+    let mut target = String::new();
+    let mut acc = String::new();
     let mut tok_idx = 0usize;
     for word in words {
-        let target: String = word.text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        target.clear();
+        target.extend(word.text.chars().filter(|ch| !ch.is_whitespace()));
         if target.is_empty() {
             confidences.push(None);
             continue;
         }
-        let mut acc = String::new();
+        acc.clear();
         let mut min_p: Option<f32> = None;
         let saved_idx = tok_idx;
         while tok_idx < tokens.len() && acc.len() < target.len() {
             let token = &tokens[tok_idx];
-            let piece: String = token
-                .text
-                .chars()
-                .filter(|&ch| ch != '\u{2581}' && !ch.is_whitespace())
-                .collect();
             if let Some(p) = token.p.filter(|score| score.is_finite()) {
                 let clamped = p.clamp(0.0, 1.0);
                 min_p = Some(min_p.map_or(clamped, |cur| cur.min(clamped)));
             }
-            acc.push_str(&piece);
+            acc.extend(
+                token
+                    .text
+                    .chars()
+                    .filter(|&ch| ch != '\u{2581}' && !ch.is_whitespace()),
+            );
             tok_idx += 1;
             if acc == target {
                 break;
@@ -447,29 +450,6 @@ fn build_transcript(output: CrispOutput, known_duration: Option<Duration>) -> Tr
         _ => Vec::new(),
     };
     Transcript { duration, segments }
-}
-
-enum FileCheck {
-    Missing,
-    Invalid,
-    Valid,
-}
-
-fn check_file(path: &Path, expected_len: u64, expected_sha256: &str) -> Result<FileCheck> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(FileCheck::Missing),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
-        }
-    };
-    if file.metadata()?.len() != expected_len {
-        return Ok(FileCheck::Invalid);
-    }
-    if mirror::sha256_reader(file)? != expected_sha256 {
-        return Ok(FileCheck::Invalid);
-    }
-    Ok(FileCheck::Valid)
 }
 
 fn download_and_extract_engine(

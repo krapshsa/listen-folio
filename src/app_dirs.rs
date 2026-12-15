@@ -37,6 +37,18 @@ pub(crate) fn updates_dir() -> io::Result<PathBuf> {
     Ok(data_dir()?.join("updates"))
 }
 
+pub(crate) fn read_config(name: &str) -> io::Result<Option<String>> {
+    read_config_in(&config_dir()?, name)
+}
+
+pub(crate) fn read_config_in(directory: &Path, name: &str) -> io::Result<Option<String>> {
+    match fs::read_to_string(directory.join(name)) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn write_config(name: &str, contents: &str) -> io::Result<()> {
     write_atomic(&config_dir()?.join(name), contents.as_bytes())
 }

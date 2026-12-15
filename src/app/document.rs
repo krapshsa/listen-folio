@@ -251,12 +251,21 @@ impl Document {
     }
 
     pub(super) fn plain_text(&self) -> String {
-        self.paragraphs
+        let capacity = self
+            .paragraphs
             .iter()
-            .map(|paragraph| paragraph.text.as_ref())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-            + "\n"
+            .map(|paragraph| paragraph.text.len() + 2)
+            .sum::<usize>()
+            + 1;
+        let mut out = String::with_capacity(capacity);
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            if index > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&paragraph.text);
+        }
+        out.push('\n');
+        out
     }
 
     pub(super) fn range_text(&self, span: WordSpan) -> Option<String> {

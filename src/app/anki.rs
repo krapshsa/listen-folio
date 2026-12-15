@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -289,19 +289,18 @@ impl AnkiSettings {
     }
 
     fn load_from(directory: &Path) -> io::Result<Self> {
-        match fs::read_to_string(directory.join(SETTINGS_FILE)) {
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(settings) => Ok(settings),
-                Err(error) => {
-                    log::warn!(
-                        target: "Settings",
-                        "Invalid Anki settings format, falling back to defaults: {error}"
-                    );
-                    Ok(Self::default())
-                }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
+        let Some(raw) = app_dirs::read_config_in(directory, SETTINGS_FILE)? else {
+            return Ok(Self::default());
+        };
+        match serde_json::from_str(&raw) {
+            Ok(settings) => Ok(settings),
+            Err(error) => {
+                log::warn!(
+                    target: "Settings",
+                    "Invalid Anki settings format, falling back to defaults: {error}"
+                );
+                Ok(Self::default())
+            }
         }
     }
 
@@ -575,17 +574,18 @@ impl CardCollector<'_> {
             if !source_tag.is_empty() {
                 tags.push(source_tag.clone());
             }
+            let headword = entry.matched_headword().map(str::to_owned);
+            let (senses, dictionary_source) = match entry.definition {
+                Some(def) => (def.senses, Some(def.source_label)),
+                None => (Vec::new(), None),
+            };
             out.push(ExportCard {
                 guid,
                 deck_name: deck_name.clone(),
-                word: entry.word.clone(),
-                headword: entry.matched_headword().map(str::to_owned),
-                senses: entry
-                    .definition
-                    .as_ref()
-                    .map(|def| def.senses.clone())
-                    .unwrap_or_default(),
-                dictionary_source: entry.definition.as_ref().map(|def| def.source_label),
+                word: entry.word,
+                headword,
+                senses,
+                dictionary_source,
                 sentence,
                 source_title: source.title.to_owned(),
                 timestamp: format_timestamp(word_token.start),
@@ -653,7 +653,7 @@ pub(super) fn extract_sentence(document: &Document, span: WordSpan) -> Option<Se
     }
 
     let raw_target = document.range_text(span)?;
-    let (lead, core, trail) = split_word_punctuation(&raw_target);
+    let (lead, core, trail) = super::document::split_outer_punctuation(&raw_target);
     before.push_str(lead);
     let target_core = (!core.is_empty()).then(|| core.to_owned());
     let mut after = String::from(trail);
@@ -675,20 +675,6 @@ pub(super) fn extract_sentence(document: &Document, span: WordSpan) -> Option<Se
 fn ends_sentence(token: &str) -> bool {
     let trimmed = token.trim_end_matches(['"', '\'', '”', '’', ')', ']', '」', '』']);
     trimmed.ends_with(['.', '!', '?', '。', '！', '？'])
-}
-
-fn split_word_punctuation(token: &str) -> (&str, &str, &str) {
-    let start = token
-        .find(|ch: char| ch.is_alphanumeric())
-        .unwrap_or(token.len());
-    let end = token
-        .rfind(|ch: char| ch.is_alphanumeric())
-        .map_or(start, |idx| idx + token[idx..].chars().next().map_or(0, char::len_utf8));
-    if start >= end {
-        ("", token, "")
-    } else {
-        (&token[..start], &token[start..end], &token[end..])
-    }
 }
 
 fn format_timestamp(time: Duration) -> String {
@@ -789,18 +775,14 @@ pub(super) fn render_templates(settings: &AnkiSettings) -> (String, String, Stri
             );
             (front, back)
         }
-        CardPreset::SentenceFirst => {
+        CardPreset::SentenceFirst | CardPreset::Cloze => {
+            let prompt = if matches!(settings.preset, CardPreset::Cloze) {
+                "{{SentenceCloze}}"
+            } else {
+                "{{Sentence}}"
+            };
             let front = format!(
-                "<div class=\"lf-card\"><div class=\"lf-sentence lf-sentence-main\">{{{{Sentence}}}}</div>{source_block}</div>"
-            );
-            let back = format!(
-                "<div class=\"lf-card\"><div class=\"lf-sentence lf-sentence-main\">{{{{Sentence}}}}</div><hr class=\"lf-divider\"><div class=\"lf-word lf-word-sub\">{{{{Word}}}}</div>{headword_block}{definition_block}{source_block}</div>"
-            );
-            (front, back)
-        }
-        CardPreset::Cloze => {
-            let front = format!(
-                "<div class=\"lf-card\"><div class=\"lf-sentence lf-sentence-main\">{{{{SentenceCloze}}}}</div>{source_block}</div>"
+                "<div class=\"lf-card\"><div class=\"lf-sentence lf-sentence-main\">{prompt}</div>{source_block}</div>"
             );
             let back = format!(
                 "<div class=\"lf-card\"><div class=\"lf-sentence lf-sentence-main\">{{{{Sentence}}}}</div><hr class=\"lf-divider\"><div class=\"lf-word lf-word-sub\">{{{{Word}}}}</div>{headword_block}{definition_block}{source_block}</div>"
@@ -982,6 +964,7 @@ fn build_css(settings: &AnkiSettings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use listenfolio_transcription::transcript::{Segment, Transcript, Word};
 
     fn sample_word(text: &str, space_before: bool, ms: u64) -> Word {

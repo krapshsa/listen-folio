@@ -25,7 +25,7 @@ impl Title {
     }
 }
 
-fn reserved_device_name(name: &str) -> bool {
+pub(in crate::app) fn reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default().trim_end();
     let uppercase = stem.to_ascii_uppercase();
     matches!(

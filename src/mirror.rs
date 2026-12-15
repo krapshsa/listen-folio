@@ -125,6 +125,72 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     sha256_reader(file).with_context(|| format!("Failed to read {}", path.display()))
 }
 
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn parse_sha256_checksum<'a>(
+    content: &'a str,
+    target_name: &str,
+    allow_bare_hash: bool,
+) -> Option<&'a str> {
+    let non_empty: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let single_line = non_empty.len() == 1;
+    for line in non_empty {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if !is_sha256_hex(first) {
+            continue;
+        }
+        match parts.next() {
+            Some(name) => {
+                let normalized = name.trim_start_matches('*').trim_start_matches("./");
+                if normalized.eq_ignore_ascii_case(target_name) {
+                    return Some(first);
+                }
+            }
+            None if single_line && allow_bare_hash => return Some(first),
+            None => {}
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileVerify {
+    Missing,
+    Invalid,
+    Valid,
+}
+
+pub fn verify_file_sha256(
+    path: &Path,
+    expected_len: u64,
+    expected_sha256: &str,
+) -> Result<FileVerify> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(FileVerify::Missing),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != expected_len {
+        return Ok(FileVerify::Invalid);
+    }
+    if sha256_reader(file)? != expected_sha256 {
+        return Ok(FileVerify::Invalid);
+    }
+    Ok(FileVerify::Valid)
+}
+
 #[derive(Clone, Copy)]
 enum LengthConstraint {
     Exact(u64),
@@ -266,12 +332,41 @@ impl<'a> DownloadState<'a> {
 
     fn append_stream(
         &mut self,
+        reader: impl Read,
+        on_progress: &mut impl FnMut(u64, Option<u64>),
+    ) -> std::result::Result<(), StreamError> {
+        let mut sink = StreamSink {
+            output: self.output,
+            buffer: &mut self.buffer,
+            received: &mut self.received,
+            byte_limit: self.byte_limit,
+            known_total: self.known_total,
+            hash: Some(&mut self.hash),
+            last_update: &mut self.last_update,
+        };
+        sink.copy_from(reader, on_progress)
+    }
+}
+
+struct StreamSink<'a> {
+    output: &'a mut File,
+    buffer: &'a mut [u8],
+    received: &'a mut u64,
+    byte_limit: u64,
+    known_total: Option<u64>,
+    hash: Option<&'a mut Sha256>,
+    last_update: &'a mut Instant,
+}
+
+impl StreamSink<'_> {
+    fn copy_from(
+        &mut self,
         mut reader: impl Read,
         on_progress: &mut impl FnMut(u64, Option<u64>),
     ) -> std::result::Result<(), StreamError> {
         loop {
             let count = reader
-                .read(&mut self.buffer)
+                .read(self.buffer)
                 .context("Download read interrupted")
                 .map_err(StreamError::Read)?;
             if count == 0 {
@@ -287,19 +382,19 @@ impl<'a> DownloadState<'a> {
                     "Downloaded file size exceeds expected limit"
                 ))));
             }
-            self.output
-                .write_all(&self.buffer[..count])
-                .map_err(|error| {
-                    StreamError::Fatal(anyhow!(DownloadError::disk_write(
-                        "Failed to write temporary file; check disk space",
-                        error,
-                    )))
-                })?;
-            self.received = next_received;
-            self.hash.update(&self.buffer[..count]);
+            self.output.write_all(&self.buffer[..count]).map_err(|error| {
+                StreamError::Fatal(anyhow!(DownloadError::disk_write(
+                    "Failed to write temporary file; check disk space",
+                    error,
+                )))
+            })?;
+            *self.received = next_received;
+            if let Some(hasher) = self.hash.as_deref_mut() {
+                hasher.update(&self.buffer[..count]);
+            }
             if self.last_update.elapsed() >= PROGRESS_INTERVAL {
-                on_progress(self.received, self.known_total);
-                self.last_update = Instant::now();
+                on_progress(*self.received, self.known_total);
+                *self.last_update = Instant::now();
             }
         }
     }
@@ -376,46 +471,28 @@ pub fn download_stream(
     }
     on_progress(0, total);
 
-    let mut reader = response.into_reader();
-    let mut hash = spec.expected_sha256.map(|_| Sha256::new());
+    let mut hasher = spec.expected_sha256.map(|_| Sha256::new());
     let mut downloaded = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
     let mut last_update = Instant::now();
-
-    loop {
-        let count = reader.read(&mut buffer).context("Download read interrupted")?;
-        if count == 0 {
-            break;
-        }
-        let next = downloaded.checked_add(count as u64).ok_or_else(|| {
-            anyhow!(DownloadError::integrity(
-                "Downloaded file size exceeds expected limit"
-            ))
+    let mut sink = StreamSink {
+        output,
+        buffer: &mut buffer,
+        received: &mut downloaded,
+        byte_limit: spec.byte_limit,
+        known_total: total,
+        hash: hasher.as_mut(),
+        last_update: &mut last_update,
+    };
+    sink.copy_from(response.into_reader(), on_progress)
+        .map_err(|error| match error {
+            StreamError::Read(error) | StreamError::Fatal(error) => error,
         })?;
-        ensure!(
-            next <= spec.byte_limit,
-            DownloadError::integrity("Downloaded file size exceeds expected limit")
-        );
-        output.write_all(&buffer[..count]).map_err(|error| {
-            anyhow!(DownloadError::disk_write(
-                "Failed to write temporary file; check disk space",
-                error,
-            ))
-        })?;
-        if let Some(hasher) = &mut hash {
-            hasher.update(&buffer[..count]);
-        }
-        downloaded = next;
-        if last_update.elapsed() >= PROGRESS_INTERVAL {
-            on_progress(downloaded, total);
-            last_update = Instant::now();
-        }
-    }
     ensure!(
         downloaded > 0,
         DownloadError::integrity("Downloaded file is empty")
     );
-    if let (Some(expected), Some(hasher)) = (spec.expected_sha256, hash) {
+    if let (Some(expected), Some(hasher)) = (spec.expected_sha256, hasher) {
         ensure!(
             format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected),
             DownloadError::integrity("Downloaded file SHA-256 checksum mismatch")

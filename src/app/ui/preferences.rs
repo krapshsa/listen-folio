@@ -4,7 +4,7 @@ use crate::{
     i18n::{Locale, Text},
 };
 use gpui::{prelude::*, *};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) enum RadialStyle {
@@ -55,14 +55,13 @@ impl RadialStyle {
     }
 
     fn load(directory: &Path) -> io::Result<Self> {
-        match fs::read_to_string(directory.join("radial-menu")) {
-            Ok(saved) => Ok(Self::ALL
-                .into_iter()
-                .find(|style| style.id() == saved.trim())
-                .unwrap_or_default()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        Ok(app_dirs::read_config_in(directory, "radial-menu")?
+            .and_then(|saved| {
+                Self::ALL
+                    .into_iter()
+                    .find(|style| style.id() == saved.trim())
+            })
+            .unwrap_or_default())
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {

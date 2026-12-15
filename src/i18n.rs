@@ -1,5 +1,5 @@
 use crate::app_dirs;
-use std::{collections::BTreeMap, fmt, fs, io, path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, fmt, io, path::Path, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Locale {
@@ -49,14 +49,13 @@ impl Locale {
     }
 
     fn load(directory: &Path) -> io::Result<Self> {
-        match fs::read_to_string(directory.join("locale")) {
-            Ok(saved) => Ok(Self::ALL
-                .into_iter()
-                .find(|locale| locale.tag() == saved.trim())
-                .unwrap_or_default()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        Ok(app_dirs::read_config_in(directory, "locale")?
+            .and_then(|saved| {
+                Self::ALL
+                    .into_iter()
+                    .find(|locale| locale.tag() == saved.trim())
+            })
+            .unwrap_or_default())
     }
 
     fn save_to(self, directory: &Path) -> io::Result<()> {
@@ -543,6 +542,7 @@ impl fmt::Display for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]

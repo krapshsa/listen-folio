@@ -1,11 +1,11 @@
 use super::document::{Document, next_cue_len};
-use crate::i18n::Text;
+use crate::{app_dirs, i18n::Text};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
     fs::File,
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -70,20 +70,12 @@ pub(super) fn save(
         ExportFormat::Txt => document.plain_text(),
         ExportFormat::Srt => srt(&document.transcript),
     };
-    let parent = path.parent().context("Missing destination directory")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(content.as_bytes())?;
-    temporary.as_file().sync_all()?;
     match replace {
-        Replace::Never => {
-            temporary.persist_noclobber(&path)?;
-        }
-        Replace::Confirmed => {
-            temporary.persist(&path)?;
-        }
+        Replace::Never => app_dirs::write_atomic_noclobber(&path, content.as_bytes())?,
+        Replace::Confirmed => app_dirs::write_atomic(&path, content.as_bytes())?,
         Replace::IfUnchanged(expected) => {
             ensure!(file_digest(&path)? == *expected, Text::SubtitleChanged);
-            temporary.persist(&path)?;
+            app_dirs::write_atomic(&path, content.as_bytes())?;
         }
     }
     Ok(SavedExport {
