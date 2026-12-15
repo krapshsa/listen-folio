@@ -77,7 +77,7 @@ impl Workspace {
             .flex_col()
             .gap(px(6.))
             .children(Locale::ALL.into_iter().map(|locale| self.language_option(locale, cx)))
-            .when(self.language_save_failed, |picker| {
+            .when(self.save_errors.language, |picker| {
                 picker.child(save_error_text(
                     palette,
                     self.locale.text(Text::LanguageSaveFailed),
@@ -96,7 +96,7 @@ impl Workspace {
                     .into_iter()
                     .map(|style| self.radial_style_option(style, cx)),
             )
-            .when(self.radial_style_save_failed, |picker| {
+            .when(self.save_errors.radial_style, |picker| {
                 picker.child(save_error_text(
                     palette,
                     self.locale.text(Text::RadialStyleSaveFailed),
@@ -138,7 +138,7 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_video_ocr(cx))),
             )
-            .when(self.video_ocr_save_failed, |section| {
+            .when(self.save_errors.video_ocr, |section| {
                 section.child(save_error_text(
                     palette,
                     self.locale.text(Text::VideoOcrSaveFailed),
@@ -179,8 +179,8 @@ impl Workspace {
 
     fn select_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
         if locale == self.locale {
-            if self.language_save_failed {
-                self.language_save_failed = false;
+            if self.save_errors.language {
+                self.save_errors.language = false;
                 cx.notify();
             }
             return;
@@ -190,12 +190,12 @@ impl Workspace {
                 target: "Settings",
                 "Failed to save interface language preference: {error}"
             );
-            self.language_save_failed = true;
+            self.save_errors.language = true;
             cx.notify();
             return;
         }
         self.locale = locale;
-        self.language_save_failed = false;
+        self.save_errors.language = false;
         for (input, message) in [
             (&self.url_input, Text::UrlPlaceholder),
             (&self.preview_title_input, Text::PreviewTitlePlaceholder),
@@ -215,8 +215,8 @@ impl Workspace {
 
     fn select_radial_style(&mut self, style: RadialStyle, cx: &mut Context<Self>) {
         if style == self.radial_style {
-            if self.radial_style_save_failed {
-                self.radial_style_save_failed = false;
+            if self.save_errors.radial_style {
+                self.save_errors.radial_style = false;
                 cx.notify();
             }
             return;
@@ -226,12 +226,12 @@ impl Workspace {
                 target: "Settings",
                 "Failed to save radial menu style preference: {error}"
             );
-            self.radial_style_save_failed = true;
+            self.save_errors.radial_style = true;
             cx.notify();
             return;
         }
         self.radial_style = style;
-        self.radial_style_save_failed = false;
+        self.save_errors.radial_style = false;
         cx.notify();
     }
 }

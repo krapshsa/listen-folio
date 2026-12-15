@@ -19,7 +19,7 @@ impl Workspace {
             .iter()
             .any(|state| matches!(state, Model::Invalid | Model::Error));
         let (text, tone) =
-            environment_status_with_failures(&model_status, any_model_failed, &self.import_tools);
+            environment_status_with_failures(model_status, any_model_failed, &self.import_tools);
         (self.locale.text(text).into(), tone)
     }
 

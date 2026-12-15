@@ -67,7 +67,7 @@ impl Workspace {
                     .into_iter()
                     .map(|language| self.dictionary_language_option(language, cx)),
             )
-            .when(self.dictionary_language_save_failed, |picker| {
+            .when(self.save_errors.dictionary_language, |picker| {
                 picker.child(save_error_text(
                     palette,
                     self.locale.text(Text::DictionaryLanguageSaveFailed),

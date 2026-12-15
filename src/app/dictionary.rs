@@ -1163,20 +1163,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if language == self.dictionary_language {
-            if self.dictionary_language_save_failed {
-                self.dictionary_language_save_failed = false;
+            if self.save_errors.dictionary_language {
+                self.save_errors.dictionary_language = false;
                 cx.notify();
             }
             return;
         }
         if let Err(error) = language.save() {
             log::warn!(target: "Settings", "Failed to save dictionary language preference: {error}");
-            self.dictionary_language_save_failed = true;
+            self.save_errors.dictionary_language = true;
             cx.notify();
             return;
         }
         self.dictionary_language = language;
-        self.dictionary_language_save_failed = false;
+        self.save_errors.dictionary_language = false;
 
         for pack in DictionaryPack::ALL {
             if !self.is_dictionary_pack_needed(pack) {

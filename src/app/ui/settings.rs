@@ -191,12 +191,7 @@ impl Workspace {
     fn settings_tab_tone(&self, tab: SettingsTab) -> Tone {
         match tab {
             SettingsTab::General => {
-                if self.language_save_failed
-                    || self.radial_style_save_failed
-                    || self.video_ocr_save_failed
-                    || self.auto_check_updates_save_failed
-                    || self.app_update.needs_attention()
-                {
+                if self.save_errors.has_general() || self.app_update.needs_attention() {
                     Tone::Attention
                 } else {
                     Tone::Neutral
@@ -206,7 +201,7 @@ impl Workspace {
                 if self
                     .dictionary_packs
                     .contains(&crate::app::dictionary::PackStatus::Failed)
-                    || self.dictionary_language_save_failed
+                    || self.save_errors.dictionary_language
                     || self.dictionary_pack_remove_error.is_some()
                 {
                     Tone::Attention
@@ -215,7 +210,7 @@ impl Workspace {
                 }
             }
             SettingsTab::Anki => {
-                if self.anki_settings_save_failed {
+                if self.save_errors.anki_settings {
                     Tone::Attention
                 } else {
                     Tone::Neutral

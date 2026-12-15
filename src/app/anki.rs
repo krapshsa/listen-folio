@@ -1,10 +1,11 @@
 mod apkg;
 
 use super::{
-    Document,
+    Document, Message, Workspace,
     dictionary::{self, DictionaryLanguage, DictionaryPack, PackIndex},
     document::WordSpan,
     history::Entry as HistoryEntry,
+    sanitize_filename, ui,
     vocabulary::{Card as VocabularyCard, Lookup},
 };
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
     i18n::{Locale, Text},
 };
 use anyhow::{Context, Result, ensure};
+use gpui::{Context as GpuiContext, FocusHandle, Window};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -959,6 +961,259 @@ fn build_css(settings: &AnkiSettings) -> String {
 }}
 "#
     )
+}
+
+impl Workspace {
+    pub(super) fn update_anki_settings(
+        &mut self,
+        update: impl FnOnce(&mut AnkiSettings),
+        cx: &mut GpuiContext<Self>,
+    ) {
+        let mut next = self.anki_settings.clone();
+        update(&mut next);
+        if next == self.anki_settings {
+            if self.save_errors.anki_settings {
+                self.save_errors.anki_settings = false;
+                cx.notify();
+            }
+            return;
+        }
+        if let Err(error) = next.save() {
+            log::warn!(target: "Settings", "Failed to save Anki settings: {error}");
+            self.save_errors.anki_settings = true;
+            cx.notify();
+            return;
+        }
+        self.anki_settings = next;
+        self.save_errors.anki_settings = false;
+        cx.notify();
+    }
+
+    pub(super) fn commit_anki_deck_name(&mut self, cx: &mut GpuiContext<Self>) {
+        let text = self.anki_deck_input.read(cx).text().trim().to_owned();
+        let next_name = if text.is_empty() {
+            AnkiSettings::default().deck_name
+        } else {
+            text
+        };
+        self.anki_deck_input.update(cx, |input, cx| {
+            if input.text() != next_name {
+                input.edit_text(&next_name, cx);
+            }
+        });
+        self.update_anki_settings(|settings| settings.deck_name = next_name, cx);
+    }
+
+    pub(super) fn reset_anki_settings(&mut self, cx: &mut GpuiContext<Self>) {
+        let defaults = AnkiSettings::default();
+        if let Err(error) = defaults.save() {
+            log::warn!(target: "Settings", "Failed to reset Anki settings: {error}");
+            self.save_errors.anki_settings = true;
+            cx.notify();
+            return;
+        }
+        self.anki_deck_input.update(cx, |input, cx| {
+            input.edit_text(&defaults.deck_name, cx);
+        });
+        self.anki_settings = defaults;
+        self.save_errors.anki_settings = false;
+        cx.notify();
+    }
+
+    pub(super) fn open_anki_export_modal(
+        &mut self,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut GpuiContext<Self>,
+    ) {
+        if self
+            .anki_export_modal
+            .as_ref()
+            .is_some_and(|modal| modal.exporting)
+        {
+            return;
+        }
+        self.phrase_popover = None;
+        self.ensure_dictionaries_loaded(cx);
+        let has_current = self.transcript.is_some();
+        let default_scope = if has_current && !self.vocabulary.is_empty() {
+            ui::AnkiExportScope::Current
+        } else {
+            ui::AnkiExportScope::Batch
+        };
+        let include_unsaved_current =
+            has_current && self.active_entry.is_none() && !self.vocabulary.is_empty();
+        let modal = ui::AnkiExportModal::new(
+            default_scope,
+            include_unsaved_current,
+            return_focus,
+            cx,
+        );
+        window.focus(&modal.focus, cx);
+        self.anki_export_modal = Some(modal);
+
+        self.anki_scan_request = self.anki_scan_request.wrapping_add(1);
+        let request_id = self.anki_scan_request;
+        let history = self.history.clone();
+        let active = self
+            .active_entry
+            .as_ref()
+            .map(|entry| (entry.folder.clone(), self.vocabulary.len()));
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let summaries = scan_batch_summaries(
+                    &history,
+                    active.as_ref().map(|(folder, count)| (folder.as_path(), *count)),
+                );
+                let _ = sender.try_send(Message::AnkiBatchScanned(request_id, summaries));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    pub(super) fn close_anki_export_modal(&mut self, window: &mut Window, cx: &mut GpuiContext<Self>) {
+        if self
+            .anki_export_modal
+            .as_ref()
+            .is_some_and(|modal| modal.exporting)
+        {
+            return;
+        }
+        let return_focus = self
+            .anki_export_modal
+            .take()
+            .and_then(|modal| modal.return_focus);
+        if let Some(target) = return_focus {
+            window.focus(&target, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_anki_export(&mut self, cx: &mut GpuiContext<Self>) {
+        let Some(modal) = self.anki_export_modal.as_ref() else {
+            return;
+        };
+        if modal.exporting {
+            return;
+        }
+        let scope = modal.scope;
+        let current_snapshot = self
+            .transcript
+            .as_ref()
+            .filter(|_| !self.vocabulary.is_empty())
+            .map(|document| CurrentTranscriptSnapshot {
+                folder: self.active_entry.as_ref().map(|entry| entry.folder.clone()),
+                title: self.document_title().to_owned(),
+                created_at: self
+                    .active_entry
+                    .as_ref()
+                    .map_or(Duration::ZERO, HistoryEntry::created_at),
+                document: Arc::clone(document),
+                lookups: self
+                    .vocabulary
+                    .iter()
+                    .map(|card| card.lookup.clone())
+                    .collect(),
+            });
+
+        let (export_current, history_entries, suggested_stem) = match scope {
+            ui::AnkiExportScope::Current => {
+                let history_entries = if current_snapshot.is_some() {
+                    self.active_entry.clone().into_iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (current_snapshot, history_entries, self.document_title().to_owned())
+            }
+            ui::AnkiExportScope::Batch => {
+                let entries = modal
+                    .summaries
+                    .iter()
+                    .filter(|item| modal.selected_folders.contains(&item.entry.folder))
+                    .map(|item| item.entry.clone())
+                    .collect::<Vec<_>>();
+                let current = if modal.include_unsaved_current {
+                    current_snapshot
+                } else {
+                    current_snapshot.filter(|snap| {
+                        snap.folder
+                            .as_ref()
+                            .is_some_and(|folder| modal.selected_folders.contains(folder))
+                    })
+                };
+                let stem = self.anki_settings.effective_deck_name().to_owned();
+                (current, entries, stem)
+            }
+        };
+
+        let no_cards_message = self.locale.text(Text::AnkiNoCardsSelected).to_owned();
+        if export_current.is_none() && history_entries.is_empty() {
+            if let Some(modal) = &mut self.anki_export_modal {
+                modal.error = Some(no_cards_message);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(modal) = &mut self.anki_export_modal {
+            modal.exporting = true;
+            modal.error = None;
+            modal.completed = None;
+        }
+
+        self.anki_export_request = self.anki_export_request.wrapping_add(1);
+        let export_request_id = self.anki_export_request;
+        let filename = format!("{}.apkg", sanitize_filename(&suggested_stem));
+        let directory = crate::app_dirs::downloads_dir()
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                self.active_entry
+                    .as_ref()
+                    .map(|entry| entry.folder.clone())
+                    .filter(|path| path.is_dir())
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let destination = cx.prompt_for_new_path(&directory, Some(&filename));
+        let settings = self.anki_settings.clone();
+        let language = self.dictionary_language;
+        let indices = self.dictionary_indices.clone();
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = async {
+                    let Some(mut path) = destination.await?? else {
+                        return Ok(None);
+                    };
+                    let append_extension = path.extension().is_none();
+                    if append_extension {
+                        path.set_extension("apkg");
+                    } else if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("apkg"))
+                    {
+                        anyhow::bail!(Text::AnkiExportExtension);
+                    }
+                    export_apkg(ExportRequest {
+                        path,
+                        replace_existing: !append_extension,
+                        settings,
+                        language,
+                        loaded_indices: indices,
+                        current: export_current,
+                        history_entries,
+                    })
+                    .map(Some)
+                }
+                .await;
+                let _ = sender.try_send(Message::AnkiExported(export_request_id, result));
+            })
+            .detach();
+        cx.notify();
+    }
 }
 
 #[cfg(test)]

@@ -79,7 +79,7 @@ impl Workspace {
                             ),
                     ),
             )
-            .when(self.anki_settings_save_failed, |pane| {
+            .when(self.save_errors.anki_settings, |pane| {
                 pane.child(save_error_text(
                     palette,
                     self.locale.text(Text::AnkiSettingsSaveFailed),

@@ -588,7 +588,7 @@ impl Workspace {
         context: PreviewModelContext,
         cx: &Context<Self>,
     ) -> Div {
-        let ready = self.ready_models();
+        let ready: Vec<ModelKind> = self.ready_models().collect();
         let active_model = self.effective_selected_model();
         let gpu_ready = matches!(self.gpu, GpuState::Ready);
         let recommended = self.hardware.recommended_model(gpu_ready);
@@ -628,7 +628,7 @@ impl Workspace {
                             cx,
                         ))
                     })
-                    .when(context.has_video && self.video_ocr_save_failed, |section| {
+                    .when(context.has_video && self.save_errors.video_ocr, |section| {
                         section.child(super::preferences::save_error_text(
                             palette,
                             self.locale.text(Text::VideoOcrSaveFailed),

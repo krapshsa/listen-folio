@@ -1,6 +1,5 @@
 use super::{
-    Document, HistoryDeletion, HistoryMenu, HistoryRename, HistoryTarget, Message, OpeningHistory,
-    RenameLocation, RenameState, Workspace,
+    Document, Message, Workspace,
     document::WordSpan,
     vocabulary::{self, Lookup},
 };
@@ -29,6 +28,58 @@ const TRANSCRIPT: &str = "transcript.json";
 const AUDIO: &str = "audio.mp3";
 const VOCABULARY: &str = "vocabulary.json";
 const OPEN_STATUS_DELAY: Duration = Duration::from_millis(150);
+
+pub(super) enum RenameState {
+    Editing(Option<Text>),
+    Saving,
+}
+
+pub(super) struct HistoryMenu {
+    pub(super) target: HistoryTarget,
+    pub(super) position: Point<Pixels>,
+}
+
+pub(super) struct HistoryTarget {
+    pub(super) entry: Entry,
+    pub(super) return_focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenameLocation {
+    Sidebar,
+    DocumentTitle,
+}
+
+pub(super) struct HistoryRename {
+    pub(super) target: HistoryTarget,
+    pub(super) location: RenameLocation,
+    pub(super) state: RenameState,
+}
+
+pub(super) enum HistoryDeletion<T = HistoryTarget> {
+    Confirming(Box<T>),
+    Deleting(PathBuf),
+}
+
+pub(super) struct HistoryDeleteFocus {
+    pub(super) cancel: FocusHandle,
+    pub(super) confirm: FocusHandle,
+}
+
+impl HistoryDeleteFocus {
+    pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
+        Self {
+            cancel: cx.focus_handle(),
+            confirm: cx.focus_handle(),
+        }
+    }
+}
+
+pub(super) struct OpeningHistory {
+    pub(super) request_id: u64,
+    pub(super) folder: PathBuf,
+    pub(super) show_status: bool,
+}
 
 struct OpenedHistory {
     entry: Entry,

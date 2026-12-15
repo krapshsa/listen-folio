@@ -253,13 +253,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.sidebar_status.open_tab.take().is_some() {
-            self.language_save_failed = false;
-            self.radial_style_save_failed = false;
-            self.video_ocr_save_failed = false;
-            self.auto_check_updates_save_failed = false;
-            self.dictionary_language_save_failed = false;
+            self.save_errors.clear_all();
             self.dictionary_pack_remove_error = None;
-            self.anki_settings_save_failed = false;
             let saved_deck = self.anki_settings.effective_deck_name().to_owned();
             self.anki_deck_input.update(cx, |input, cx| {
                 if input.text() != saved_deck {

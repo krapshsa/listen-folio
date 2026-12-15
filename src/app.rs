@@ -7,19 +7,28 @@ use crate::{
     model::{self, ModelKind},
     ocr, update,
 };
+use app_update::{AppUpdateState, UpdateCheckTrigger};
 use async_channel::Sender;
 use document::Document;
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Image, ImageFormat, ListAlignment, ListState, Pixels,
-    Point, RenderImage, ScrollHandle, Size, Task, Window, px, size,
+    AppContext, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point,
+    RenderImage, ScrollHandle, Task, Window, px,
 };
-use history::Entry;
+use history::{
+    Entry, HistoryDeleteFocus, HistoryDeletion, HistoryMenu, HistoryRename, OpeningHistory,
+    RenameLocation, RenameState,
+};
 use listenfolio_transcription::{
-    audio::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, Player},
+    audio::Player,
     transcript::{Transcript, TranscriptionControl},
 };
+use playback::{
+    VIDEO_FEEDBACK_DURATION, VideoPlaybackFeedback, VideoSize, load_video_size,
+    release_media_before_audio_swap, snap_playback_speed,
+};
+use preview::{LoadedPreview, LocalPreview, Mp3Preview, UrlPreview};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,10 +36,13 @@ use subtitles::{ExportFormat, SavedExport};
 use transcription::{EtaEstimator, FuzzyEta, TranscriptionRequest};
 
 mod anki;
+mod app_update;
 mod dictionary;
 mod document;
 mod history;
 mod motion;
+mod playback;
+mod preview;
 mod subtitles;
 mod text_area;
 mod text_input;
@@ -42,79 +54,28 @@ mod vocabulary;
 
 pub(crate) use ui::bind_keys;
 
-const DOCUMENT_CHROME_HEIGHT: f32 = 232.;
-const TERMINAL_PANEL_HEIGHT: f32 = 194.;
-const MIN_TRANSCRIPT_HEIGHT: f32 = 170.;
-const MIN_VIDEO_HEIGHT: f32 = 120.;
-const SMALL_VIDEO_RATIO: f32 = 0.40;
-const VIDEO_ASPECT_RATIO: f32 = 16. / 9.;
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
-const VIDEO_FEEDBACK_DURATION: Duration = Duration::from_millis(420);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
 const TERMINAL_COALESCE_INTERVAL: Duration = Duration::from_millis(80);
 const VOCABULARY_TRANSITION_DURATION: Duration = Duration::from_millis(220);
 
-#[derive(Clone, Copy)]
-struct VideoPlaybackFeedback {
-    id: u64,
-    playing: bool,
-    animated: bool,
+#[derive(Default)]
+struct SettingsSaveErrors {
+    language: bool,
+    radial_style: bool,
+    video_ocr: bool,
+    auto_check_updates: bool,
+    anki_settings: bool,
+    dictionary_language: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum VideoSize {
-    #[default]
-    Small,
-    Medium,
-    Large,
-}
-
-impl VideoSize {
-    pub(super) const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
-
-    const fn as_config(self) -> Option<&'static str> {
-        match self {
-            Self::Small => Some("small"),
-            Self::Medium => Some("medium"),
-            Self::Large => None,
-        }
+impl SettingsSaveErrors {
+    fn clear_all(&mut self) {
+        *self = Self::default();
     }
 
-    fn from_config(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "small" => Some(Self::Small),
-            // Legacy "large" meant full-pane video with subtitle overlay, now Medium.
-            "medium" | "large" => Some(Self::Medium),
-            _ => None,
-        }
-    }
-
-    pub(super) const fn is_overlay(self) -> bool {
-        matches!(self, Self::Medium | Self::Large)
-    }
-
-    const fn quality(self) -> video::Quality {
-        match self {
-            Self::Small => video::Quality::Compact,
-            Self::Medium => video::Quality::Large,
-            Self::Large => video::Quality::Fullscreen,
-        }
-    }
-
-    pub(super) const fn label(self) -> Text {
-        match self {
-            Self::Small => Text::VideoSizeSmall,
-            Self::Medium => Text::VideoSizeMedium,
-            Self::Large => Text::VideoSizeLarge,
-        }
-    }
-
-    pub(super) const fn tooltip(self) -> Text {
-        match self {
-            Self::Small => Text::VideoSizeSmallTip,
-            Self::Medium => Text::VideoSizeMediumTip,
-            Self::Large => Text::VideoSizeLargeTip,
-        }
+    fn has_general(&self) -> bool {
+        self.language || self.radial_style || self.video_ocr || self.auto_check_updates
     }
 }
 
@@ -126,62 +87,6 @@ enum Model {
     Downloading(u64),
     Ready(PathBuf),
     Error,
-}
-
-pub(super) enum AppUpdateState {
-    Idle,
-    Checking,
-    UpToDate,
-    Available(Box<update::ReleaseInfo>),
-    Downloading {
-        release: Box<update::ReleaseInfo>,
-        downloaded: u64,
-        total: Option<u64>,
-    },
-    Extracting(Box<update::ReleaseInfo>),
-    ReadyToRestart {
-        staged: update::StagedUpdate,
-        apply_failed: bool,
-    },
-    Failed {
-        failure: update::UpdateFailure,
-        release: Option<Box<update::ReleaseInfo>>,
-    },
-}
-
-impl AppUpdateState {
-    pub(super) fn is_busy(&self) -> bool {
-        matches!(
-            self,
-            Self::Checking | Self::Downloading { .. } | Self::Extracting(_)
-        )
-    }
-
-    pub(super) fn needs_attention(&self) -> bool {
-        matches!(
-            self,
-            Self::Available(_) | Self::ReadyToRestart { .. } | Self::Failed { .. }
-        )
-    }
-
-    fn take_release(&mut self) -> Option<Box<update::ReleaseInfo>> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Available(release)
-            | Self::Downloading { release, .. }
-            | Self::Extracting(release) => Some(release),
-            Self::Failed { release, .. } => release,
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UpdateCheckTrigger {
-    Automatic,
-    Manual,
 }
 
 enum Message {
@@ -381,130 +286,6 @@ impl PhrasePopover {
     }
 }
 
-enum RenameState {
-    Editing(Option<Text>),
-    Saving,
-}
-
-struct HistoryMenu {
-    target: HistoryTarget,
-    position: Point<Pixels>,
-}
-
-struct HistoryTarget {
-    entry: Entry,
-    return_focus: FocusHandle,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RenameLocation {
-    Sidebar,
-    DocumentTitle,
-}
-
-struct HistoryRename {
-    target: HistoryTarget,
-    location: RenameLocation,
-    state: RenameState,
-}
-
-enum HistoryDeletion<T = HistoryTarget> {
-    Confirming(Box<T>),
-    Deleting(PathBuf),
-}
-
-struct HistoryDeleteFocus {
-    cancel: FocusHandle,
-    confirm: FocusHandle,
-}
-
-impl HistoryDeleteFocus {
-    fn new(cx: &mut Context<Workspace>) -> Self {
-        Self {
-            cancel: cx.focus_handle(),
-            confirm: cx.focus_handle(),
-        }
-    }
-}
-
-struct OpeningHistory {
-    request_id: u64,
-    folder: PathBuf,
-    show_status: bool,
-}
-
-enum UrlPreview {
-    Loading {
-        source: import::Source,
-        control: Arc<TranscriptionControl>,
-    },
-    Ready(Box<LoadedPreview>),
-    LocalReady(LocalPreview),
-    Mp3Ready(Mp3Preview),
-}
-
-struct LocalPreview {
-    path: PathBuf,
-    format: import::Format,
-    duration: Option<Duration>,
-    default_title: String,
-}
-
-struct Mp3Preview {
-    url: url::Url,
-    name: String,
-}
-
-struct LoadedPreview {
-    preview: import::RemotePreview,
-    thumbnails: Vec<Option<Arc<Image>>>,
-    selected_item: usize,
-    use_source_subtitles: bool,
-    selected_subtitle: Option<usize>,
-    last_applied_title: String,
-}
-
-impl LoadedPreview {
-    fn from_remote(mut preview: import::RemotePreview) -> Self {
-        let thumbnails = preview
-            .items
-            .iter_mut()
-            .map(|item| item.thumbnail.take().map(thumbnail_to_gpui_image))
-            .collect();
-        let selected_item = preview.selected_index;
-        let has_subtitles = preview
-            .items
-            .get(selected_item)
-            .is_some_and(|item| !item.subtitles.is_empty());
-        let last_applied_title = preview
-            .items
-            .get(selected_item)
-            .map(|item| item.title.clone())
-            .unwrap_or_default();
-        Self {
-            preview,
-            thumbnails,
-            selected_item,
-            use_source_subtitles: has_subtitles,
-            selected_subtitle: has_subtitles.then_some(0),
-            last_applied_title,
-        }
-    }
-
-    fn current_item(&self) -> Option<&import::PreviewItem> {
-        self.preview.items.get(self.selected_item)
-    }
-}
-
-fn thumbnail_to_gpui_image(thumbnail: import::PreviewThumbnail) -> Arc<Image> {
-    let format = match thumbnail.format {
-        import::ThumbnailFormat::Jpeg => ImageFormat::Jpeg,
-        import::ThumbnailFormat::Png => ImageFormat::Png,
-        import::ThumbnailFormat::Webp => ImageFormat::Webp,
-    };
-    Arc::new(Image::from_bytes(format, thumbnail.bytes))
-}
-
 pub struct Workspace {
     focus: FocusHandle,
     hardware: Hardware,
@@ -518,15 +299,12 @@ pub struct Workspace {
     theme: theme::Theme,
     theme_motion: motion::ScalarAnimator,
     locale: Locale,
-    language_save_failed: bool,
     radial_style: ui::RadialStyle,
-    radial_style_save_failed: bool,
     video_ocr_enabled: bool,
-    video_ocr_save_failed: bool,
     app_update: AppUpdateState,
     app_update_generation: u64,
     auto_check_updates: bool,
-    auto_check_updates_save_failed: bool,
+    save_errors: SettingsSaveErrors,
     settings_button_focus: FocusHandle,
     url_input: Entity<text_input::TextInput>,
     preview_title_input: Entity<text_input::TextInput>,
@@ -554,7 +332,6 @@ pub struct Workspace {
     vocabulary_selection: Option<(usize, usize)>,
     vocabulary_toggle_focus: FocusHandle,
     anki_settings: anki::AnkiSettings,
-    anki_settings_save_failed: bool,
     anki_deck_input: Entity<text_input::TextInput>,
     anki_preview_back: bool,
     anki_preview_dark: Option<bool>,
@@ -562,7 +339,6 @@ pub struct Workspace {
     anki_scan_request: u64,
     anki_export_request: u64,
     dictionary_language: dictionary::DictionaryLanguage,
-    dictionary_language_save_failed: bool,
     dictionary_packs: [dictionary::PackStatus; dictionary::DictionaryPack::ALL.len()],
     dictionary_pack_remove_error: Option<dictionary::DictionaryPack>,
     dictionary_indices: [Option<Arc<dictionary::PackIndex>>; dictionary::DictionaryPack::ALL.len()],
@@ -870,15 +646,12 @@ impl Workspace {
             theme,
             theme_motion: motion::ScalarAnimator::new(theme.darkness(), theme::TRANSITION_DURATION),
             locale,
-            language_save_failed: false,
             radial_style,
-            radial_style_save_failed: false,
             video_ocr_enabled,
-            video_ocr_save_failed: false,
             app_update,
             app_update_generation: 0,
             auto_check_updates,
-            auto_check_updates_save_failed: false,
+            save_errors: SettingsSaveErrors::default(),
             settings_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             url_input,
             preview_title_input,
@@ -906,7 +679,6 @@ impl Workspace {
             vocabulary_selection: None,
             vocabulary_toggle_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             anki_settings,
-            anki_settings_save_failed: false,
             anki_deck_input,
             anki_preview_back: false,
             anki_preview_dark: None,
@@ -914,7 +686,6 @@ impl Workspace {
             anki_scan_request: 0,
             anki_export_request: 0,
             dictionary_language,
-            dictionary_language_save_failed: false,
             dictionary_packs: [dictionary::PackStatus::Checking;
                 dictionary::DictionaryPack::ALL.len()],
             dictionary_pack_remove_error: None,
@@ -1012,25 +783,34 @@ impl Workspace {
         }
     }
 
+    fn schedule_animator_frame(
+        animator: &mut motion::ScalarAnimator,
+        window: &mut Window,
+        cx: &Context<Self>,
+        step: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        if animator.is_frame_scheduled() {
+            return;
+        }
+        animator.mark_frame_scheduled();
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |view, cx| step(view, window, cx));
+        });
+    }
+
     fn advance_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_motion.clear_frame_scheduled();
         self.theme_motion.advance(Instant::now());
         self.sync_input_palettes(self.palette(), cx);
         cx.notify();
         if self.theme_motion.is_animating() {
-            self.schedule_theme_frame(window, cx);
+            Self::schedule_animator_frame(&mut self.theme_motion, window, cx, Self::advance_theme_transition);
         }
     }
 
     fn schedule_theme_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.theme_motion.is_frame_scheduled() {
-            return;
-        }
-        self.theme_motion.mark_frame_scheduled();
-        let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |view, cx| view.advance_theme_transition(window, cx));
-        });
+        Self::schedule_animator_frame(&mut self.theme_motion, window, cx, Self::advance_theme_transition);
     }
 
     fn toggle_vocabulary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1051,7 +831,12 @@ impl Workspace {
         self.vocabulary_motion.animate_to(target, Instant::now());
         cx.notify();
         if self.vocabulary_motion.is_animating() {
-            self.schedule_vocabulary_frame(window, cx);
+            Self::schedule_animator_frame(
+                &mut self.vocabulary_motion,
+                window,
+                cx,
+                Self::advance_vocabulary_transition,
+            );
         }
     }
 
@@ -1060,21 +845,13 @@ impl Workspace {
         self.vocabulary_motion.advance(Instant::now());
         cx.notify();
         if self.vocabulary_motion.is_animating() {
-            self.schedule_vocabulary_frame(window, cx);
+            Self::schedule_animator_frame(
+                &mut self.vocabulary_motion,
+                window,
+                cx,
+                Self::advance_vocabulary_transition,
+            );
         }
-    }
-
-    fn schedule_vocabulary_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vocabulary_motion.is_frame_scheduled() {
-            return;
-        }
-        self.vocabulary_motion.mark_frame_scheduled();
-        let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |view, cx| {
-                view.advance_vocabulary_transition(window, cx)
-            });
-        });
     }
 
     fn sync_input_palettes(&self, palette: theme::Palette, cx: &mut Context<Self>) {
@@ -1106,106 +883,6 @@ impl Workspace {
 
     fn can_import(&self) -> bool {
         self.can_switch_history() && self.opening_history.is_none()
-    }
-
-    fn can_apply_app_update(&self) -> bool {
-        self.can_import()
-            && !self.vocabulary_sync.in_flight
-            && !self
-                .models
-                .iter()
-                .any(|state| matches!(state, Model::Downloading(_)))
-            && !self.import_tools.iter().any(|status| status.is_downloading())
-            && !self
-                .dictionary_packs
-                .iter()
-                .any(|status| matches!(status, dictionary::PackStatus::Downloading(..) | dictionary::PackStatus::Indexing))
-    }
-
-    fn check_app_updates(&mut self, cx: &mut Context<Self>) {
-        if !update::supports_updates() || self.app_update.is_busy() {
-            return;
-        }
-        self.app_update_generation = self.app_update_generation.wrapping_add(1);
-        let generation = self.app_update_generation;
-        self.app_update = AppUpdateState::Checking;
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let result = update::check_for_updates();
-                let _ = sender.try_send(Message::AppUpdateChecked(
-                    generation,
-                    UpdateCheckTrigger::Manual,
-                    result,
-                ));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn download_app_update(&mut self, cx: &mut Context<Self>) {
-        if !update::supports_updates() || self.app_update.is_busy() {
-            return;
-        }
-        let Some(release) = self.app_update.take_release() else {
-            return;
-        };
-        self.app_update_generation = self.app_update_generation.wrapping_add(1);
-        let generation = self.app_update_generation;
-        let total = release.asset_size;
-        let release_for_task = release.clone();
-        self.app_update = AppUpdateState::Downloading {
-            release,
-            downloaded: 0,
-            total,
-        };
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let result = update::download_and_stage(&release_for_task, |progress| {
-                    let _ = sender.try_send(Message::AppUpdateProgress(generation, progress));
-                });
-                let _ = sender.try_send(Message::AppUpdateStaged(generation, result));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
-        if !update::supports_updates() || !self.can_apply_app_update() {
-            return;
-        }
-        let AppUpdateState::ReadyToRestart {
-            staged,
-            apply_failed,
-        } = &mut self.app_update
-        else {
-            return;
-        };
-        match update::launch_updater(staged) {
-            Ok(()) => cx.quit(),
-            Err(error) => {
-                log::error!(target: "Update", "Failed to launch updater: {:#}", error.detail);
-                *apply_failed = true;
-                cx.notify();
-            }
-        }
-    }
-
-    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
-        if !update::supports_updates() {
-            return;
-        }
-        let next = !self.auto_check_updates;
-        if let Err(error) = update::save_auto_check(next) {
-            log::warn!(target: "Update", "Failed to save auto-update preference: {error}");
-            self.auto_check_updates_save_failed = true;
-            cx.notify();
-            return;
-        }
-        self.auto_check_updates = next;
-        self.auto_check_updates_save_failed = false;
-        cx.notify();
     }
 
     fn spawn_tool_check(
@@ -1276,325 +953,6 @@ impl Workspace {
 
     fn can_edit_document(&self) -> bool {
         self.active_entry.is_some() && self.can_import() && !self.vocabulary_sync.in_flight
-    }
-
-    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_import() {
-            return;
-        }
-        self.picker_open = true;
-        let sender = self.sender.clone();
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize,
-            _ => 0,
-        };
-        let locale = self.locale;
-        cx.background_executor()
-            .spawn(async move {
-                let _ = sender.try_send(Message::Picked(import::pick_media(owner, locale)));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn accept_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if !self.shows_import_page() || !self.can_import() {
-            return;
-        }
-        let [path] = paths else {
-            self.import_error(Text::OneMediaFile, cx);
-            return;
-        };
-        let Some(format) = import::Format::from_path(path) else {
-            self.import_error(Text::UnsupportedFile, cx);
-            return;
-        };
-        self.clear_for_preview(cx);
-        let duration = matches!(format, import::Format::Mp3)
-            .then(|| listenfolio_transcription::audio::duration(path).ok().flatten())
-            .flatten();
-        let default_title = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or(self.locale.text(Text::MediaFile))
-            .to_owned();
-        self.preview_title_input
-            .update(cx, |input, cx| input.edit_text(&default_title, cx));
-        self.url_preview = Some(UrlPreview::LocalReady(LocalPreview {
-            path: path.clone(),
-            format,
-            duration,
-            default_title,
-        }));
-        cx.notify();
-    }
-
-    fn choose_context_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_import() || self.url_preview.is_none() {
-            return;
-        }
-        self.picker_open = true;
-        self.preview_context_error = None;
-        let sender = self.sender.clone();
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize,
-            _ => 0,
-        };
-        let locale = self.locale;
-        cx.background_executor()
-            .spawn(async move {
-                let _ = sender.try_send(Message::PickedContext(import::pick_text_file(
-                    owner, locale,
-                )));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn toggle_preview_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview_context_open = !self.preview_context_open;
-        if self.preview_context_open {
-            self.preview_context_input
-                .update(cx, |area, cx| area.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    fn clear_preview_context(&mut self, cx: &mut Context<Self>) {
-        self.preview_context_input
-            .update(cx, |area, cx| area.clear(cx));
-        self.preview_context_error = None;
-        cx.notify();
-    }
-
-    fn clear_for_preview(&mut self, cx: &mut Context<Self>) {
-        self.cancel_url_preview_inner();
-        self.error = None;
-        self.url_error = None;
-        self.stopped = false;
-        self.source = None;
-        self.audio = None;
-        self.preview_context_open = false;
-        self.preview_context_error = None;
-        self.pending_user_context = None;
-        self.preview_context_input
-            .update(cx, |area, cx| area.clear(cx));
-    }
-
-    fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
-        log::warn!(target: "Import", "{error}");
-        self.url_error = Some(error);
-        cx.notify();
-    }
-
-    fn accept_url(&mut self, cx: &mut Context<Self>) {
-        if !self.shows_import_page() || !self.can_import() {
-            return;
-        }
-        let source = import::Source::from_url(self.url_input.read(cx).text());
-        match source {
-            Ok(import::Source::Mp3 { url, name, .. }) => self.open_mp3_preview(url, name, cx),
-            Ok(
-                source @ (import::Source::YouTube { .. }
-                | import::Source::X { .. }
-                | import::Source::Web(_)),
-            ) => self.start_url_preview(source, cx),
-            Ok(import::Source::Local { path, .. }) => self.accept_paths(&[path], cx),
-            Err(error) => self.import_error(error, cx),
-        }
-    }
-
-    fn open_mp3_preview(&mut self, url: url::Url, name: String, cx: &mut Context<Self>) {
-        self.clear_for_preview(cx);
-        let default_title = Path::new(&name)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::trim)
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or(self.locale.text(Text::MediaFile))
-            .to_owned();
-        self.preview_title_input
-            .update(cx, |input, cx| input.edit_text(&default_title, cx));
-        self.url_preview = Some(UrlPreview::Mp3Ready(Mp3Preview { url, name }));
-        cx.notify();
-    }
-
-    fn start_url_preview(&mut self, source: import::Source, cx: &mut Context<Self>) {
-        self.clear_for_preview(cx);
-        self.preview_request = self.preview_request.wrapping_add(1);
-        let request_id = self.preview_request;
-        let control = Arc::new(TranscriptionControl::default());
-        self.url_preview = Some(UrlPreview::Loading {
-            source: source.clone(),
-            control: Arc::clone(&control),
-        });
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let result = import::probe_remote_preview(&source, &control);
-                let _ = sender.try_send(Message::PreviewLoaded(request_id, result));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn cancel_url_preview_inner(&mut self) {
-        if let Some(UrlPreview::Loading { control, .. }) = self.url_preview.take() {
-            control.cancel();
-        }
-        self.preview_request = self.preview_request.wrapping_add(1);
-    }
-
-    fn cancel_url_preview(&mut self, cx: &mut Context<Self>) {
-        self.cancel_url_preview_inner();
-        self.error = None;
-        self.video_ocr_save_failed = false;
-        self.preview_context_open = false;
-        self.preview_context_error = None;
-        self.pending_user_context = None;
-        self.preview_context_input
-            .update(cx, |area, cx| area.clear(cx));
-        cx.notify();
-    }
-
-    fn select_preview_item(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
-            return;
-        };
-        let Some(item) = loaded.preview.items.get(index) else {
-            return;
-        };
-        loaded.selected_item = index;
-        let has_subtitles = !item.subtitles.is_empty();
-        loaded.use_source_subtitles = has_subtitles;
-        loaded.selected_subtitle = has_subtitles.then_some(0);
-        let edited_manually =
-            self.preview_title_input.read(cx).text().trim() != loaded.last_applied_title.trim();
-        if !edited_manually {
-            let new_title = item.title.clone();
-            self.preview_title_input
-                .update(cx, |input, cx| input.edit_text(&new_title, cx));
-            loaded.last_applied_title = new_title;
-        }
-        cx.notify();
-    }
-
-    fn set_preview_use_subtitles(&mut self, use_subtitles: bool, cx: &mut Context<Self>) {
-        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
-            return;
-        };
-        let has_subtitles = loaded
-            .current_item()
-            .is_some_and(|item| !item.subtitles.is_empty());
-        loaded.use_source_subtitles = use_subtitles && has_subtitles;
-        if loaded.use_source_subtitles && loaded.selected_subtitle.is_none() {
-            loaded.selected_subtitle = Some(0);
-        }
-        cx.notify();
-    }
-
-    fn select_preview_subtitle(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(UrlPreview::Ready(loaded)) = &mut self.url_preview else {
-            return;
-        };
-        let valid = loaded
-            .current_item()
-            .is_some_and(|item| index < item.subtitles.len());
-        if valid {
-            loaded.use_source_subtitles = true;
-            loaded.selected_subtitle = Some(index);
-            cx.notify();
-        }
-    }
-
-    fn confirm_url_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.can_import() {
-            return;
-        }
-        let Some(model_kind) = self.effective_selected_model() else {
-            return;
-        };
-        self.selected_model = model_kind;
-        let Some(preview) = self.url_preview.take() else {
-            return;
-        };
-        let typed_title = self.preview_title_input.read(cx).text().trim().to_owned();
-        let raw_context = self.preview_context_input.read(cx).text().trim().to_owned();
-        let user_context = (!raw_context.is_empty()).then_some(raw_context);
-        match preview {
-            UrlPreview::Ready(loaded) => {
-                let Some(item) = loaded.current_item() else {
-                    cx.notify();
-                    return;
-                };
-                let title = if typed_title.is_empty() {
-                    item.title.clone()
-                } else {
-                    typed_title
-                };
-                let subtitle_lang = if loaded.use_source_subtitles {
-                    loaded
-                        .selected_subtitle
-                        .and_then(|idx| item.subtitles.get(idx))
-                        .map(|track| track.lang.clone())
-                } else {
-                    None
-                };
-                let context_for_job = subtitle_lang.is_none().then_some(user_context).flatten();
-                let options = import::RemoteOptions {
-                    title: Some(title),
-                    subtitle_lang,
-                    hints: (!item.hints.is_empty()).then(|| Box::new(item.hints.clone())),
-                };
-                let source = loaded.preview.source.with_preview_options(item, options);
-                self.accept_source(source, context_for_job, cx);
-            }
-            UrlPreview::LocalReady(local) => {
-                let title = (!typed_title.is_empty()).then_some(typed_title);
-                self.accept_source(
-                    import::Source::Local {
-                        path: local.path,
-                        title,
-                    },
-                    user_context,
-                    cx,
-                );
-            }
-            UrlPreview::Mp3Ready(mp3) => {
-                let title = (!typed_title.is_empty()).then_some(typed_title);
-                self.accept_source(
-                    import::Source::Mp3 {
-                        url: mp3.url,
-                        name: mp3.name,
-                        title,
-                    },
-                    user_context,
-                    cx,
-                );
-            }
-            UrlPreview::Loading { control, .. } => {
-                control.cancel();
-                self.preview_request = self.preview_request.wrapping_add(1);
-                cx.notify();
-            }
-        }
-    }
-
-    fn accept_source(
-        &mut self,
-        source: import::Source,
-        user_context: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        log::info!(target: "Import", "Imported {}.", source.label(Locale::English));
-        self.reset_document(cx);
-        self.pending_user_context = user_context;
-        self.source = Some(source);
-        self.start_transcription(cx);
-        cx.notify();
     }
 
     fn new_transcript(&mut self, cx: &mut Context<Self>) {
@@ -1675,57 +1033,56 @@ impl Workspace {
         }
     }
 
-    pub(in crate::app) fn aggregate_model_status(&self) -> Model {
+    pub(in crate::app) fn aggregate_model_status(&self) -> &Model {
         if let Some(downloading) = self
             .models
             .iter()
             .find(|state| matches!(state, Model::Downloading(_)))
         {
-            return downloading.clone();
+            return downloading;
         }
         if let Some(ready) = self
             .models
             .iter()
             .find(|state| matches!(state, Model::Ready(_)))
         {
-            return ready.clone();
+            return ready;
         }
         if self
             .models
             .iter()
             .any(|state| matches!(state, Model::Checking))
         {
-            return Model::Checking;
+            return &Model::Checking;
         }
         if self
             .models
             .iter()
             .any(|state| matches!(state, Model::Invalid))
         {
-            return Model::Invalid;
+            return &Model::Invalid;
         }
         if self
             .models
             .iter()
             .any(|state| matches!(state, Model::Error))
         {
-            return Model::Error;
+            return &Model::Error;
         }
-        Model::Missing
+        &Model::Missing
     }
 
-    pub(in crate::app) fn ready_models(&self) -> Vec<ModelKind> {
+    pub(in crate::app) fn ready_models(&self) -> impl Iterator<Item = ModelKind> + '_ {
         ModelKind::ALL
             .into_iter()
             .filter(|&kind| matches!(self.models[kind as usize], Model::Ready(_)))
-            .collect()
     }
 
     pub(in crate::app) fn effective_selected_model(&self) -> Option<ModelKind> {
         if matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
             return Some(self.selected_model);
         }
-        self.ready_models().into_iter().next()
+        self.ready_models().next()
     }
 
     fn select_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
@@ -1745,20 +1102,20 @@ impl Workspace {
 
     fn set_video_ocr_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.video_ocr_enabled == enabled {
-            if self.video_ocr_save_failed {
-                self.video_ocr_save_failed = false;
+            if self.save_errors.video_ocr {
+                self.save_errors.video_ocr = false;
                 cx.notify();
             }
             return;
         }
         if let Err(error) = ocr::save_enabled(enabled) {
             log::warn!(target: "OCR", "Failed to save video OCR preference: {error}");
-            self.video_ocr_save_failed = true;
+            self.save_errors.video_ocr = true;
             cx.notify();
             return;
         }
         self.video_ocr_enabled = enabled;
-        self.video_ocr_save_failed = false;
+        self.save_errors.video_ocr = false;
         cx.notify();
     }
 
@@ -1777,8 +1134,9 @@ impl Workspace {
                 self.model_check_generation[kind as usize] =
                     self.model_check_generation[kind as usize].wrapping_add(1);
                 self.models[kind as usize] = Model::Missing;
+                let fallback = self.ready_models().next();
                 if kind == self.selected_model
-                    && let Some(fallback) = self.ready_models().into_iter().next()
+                    && let Some(fallback) = fallback
                 {
                     self.selected_model = fallback;
                     if let Err(error) = model::save_preferred(fallback) {
@@ -2114,90 +1472,13 @@ impl Workspace {
                 log::error!(target: "Tools", "Failed to download {}: {error:#}", tool.label());
             }
             Message::AppUpdateChecked(generation, trigger, result) => {
-                if generation != self.app_update_generation {
-                    return;
-                }
-                match result {
-                    Ok(update::CheckOutcome::UpToDate) => {
-                        self.app_update = AppUpdateState::UpToDate;
-                        log::info!(
-                            target: "Update",
-                            "ListenFolio is up to date (v{}).",
-                            update::CURRENT_VERSION
-                        );
-                    }
-                    Ok(update::CheckOutcome::Available(release)) => {
-                        log::info!(
-                            target: "Update",
-                            "Update available: ListenFolio v{}.",
-                            release.version
-                        );
-                        self.app_update = AppUpdateState::Available(release);
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            target: "Update",
-                            "Failed to check for updates: {:#}",
-                            error.detail
-                        );
-                        if trigger == UpdateCheckTrigger::Manual {
-                            self.app_update = AppUpdateState::Failed {
-                                failure: error.kind,
-                                release: None,
-                            };
-                        } else {
-                            self.app_update = AppUpdateState::Idle;
-                        }
-                    }
-                }
+                self.handle_app_update_checked(generation, trigger, result);
             }
             Message::AppUpdateProgress(generation, progress) => {
-                if generation != self.app_update_generation {
-                    return;
-                }
-                match progress {
-                    update::UpdateProgress::Downloading { downloaded, total } => {
-                        if let AppUpdateState::Downloading {
-                            downloaded: current,
-                            total: current_total,
-                            ..
-                        } = &mut self.app_update
-                        {
-                            *current = downloaded;
-                            *current_total = total;
-                        }
-                    }
-                    update::UpdateProgress::Extracting => {
-                        if let Some(release) = self.app_update.take_release() {
-                            self.app_update = AppUpdateState::Extracting(release);
-                        }
-                    }
-                }
+                self.handle_app_update_progress(generation, progress);
             }
             Message::AppUpdateStaged(generation, result) => {
-                if generation != self.app_update_generation {
-                    return;
-                }
-                match result {
-                    Ok(staged) => {
-                        self.app_update = AppUpdateState::ReadyToRestart {
-                            staged,
-                            apply_failed: false,
-                        };
-                    }
-                    Err(error) => {
-                        log::error!(
-                            target: "Update",
-                            "Failed to download or verify update: {:#}",
-                            error.detail
-                        );
-                        let release = self.app_update.take_release();
-                        self.app_update = AppUpdateState::Failed {
-                            failure: error.kind,
-                            release,
-                        };
-                    }
-                }
+                self.handle_app_update_staged(generation, result);
             }
             Message::DictionaryPackChecked(pack, installed) => {
                 if !self.dictionary_packs[pack as usize].is_busy() {
@@ -2602,183 +1883,6 @@ impl Workspace {
         }
     }
 
-    fn play(&mut self, target: Option<Duration>, cx: &mut Context<Self>) {
-        if self.history_media_in_use() {
-            return;
-        }
-        let Some(audio) = &self.audio else {
-            return;
-        };
-        self.video_feedback = None;
-        let path = &audio.path;
-        let show_video_feedback = target.is_none() && audio.video.is_some();
-        let was_playing = self.player.as_ref().is_some_and(Player::playing);
-        let duration = self.playback_duration();
-        let target = target.or_else(|| {
-            (self.player.is_none()
-                && !self.position.is_zero()
-                && duration.is_none_or(|duration| self.position < duration))
-            .then_some(self.position)
-        });
-        let restart = target.or_else(|| {
-            self.player
-                .as_ref()
-                .is_some_and(Player::ended)
-                .then_some(Duration::ZERO)
-        });
-        self.playback_error = None;
-        let result = (|| {
-            let player = match &mut self.player {
-                Some(player) => player,
-                slot @ None => {
-                    let mut created = Player::new(path)?;
-                    created.set_speed(self.playback_speed);
-                    slot.insert(created)
-                }
-            };
-            match target {
-                Some(time) => player.seek_and_play(path, time),
-                None => player.toggle(path),
-            }
-        })();
-        if let Err(error) = result {
-            log::error!(target: "Playback", "{error:#}");
-            self.playback_error = Some(Text::PlaybackFailed);
-        } else if let Some(start) = restart {
-            self.start_video(start, cx);
-        }
-        self.refresh_playhead();
-        if show_video_feedback
-            && was_playing != self.playing
-            && self.playback_error.is_none()
-            && self.video_error.is_none()
-        {
-            self.show_video_playback_feedback(cx);
-        }
-        self.sync_activity_timer(cx);
-        cx.notify();
-    }
-
-    fn show_video_playback_feedback(&mut self, cx: &Context<Self>) {
-        self.video_feedback_id = self.video_feedback_id.wrapping_add(1);
-        let id = self.video_feedback_id;
-        self.video_feedback = Some(VideoPlaybackFeedback {
-            id,
-            playing: self.playing,
-            animated: motion::animations_enabled(),
-        });
-        let timeout = cx.background_executor().timer(VIDEO_FEEDBACK_DURATION);
-        cx.spawn(async move |this, cx| {
-            timeout.await;
-            let _ = this.update(cx, |view, cx| {
-                if view
-                    .video_feedback
-                    .is_some_and(|feedback| feedback.id == id)
-                {
-                    view.video_feedback = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn refresh_playhead(&mut self) -> bool {
-        let Some(player) = &self.player else {
-            return false;
-        };
-        let position = match self.playback_duration() {
-            Some(duration) if player.ended() => duration,
-            Some(duration) => player.position().min(duration),
-            None => player.position(),
-        };
-        let playing = player.playing();
-        let word = self
-            .transcript
-            .as_ref()
-            .and_then(|doc| doc.transcript.active_word(position));
-        let row = word.map(|(row, _)| row);
-
-        if self.follow
-            && self.editing_word.is_none()
-            && self.word_menu.is_none()
-            && self.word_gesture.is_none()
-            && self.phrase_popover.is_none()
-            && !self.list.is_scrollbar_dragging()
-            && row != self.active_word.map(|(row, _)| row)
-            && let Some(row) = row
-        {
-            self.list.scroll_to_reveal_item(row);
-        }
-        let changed =
-            position != self.position || playing != self.playing || word != self.active_word;
-        self.position = position;
-        self.playing = playing;
-        self.active_word = word;
-        changed
-    }
-
-    fn playback_duration(&self) -> Option<Duration> {
-        self.transcript
-            .as_ref()
-            .map(|doc| doc.transcript.duration)
-            .or(self.media_duration)
-    }
-
-    fn start_video(&mut self, at: Duration, cx: &mut Context<Self>) {
-        self.clear_video_frame(cx);
-        self.spawn_video_decoder(at, cx);
-    }
-
-    fn spawn_video_decoder(&mut self, at: Duration, cx: &mut Context<Self>) {
-        self.video_decoder = None;
-        self.video_error = None;
-        if let Some(path) = self.audio.as_ref().and_then(|audio| audio.video.as_deref()) {
-            match video::Decoder::start(path, at, self.video_size.quality()) {
-                Ok(decoder) => self.video_decoder = Some(decoder),
-                Err(error) => self.video_failed(&error),
-            }
-        }
-        self.sync_activity_timer(cx);
-    }
-
-    fn clear_video_frame(&mut self, cx: &mut Context<Self>) {
-        if let Some(frame) = self.video_frame.take() {
-            // Deferred so the current window is back in the app's window collection.
-            cx.defer(move |cx| cx.drop_image(frame, None));
-        }
-    }
-
-    fn refresh_video(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(decoder) = &mut self.video_decoder else {
-            return false;
-        };
-        let frame = match decoder.poll(self.position) {
-            Ok(video::PlaybackFrame::Pending(frame)) => frame,
-            Ok(video::PlaybackFrame::Finished(frame)) => {
-                self.video_decoder = None;
-                frame
-            }
-            Err(error) => {
-                self.video_failed(&error);
-                return true;
-            }
-        };
-        let Some(frame) = frame else {
-            return false;
-        };
-        self.clear_video_frame(cx);
-        self.video_frame = Some(frame);
-        true
-    }
-
-    fn video_failed(&mut self, error: &anyhow::Error) {
-        self.video_decoder = None;
-        self.video_feedback = None;
-        log::error!(target: "Playback", "{error:#}");
-        self.video_error = Some(Text::VideoFailed);
-    }
-
     fn file_name(&self) -> Option<String> {
         self.source.as_ref().map(|source| source.name(self.locale))
     }
@@ -3054,257 +2158,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn update_anki_settings(
-        &mut self,
-        update: impl FnOnce(&mut anki::AnkiSettings),
-        cx: &mut Context<Self>,
-    ) {
-        let mut next = self.anki_settings.clone();
-        update(&mut next);
-        if next == self.anki_settings {
-            if self.anki_settings_save_failed {
-                self.anki_settings_save_failed = false;
-                cx.notify();
-            }
-            return;
-        }
-        if let Err(error) = next.save() {
-            log::warn!(target: "Settings", "Failed to save Anki settings: {error}");
-            self.anki_settings_save_failed = true;
-            cx.notify();
-            return;
-        }
-        self.anki_settings = next;
-        self.anki_settings_save_failed = false;
-        cx.notify();
-    }
-
-    fn commit_anki_deck_name(&mut self, cx: &mut Context<Self>) {
-        let text = self.anki_deck_input.read(cx).text().trim().to_owned();
-        let next_name = if text.is_empty() {
-            anki::AnkiSettings::default().deck_name
-        } else {
-            text
-        };
-        self.anki_deck_input.update(cx, |input, cx| {
-            if input.text() != next_name {
-                input.edit_text(&next_name, cx);
-            }
-        });
-        self.update_anki_settings(|settings| settings.deck_name = next_name, cx);
-    }
-
-    fn reset_anki_settings(&mut self, cx: &mut Context<Self>) {
-        let defaults = anki::AnkiSettings::default();
-        if let Err(error) = defaults.save() {
-            log::warn!(target: "Settings", "Failed to reset Anki settings: {error}");
-            self.anki_settings_save_failed = true;
-            cx.notify();
-            return;
-        }
-        self.anki_deck_input.update(cx, |input, cx| {
-            input.edit_text(&defaults.deck_name, cx);
-        });
-        self.anki_settings = defaults;
-        self.anki_settings_save_failed = false;
-        cx.notify();
-    }
-
-    fn open_anki_export_modal(
-        &mut self,
-        return_focus: Option<FocusHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .anki_export_modal
-            .as_ref()
-            .is_some_and(|modal| modal.exporting)
-        {
-            return;
-        }
-        self.phrase_popover = None;
-        self.ensure_dictionaries_loaded(cx);
-        let has_current = self.transcript.is_some();
-        let default_scope = if has_current && !self.vocabulary.is_empty() {
-            ui::AnkiExportScope::Current
-        } else {
-            ui::AnkiExportScope::Batch
-        };
-        let include_unsaved_current =
-            has_current && self.active_entry.is_none() && !self.vocabulary.is_empty();
-        let modal = ui::AnkiExportModal::new(
-            default_scope,
-            include_unsaved_current,
-            return_focus,
-            cx,
-        );
-        window.focus(&modal.focus, cx);
-        self.anki_export_modal = Some(modal);
-
-        self.anki_scan_request = self.anki_scan_request.wrapping_add(1);
-        let request_id = self.anki_scan_request;
-        let history = self.history.clone();
-        let active = self
-            .active_entry
-            .as_ref()
-            .map(|entry| (entry.folder.clone(), self.vocabulary.len()));
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let summaries = anki::scan_batch_summaries(
-                    &history,
-                    active.as_ref().map(|(folder, count)| (folder.as_path(), *count)),
-                );
-                let _ = sender.try_send(Message::AnkiBatchScanned(request_id, summaries));
-            })
-            .detach();
-        cx.notify();
-    }
-
-    fn close_anki_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .anki_export_modal
-            .as_ref()
-            .is_some_and(|modal| modal.exporting)
-        {
-            return;
-        }
-        let return_focus = self
-            .anki_export_modal
-            .take()
-            .and_then(|modal| modal.return_focus);
-        if let Some(target) = return_focus {
-            window.focus(&target, cx);
-        } else {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
-    fn start_anki_export(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.anki_export_modal.as_ref() else {
-            return;
-        };
-        if modal.exporting {
-            return;
-        }
-        let scope = modal.scope;
-        let current_snapshot = self
-            .transcript
-            .as_ref()
-            .filter(|_| !self.vocabulary.is_empty())
-            .map(|document| anki::CurrentTranscriptSnapshot {
-                folder: self.active_entry.as_ref().map(|entry| entry.folder.clone()),
-                title: self.document_title().to_owned(),
-                created_at: self
-                    .active_entry
-                    .as_ref()
-                    .map_or(Duration::ZERO, Entry::created_at),
-                document: Arc::clone(document),
-                lookups: self
-                    .vocabulary
-                    .iter()
-                    .map(|card| card.lookup.clone())
-                    .collect(),
-            });
-
-        let (export_current, history_entries, suggested_stem) = match scope {
-            ui::AnkiExportScope::Current => {
-                let history_entries = if current_snapshot.is_some() {
-                    self.active_entry.clone().into_iter().collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                (current_snapshot, history_entries, self.document_title().to_owned())
-            }
-            ui::AnkiExportScope::Batch => {
-                let entries = modal
-                    .summaries
-                    .iter()
-                    .filter(|item| modal.selected_folders.contains(&item.entry.folder))
-                    .map(|item| item.entry.clone())
-                    .collect::<Vec<_>>();
-                let current = if modal.include_unsaved_current {
-                    current_snapshot
-                } else {
-                    current_snapshot.filter(|snap| {
-                        snap.folder
-                            .as_ref()
-                            .is_some_and(|folder| modal.selected_folders.contains(folder))
-                    })
-                };
-                let stem = self.anki_settings.effective_deck_name().to_owned();
-                (current, entries, stem)
-            }
-        };
-
-        let no_cards_message = self.locale.text(Text::AnkiNoCardsSelected).to_owned();
-        if export_current.is_none() && history_entries.is_empty() {
-            if let Some(modal) = &mut self.anki_export_modal {
-                modal.error = Some(no_cards_message);
-            }
-            cx.notify();
-            return;
-        }
-
-        if let Some(modal) = &mut self.anki_export_modal {
-            modal.exporting = true;
-            modal.error = None;
-            modal.completed = None;
-        }
-
-        self.anki_export_request = self.anki_export_request.wrapping_add(1);
-        let export_request_id = self.anki_export_request;
-        let filename = format!("{}.apkg", sanitize_filename(&suggested_stem));
-        let directory = crate::app_dirs::downloads_dir()
-            .filter(|path| path.is_dir())
-            .or_else(|| {
-                self.active_entry
-                    .as_ref()
-                    .map(|entry| entry.folder.clone())
-                    .filter(|path| path.is_dir())
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        let destination = cx.prompt_for_new_path(&directory, Some(&filename));
-        let settings = self.anki_settings.clone();
-        let language = self.dictionary_language;
-        let indices = self.dictionary_indices.clone();
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let result = async {
-                    let Some(mut path) = destination.await?? else {
-                        return Ok(None);
-                    };
-                    let append_extension = path.extension().is_none();
-                    if append_extension {
-                        path.set_extension("apkg");
-                    } else if !path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("apkg"))
-                    {
-                        anyhow::bail!(Text::AnkiExportExtension);
-                    }
-                    anki::export_apkg(anki::ExportRequest {
-                        path,
-                        replace_existing: !append_extension,
-                        settings,
-                        language,
-                        loaded_indices: indices,
-                        current: export_current,
-                        history_entries,
-                    })
-                    .map(Some)
-                }
-                .await;
-                let _ = sender.try_send(Message::AnkiExported(export_request_id, result));
-            })
-            .detach();
-        cx.notify();
-    }
-
     fn document_title(&self) -> &str {
         self.active_entry.as_ref().map_or_else(
             || {
@@ -3317,177 +2170,6 @@ impl Workspace {
             Entry::title,
         )
     }
-
-    fn has_video(&self) -> bool {
-        self.audio
-            .as_ref()
-            .is_some_and(|audio| audio.video.is_some())
-    }
-
-    fn is_overlay_video(&self) -> bool {
-        self.has_video() && self.video_size.is_overlay()
-    }
-
-    fn is_fullscreen_video(&self) -> bool {
-        !self.shows_import_page() && self.has_video() && self.video_size == VideoSize::Large
-    }
-
-    fn set_video_size(
-        &mut self,
-        size: VideoSize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.video_size == size {
-            return;
-        }
-        let previous = self.video_size;
-        if size == VideoSize::Large {
-            self.video_size_before_fullscreen = previous;
-            self.export_menu_open = false;
-            self.history_menu = None;
-        } else {
-            self.video_size_before_fullscreen = size;
-            persist_video_size(size);
-        }
-        self.speed_menu_open = false;
-        self.speed_slider_dragging = false;
-        self.video_size = size;
-        let returning_to_transcript = previous.is_overlay() && !size.is_overlay();
-        self.word_menu = None;
-        self.word_gesture = None;
-        self.phrase_popover = None;
-        if self.editing_word.is_some() && !self.saving_document {
-            self.cancel_word_edit(window, cx);
-        }
-        if returning_to_transcript
-            && self.follow
-            && let Some((row, _)) = self.active_word
-        {
-            self.list.scroll_to_reveal_item(row);
-        }
-        if size == VideoSize::Large {
-            if !self.video_fullscreen_window && !window.is_fullscreen() {
-                self.video_fullscreen_window = true;
-                window.toggle_fullscreen();
-            }
-        } else {
-            self.exit_window_fullscreen(window);
-        }
-        if previous == VideoSize::Large || size == VideoSize::Large {
-            window.focus(&self.focus, cx);
-        }
-        self.sync_video_quality(cx);
-        cx.notify();
-    }
-
-    fn exit_fullscreen_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.video_size == VideoSize::Large {
-            let target = match self.video_size_before_fullscreen {
-                VideoSize::Large => VideoSize::Small,
-                other => other,
-            };
-            self.set_video_size(target, window, cx);
-        } else if self.video_fullscreen_window {
-            self.exit_window_fullscreen(window);
-            cx.notify();
-        }
-    }
-
-    fn exit_window_fullscreen(&mut self, window: &Window) {
-        if self.video_fullscreen_window {
-            // GPUI's Windows toggle_fullscreen runs asynchronously on the main executor;
-            // tracking ownership avoids missing a rapid Enter+Esc transition.
-            self.video_fullscreen_window = false;
-            window.toggle_fullscreen();
-        }
-    }
-
-    fn sync_video_quality(&mut self, cx: &mut Context<Self>) {
-        if !self.has_video()
-            || self
-                .video_decoder
-                .as_ref()
-                .is_some_and(|decoder| decoder.quality() == self.video_size.quality())
-        {
-            return;
-        }
-        let at = self
-            .playback_duration()
-            .filter(|duration| !duration.is_zero())
-            .map_or(self.position, |duration| {
-                self.position
-                    .min(duration.saturating_sub(Duration::from_millis(100)))
-            });
-        self.spawn_video_decoder(at, cx);
-    }
-
-    fn set_playback_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
-        let snapped = snap_playback_speed(speed);
-        if (snapped - self.playback_speed).abs() < 1e-4 {
-            return;
-        }
-        self.playback_speed = snapped;
-        if let Some(player) = &mut self.player {
-            player.set_speed(snapped);
-        }
-        cx.notify();
-    }
-
-    fn step_playback_speed(&mut self, delta_steps: i32, cx: &mut Context<Self>) {
-        let current_steps = (self.playback_speed / PLAYBACK_SPEED_STEP).round() as i32;
-        let next = (current_steps + delta_steps) as f32 * PLAYBACK_SPEED_STEP;
-        self.set_playback_speed(next, cx);
-    }
-
-    fn close_speed_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.speed_menu_open {
-            return;
-        }
-        self.speed_menu_open = false;
-        self.speed_slider_dragging = false;
-        window.focus(&self.speed_button_focus, cx);
-        cx.notify();
-    }
-
-    fn inline_video_size(&self, content_width: f32, window: &Window) -> Size<Pixels> {
-        compute_small_video_size(
-            f32::from(window.viewport_size().height),
-            content_width,
-            self.terminal,
-        )
-    }
-}
-
-pub(super) fn snap_playback_speed(raw: f32) -> f32 {
-    if !raw.is_finite() {
-        return 1.0;
-    }
-    let clamped = raw.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
-    let steps = (clamped / PLAYBACK_SPEED_STEP).round();
-    (steps * PLAYBACK_SPEED_STEP).clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
-}
-
-fn compute_small_video_size(
-    viewport_height: f32,
-    content_width: f32,
-    terminal_open: bool,
-) -> Size<Pixels> {
-    let terminal = if terminal_open {
-        TERMINAL_PANEL_HEIGHT
-    } else {
-        0.
-    };
-    let available_height = (viewport_height - DOCUMENT_CHROME_HEIGHT - terminal).max(200.);
-    let max_with_transcript = (available_height - MIN_TRANSCRIPT_HEIGHT).max(MIN_VIDEO_HEIGHT);
-    let desired_height = available_height * SMALL_VIDEO_RATIO;
-    let aspect_max_height = (content_width / VIDEO_ASPECT_RATIO).max(MIN_VIDEO_HEIGHT);
-    let height = desired_height
-        .min(max_with_transcript)
-        .min(aspect_max_height)
-        .max(MIN_VIDEO_HEIGHT);
-    let width = (height * VIDEO_ASPECT_RATIO).min(content_width);
-    size(px(width.round()), px(height.round()))
 }
 
 #[derive(Clone, Copy)]
@@ -3539,26 +2221,6 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-fn load_video_size() -> VideoSize {
-    match crate::app_dirs::read_config("video_size") {
-        Ok(Some(raw)) => VideoSize::from_config(&raw).unwrap_or_default(),
-        Ok(None) => VideoSize::default(),
-        Err(error) => {
-            log::warn!(target: "Theme", "Failed to read video size preference: {error}");
-            VideoSize::default()
-        }
-    }
-}
-
-fn persist_video_size(size: VideoSize) {
-    let Some(value) = size.as_config() else {
-        return;
-    };
-    if let Err(error) = crate::app_dirs::write_config("video_size", value) {
-        log::warn!(target: "Theme", "Failed to save video size preference: {error}");
-    }
-}
-
 impl Drop for Workspace {
     fn drop(&mut self) {
         diagnostics::set_notifier(None);
@@ -3569,26 +2231,11 @@ impl Drop for Workspace {
     }
 }
 
-fn release_media_before_audio_swap<P, V>(
-    player: &mut Option<P>,
-    video_decoder: &mut Option<V>,
-    playing: &mut bool,
-    position: Duration,
-    audio: &mut Option<Arc<import::Audio>>,
-    archived: import::Audio,
-) -> (Option<Arc<import::Audio>>, Option<Duration>, bool) {
-    let resume_at = (*playing).then_some(position);
-    let had_video = video_decoder.is_some();
-    *player = None;
-    *video_decoder = None;
-    *playing = false;
-    let previous_audio = audio.replace(Arc::new(archived));
-    (previous_audio, resume_at, had_video)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::playback::compute_small_video_size;
     use super::*;
+    use listenfolio_transcription::audio::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED};
 
     #[test]
     fn parses_saved_video_size_presets() {

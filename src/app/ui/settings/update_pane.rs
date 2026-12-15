@@ -65,7 +65,7 @@ impl Workspace {
             )
             .child(self.update_status_panel(palette, cx))
             .child(self.auto_check_updates_row(palette, cx))
-            .when(self.auto_check_updates_save_failed, |section| {
+            .when(self.save_errors.auto_check_updates, |section| {
                 section.child(save_error_text(
                     palette,
                     self.locale.text(Text::AutoCheckUpdatesSaveFailed),
