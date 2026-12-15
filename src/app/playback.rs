@@ -41,10 +41,10 @@ impl VideoSize {
     }
 
     pub(super) fn from_config(raw: &str) -> Option<Self> {
+        const LEGACY_OVERLAY_VIDEO_SIZE: &str = "large";
         match raw.trim() {
             "small" => Some(Self::Small),
-            // Legacy "large" meant full-pane video with subtitle overlay, now Medium.
-            "medium" | "large" => Some(Self::Medium),
+            "medium" | LEGACY_OVERLAY_VIDEO_SIZE => Some(Self::Medium),
             _ => None,
         }
     }
@@ -289,8 +289,7 @@ impl Workspace {
 
     pub(super) fn clear_video_frame(&mut self, cx: &mut Context<Self>) {
         if let Some(frame) = self.video_frame.take() {
-            // Deferred so the current window is back in the app's window collection.
-            cx.defer(move |cx| cx.drop_image(frame, None));
+            cx.drop_image(frame, None);
         }
     }
 

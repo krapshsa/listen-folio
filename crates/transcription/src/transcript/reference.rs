@@ -885,7 +885,8 @@ fn align_internal_gap(
         return None;
     }
 
-    let (ref_spans, matched_count) = global_gap_dp(asr, reference);
+    let alignment = global_gap_dp(asr, reference);
+    let matched_count = alignment.matched_asr_words;
     let asr_ratio = matched_count as f32 / asr.len() as f32;
     let ref_ratio = matched_count as f32 / reference.len() as f32;
 
@@ -899,7 +900,7 @@ fn align_internal_gap(
         return None;
     }
 
-    let words = interpolate_ref_words(reference, &ref_spans, min_ms, max_ms, duration_ms);
+    let words = interpolate_ref_words(reference, &alignment.spans, min_ms, max_ms, duration_ms);
     Some((words, matched_count))
 }
 
@@ -931,9 +932,12 @@ fn build_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (Vec<i32>, Vec<Step
     (scores, trace)
 }
 
-/// Global alignment of `reference` (rows 1..=n) to `asr` (cols 1..=m).
-/// Returns `(per_ref_token_time_span, matched_asr_word_count)`.
-fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (MatchedSpans, usize) {
+struct GapAlignment {
+    spans: MatchedSpans,
+    matched_asr_words: usize,
+}
+
+fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> GapAlignment {
     let (_, trace) = build_gap_dp(asr, reference);
     backtrack_dp(asr, reference, &trace, reference.len(), asr.len())
 }
@@ -948,8 +952,8 @@ fn semi_global_dp(
     let m = asr.len();
     let width = m + 1;
     let best_i = (1..=reference.len()).max_by_key(|&i| scores[i * width + m])?;
-    let (spans, matched) = backtrack_dp(asr, reference, &trace, best_i, m);
-    Some((spans, matched, best_i))
+    let alignment = backtrack_dp(asr, reference, &trace, best_i, m);
+    Some((alignment.spans, alignment.matched_asr_words, best_i))
 }
 
 fn fill_dp_body(
@@ -1010,7 +1014,7 @@ fn backtrack_dp(
     trace: &[Step],
     end_i: usize,
     end_j: usize,
-) -> (MatchedSpans, usize) {
+) -> GapAlignment {
     let width = asr.len() + 1;
     let mut aligned = vec![None; end_i];
     let mut matched_asr = 0usize;
@@ -1049,7 +1053,10 @@ fn backtrack_dp(
             Step::SkipAsr => j = j.saturating_sub(1),
         }
     }
-    (aligned, matched_asr)
+    GapAlignment {
+        spans: aligned,
+        matched_asr_words: matched_asr,
+    }
 }
 
 fn interpolate_ref_words(
