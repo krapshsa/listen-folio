@@ -7,15 +7,14 @@ use gpui::{
 mod app;
 mod app_dirs;
 mod child_process;
+mod crispasr;
 mod diagnostics;
-mod gpu;
 mod hardware;
 mod i18n;
 mod import;
 mod mirror;
 mod model;
 mod ocr;
-mod parakeet;
 mod sync_file;
 mod update;
 

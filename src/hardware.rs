@@ -4,17 +4,19 @@ use std::{
     mem::size_of,
     num::NonZeroUsize,
     os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::{self, NonNull},
     thread,
 };
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const DISCRETE_VRAM_THRESHOLD: u64 = 512 * 1024 * 1024;
-const LARGE_V3_VRAM_BYTES: u64 = 7 * GIB;
-const TURBO_VRAM_BYTES: u64 = 3_500_000_000;
-const TURBO_CPU_RAM_BYTES: u64 = 15 * GIB;
-const TURBO_CPU_THREADS: usize = 8;
+const TRANSCRIBE2_VRAM_BYTES: u64 = 3_500_000_000;
+const TRANSCRIBE2_CPU_RAM_BYTES: u64 = 15 * GIB;
+const TRANSCRIBE2_CPU_THREADS: usize = 8;
 
 const MICROSOFT_VENDOR_ID: u32 = 0x1414;
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
@@ -57,22 +59,26 @@ impl Hardware {
         hardware
     }
 
+    pub fn vulkan_supported(&self) -> bool {
+        cfg!(target_arch = "x86_64")
+            && self.gpu.as_ref().is_some_and(|gpu| gpu.discrete)
+            && vulkan_runtime_installed()
+    }
+
     pub fn recommended_model(&self, gpu_available: bool) -> ModelKind {
-        if gpu_available && let Some(gpu) = &self.gpu {
-            if gpu.vram_bytes >= LARGE_V3_VRAM_BYTES {
-                return ModelKind::LargeV3;
-            }
-            if gpu.vram_bytes >= TURBO_VRAM_BYTES {
-                return ModelKind::LargeV3Turbo;
-            }
-            if !gpu.discrete && self.ram_bytes >= TURBO_CPU_RAM_BYTES {
-                return ModelKind::LargeV3Turbo;
-            }
+        if gpu_available
+            && let Some(gpu) = &self.gpu
+            && gpu.discrete
+            && gpu.vram_bytes >= TRANSCRIBE2_VRAM_BYTES
+        {
+            return ModelKind::Transcribe2;
         }
-        if self.ram_bytes >= TURBO_CPU_RAM_BYTES && self.cpu_threads >= TURBO_CPU_THREADS {
-            ModelKind::LargeV3Turbo
+        if self.ram_bytes >= TRANSCRIBE2_CPU_RAM_BYTES
+            && self.cpu_threads >= TRANSCRIBE2_CPU_THREADS
+        {
+            ModelKind::Transcribe2
         } else {
-            ModelKind::Small
+            ModelKind::Transcribe2Nano
         }
     }
 
@@ -102,6 +108,17 @@ impl Hardware {
 
 fn round_gib(bytes: u64) -> u64 {
     ((bytes as f64) / (GIB as f64)).round().max(1.0) as u64
+}
+
+fn vulkan_runtime_installed() -> bool {
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `buffer` is writable and its length is passed in UTF-16 code units.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    length > 0
+        && length < buffer.len()
+        && PathBuf::from(OsString::from_wide(&buffer[..length]))
+            .join("vulkan-1.dll")
+            .is_file()
 }
 
 fn detect_total_ram() -> u64 {
@@ -242,23 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recommends_large_v3_for_8gb_discrete_gpu() {
-        let hardware = Hardware {
-            ram_bytes: 16 * GIB,
-            cpu_threads: 12,
-            gpu: Some(Gpu {
-                name: "NVIDIA GeForce RTX 4060".into(),
-                vram_bytes: 7_900_000_000,
-                shared_memory_bytes: 8 * GIB,
-                discrete: true,
-            }),
-        };
-        assert_eq!(hardware.recommended_model(true), ModelKind::LargeV3);
-        assert!(!hardware.may_be_slow(ModelKind::LargeV3, true));
-    }
-
-    #[test]
-    fn recommends_turbo_for_4gb_gpu_16gb_igpu_or_multicore_cpu() {
+    fn recommends_transcribe2_for_discrete_gpu_or_capable_cpu() {
         let gpu_4gb = Hardware {
             ram_bytes: 8 * GIB,
             cpu_threads: 4,
@@ -269,12 +270,22 @@ mod tests {
                 discrete: true,
             }),
         };
-        assert_eq!(gpu_4gb.recommended_model(true), ModelKind::LargeV3Turbo);
-        assert!(gpu_4gb.may_be_slow(ModelKind::LargeV3, true));
+        assert_eq!(gpu_4gb.recommended_model(true), ModelKind::Transcribe2);
+        assert!(!gpu_4gb.may_be_slow(ModelKind::Transcribe2, true));
 
-        let igpu_16gb = Hardware {
+        let desktop_cpu = Hardware {
             ram_bytes: 16 * GIB,
-            cpu_threads: 6,
+            cpu_threads: 8,
+            gpu: None,
+        };
+        assert_eq!(desktop_cpu.recommended_model(false), ModelKind::Transcribe2);
+    }
+
+    #[test]
+    fn recommends_nano_for_low_memory_or_igpu_laptop() {
+        let laptop = Hardware {
+            ram_bytes: 8 * GIB,
+            cpu_threads: 4,
             gpu: Some(Gpu {
                 name: "Intel(R) UHD Graphics 770".into(),
                 vram_bytes: 128 * 1024 * 1024,
@@ -282,27 +293,9 @@ mod tests {
                 discrete: false,
             }),
         };
-        assert_eq!(igpu_16gb.recommended_model(true), ModelKind::LargeV3Turbo);
-        assert!(igpu_16gb.may_be_slow(ModelKind::LargeV3, true));
-
-        let desktop_cpu = Hardware {
-            ram_bytes: 16 * GIB,
-            cpu_threads: 8,
-            gpu: None,
-        };
-        assert_eq!(desktop_cpu.recommended_model(false), ModelKind::LargeV3Turbo);
-    }
-
-    #[test]
-    fn recommends_small_for_low_memory_or_few_core_cpu() {
-        let laptop = Hardware {
-            ram_bytes: 8 * GIB,
-            cpu_threads: 4,
-            gpu: None,
-        };
-        assert_eq!(laptop.recommended_model(false), ModelKind::Small);
-        assert!(laptop.may_be_slow(ModelKind::LargeV3Turbo, false));
-        assert!(laptop.may_be_slow(ModelKind::LargeV3, false));
+        assert_eq!(laptop.recommended_model(false), ModelKind::Transcribe2Nano);
+        assert!(laptop.may_be_slow(ModelKind::Transcribe2, false));
+        assert!(!laptop.may_be_slow(ModelKind::Transcribe2Nano, false));
     }
 
     #[test]

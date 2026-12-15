@@ -15,10 +15,6 @@ if ([IO.Path]::GetExtension($output) -ne '.zip') { throw 'The output path must e
 
 $target = Join-Path $repo 'target'
 $release = Join-Path $target 'release'
-$vulkanWorker = Join-Path $release 'listenfolio-vulkan.exe'
-if (!(Test-Path -LiteralPath $vulkanWorker -PathType Leaf)) {
-    throw "Missing Vulkan worker: $vulkanWorker. Run scripts/build-vulkan-worker.ps1 first."
-}
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) {
@@ -48,41 +44,27 @@ $runtime = @($runtimeNames | ForEach-Object {
     Get-Item -LiteralPath (Join-Path $runtimeDirectory.FullName $_)
 })
 
-$buildEnv = [ordered]@{
-    'GGML_NATIVE' = 'OFF'
-    'GGML_AVX2'   = 'ON'
+$cargoArgs = @(
+    'build',
+    '--manifest-path', (Join-Path $repo 'Cargo.toml'),
+    '--release',
+    '--locked',
+    '-p', 'listenfolio',
+    '--target', 'x86_64-pc-windows-msvc',
+    '--target-dir', $target
+)
+if ($OfficialRelease) {
+    $cargoArgs += @('--features', 'official-release')
 }
-$previousEnv = @{}
-foreach ($name in $buildEnv.Keys) {
-    $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-    [Environment]::SetEnvironmentVariable($name, $buildEnv[$name], 'Process')
-}
-try {
-    $cargoArgs = @(
-        'build',
-        '--manifest-path', (Join-Path $repo 'Cargo.toml'),
-        '--release',
-        '--locked',
-        '-p', 'listenfolio',
-        '--target', 'x86_64-pc-windows-msvc',
-        '--target-dir', $target
-    )
-    if ($OfficialRelease) {
-        $cargoArgs += @('--features', 'official-release')
-    }
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-} finally {
-    foreach ($name in $previousEnv.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $previousEnv[$name], 'Process')
-    }
-}
+& cargo @cargoArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $builtExecutable = Join-Path $target 'x86_64-pc-windows-msvc\release\listenfolio.exe'
 $executable = Join-Path $release 'listenfolio.exe'
+[void][IO.Directory]::CreateDirectory($release)
 Copy-Item -LiteralPath $builtExecutable -Destination $executable -Force
 Copy-Item -LiteralPath $runtime.FullName -Destination $release -Force
-$files = @($executable, $vulkanWorker) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
+$files = @($executable) + @($runtimeNames | ForEach-Object { Join-Path $release $_ })
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
 Compress-Archive -LiteralPath $files -DestinationPath $output
 Get-FileHash -LiteralPath $output -Algorithm SHA256

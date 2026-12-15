@@ -43,9 +43,8 @@ const RELEASE_PAGE_PREFIX: &str = "https://github.com/krapshsa/listen-folio/rele
 const DOWNLOAD_URL_PREFIX: &str = "https://github.com/krapshsa/listen-folio/releases/download/";
 const WINDOWS_ASSET_NAME: &str = "listenfolio-windows-x64.zip";
 const CHECKSUM_ASSET_NAMES: [&str; 2] = ["listenfolio-windows-x64.zip.sha256", "SHA256SUMS"];
-const PACKAGE_FILES: [&str; 5] = [
+const PACKAGE_FILES: [&str; 4] = [
     "listenfolio.exe",
-    "listenfolio-vulkan.exe",
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
@@ -1316,11 +1315,10 @@ mod tests {
     }
 
     #[test]
-    fn extract_verified_package_accepts_exact_five_mz_binaries() {
+    fn extract_verified_package_accepts_exact_four_mz_binaries() {
         let payload = b"MZ-listenfolio-test-binary";
         let zip = build_zip(&[
             ("listenfolio.exe", payload),
-            ("listenfolio-vulkan.exe", payload),
             ("msvcp140.dll", payload),
             ("vcruntime140.dll", payload),
             ("vcruntime140_1.dll", payload),
@@ -1337,7 +1335,6 @@ mod tests {
         let payload = b"MZ-ok";
         let bad_header = build_zip(&[
             ("listenfolio.exe", b"NOT-MZ"),
-            ("listenfolio-vulkan.exe", payload),
             ("msvcp140.dll", payload),
             ("vcruntime140.dll", payload),
             ("vcruntime140_1.dll", payload),
@@ -1350,7 +1347,6 @@ mod tests {
 
         let traversal = build_zip(&[
             ("../listenfolio.exe", payload),
-            ("listenfolio-vulkan.exe", payload),
             ("msvcp140.dll", payload),
             ("vcruntime140.dll", payload),
             ("vcruntime140_1.dll", payload),
@@ -1477,7 +1473,6 @@ mod tests {
 
         let zip = build_zip(&[
             ("listenfolio.exe", b"MZ-app"),
-            ("listenfolio-vulkan.exe", b"MZ-vk"),
             ("msvcp140.dll", b"MZ-cpp"),
             ("vcruntime140.dll", b"MZ-vc"),
             ("vcruntime140_1.dll", b"MZ-vc1"),

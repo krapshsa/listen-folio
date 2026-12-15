@@ -19,7 +19,7 @@ Rust と GPUI で作られた Windows デスクトップ向け学習ツールで
 ## 機能
 
 - **インポート**：ローカルの MP3 / MP4 / M4A、MP3 直リンク URL、YouTube / X 動画（原語字幕のアライメント対応）
-- **オフライン文字起こし**：Whisper（`small` / `large-v3-turbo` / `large-v3`）内蔵、Vulkan GPU アクセラレーション対応（NVIDIA・AMD・Intel）および CPU 自動フォールバック
+- **オフライン文字起こし**：Cohere Transcribe 2.0（`Nano` / `2B`）で 14 言語と 10 ms 単語タイムスタンプに対応。専用 GPU での Vulkan 高速化および CPU 自動フォールバックをサポート
 - **閲覧・復習**：音声／動画の同期再生、単語クリックでのシーク、ラジアルメニュー（辞書検索・単語カード作成・編集・コピー）
 - **オフライン辞書**：Open English WordNet、ECDICT（繁体字／簡体字）、EJDict-hand をオンデマンドでダウンロード
 - **エクスポート**：TXT、SRT 字幕、単体または一括の Anki `.apkg`
@@ -29,44 +29,38 @@ Rust と GPUI で作られた Windows デスクトップ向け学習ツールで
 
 GitHub Releases から `listenfolio-windows-x64.zip` をダウンロードし、書き込み可能なフォルダに展開して `listenfolio.exe` を起動します。
 
-Whisper モデル、FFmpeg / yt-dlp / QuickJS、オフライン辞書はすべてアプリ内の「設定」から必要に応じてダウンロードできます。Vulkan GPU 高速化はシステムのグラフィックドライバーをそのまま利用するため、追加の GPU ランタイムのダウンロードは不要です。
+Transcribe 2.0 モデル、FFmpeg / yt-dlp / QuickJS、オフライン辞書はすべてアプリ内の「設定」から必要に応じてダウンロードできます。専用 GPU では Vulkan 高速化をそのまま利用し、必要に応じて CPU へ自動フォールバックします。
 
 データはすべて実行ファイルと同じフォルダ配下に保存されるポータブル構成です（バックアップや移行はフォルダごとコピーするだけ）：
 
 ```text
 ListenFolio/
 ├── listenfolio.exe
-├── listenfolio-vulkan.exe   # Vulkan GPU ワーカー
 └── data/
     ├── config/              # 設定ファイル
     ├── dictionaries/        # オフライン辞書
     ├── logs/                # 診断ログ
-    ├── models/              # Whisper モデル
+    ├── models/              # Transcribe 2.0 ランタイムとモデル
     ├── tools/               # FFmpeg、yt-dlp、QuickJS
     └── transcripts/         # 文字起こし履歴とメディアアーカイブ
 ```
 
 ## ソースからのビルド
 
-Windows 10/11 の詳細な環境構築手順（Rust MSVC、Visual Studio C++ Build Tools、Windows SDK、CMake、LLVM、任意の Vulkan SDK）は [BUILDING.md](BUILDING.md) を参照してください。先に前提条件チェックスクリプトを実行できます：
+Windows 10/11 の詳細な環境構築手順（Rust MSVC、Visual Studio C++ Build Tools、Windows SDK）は [BUILDING.md](BUILDING.md) を参照してください。先に前提条件チェックスクリプトを実行できます：
 
 ```powershell
-# ビルド前提条件を確認（CPU のみの場合は -Mode Cpu を指定）
+# ビルド前提条件を確認
 powershell -ExecutionPolicy Bypass -File .\scripts\check-windows-prereqs.ps1
 
-# メインアプリをビルドして実行（CPU）
+# メインアプリをビルドして実行
 cargo run --release --locked
-```
 
-Vulkan ワーカーのビルド（Windows Vulkan SDK と `VULKAN_SDK` の設定が必要）およびリリース ZIP の作成：
-
-```powershell
-.\scripts\build-vulkan-worker.ps1     # target\release\listenfolio-vulkan.exe を出力
-.\scripts\build-debug.ps1             # Vulkan ワーカー同梱の Debug ビルドを作成
+# リリース ZIP を作成
 .\scripts\build-windows-package.ps1   # target\release\listenfolio-windows-x64.zip を作成
 ```
 
-ワークスペースはデスクトップアプリ（`listenfolio`）、共通の文字起こし・ワーカープロトコル（`crates/transcription`）、Vulkan ワーカー（`crates/vulkan-worker`）で構成されています。
+ワークスペースはデスクトップアプリ（`listenfolio`）と共通の文字起こし・再生モジュール（`crates/transcription`）で構成されています。
 
 ## ライセンス
 

@@ -10,7 +10,7 @@ ListenFolio stores all configuration, logs, models, tools, dictionaries, and tra
 
 ## How to get to it (user POV)
 
-- Extract or copy `listenfolio.exe` (and `listenfolio-vulkan.exe`) to any writable folder and launch it.
+- Extract or copy `listenfolio.exe` to any writable folder and launch it.
 - Click `Diagnostic log` in the sidebar footer to inspect live session logs, or open `data/logs/listenfolio-*.log`.
 
 ## Driving it with control-listenfolio.ps1

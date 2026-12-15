@@ -427,7 +427,7 @@ impl Workspace {
 
     fn acceleration_settings_pane(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
-        let gpu_active = matches!(self.gpu, GpuState::Ready(_));
+        let gpu_active = matches!(self.gpu, GpuState::Ready);
         let gpu_name = self.gpu_display_name();
         let subtitle = match gpu_name {
             Some(name) if gpu_active => self.locale.with_value(Text::GpuAccelerationReadyHint, name),

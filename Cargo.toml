@@ -7,12 +7,9 @@ repository = "https://github.com/krapshsa/listen-folio"
 default-run = "listenfolio"
 
 [workspace]
-members = ["crates/transcription", "crates/vulkan-worker"]
+members = ["crates/transcription"]
 default-members = [".", "crates/transcription"]
 resolver = "3"
-
-[workspace.dependencies]
-whisper-rs = { version = "=0.16.0", features = ["log_backend"] }
 
 [features]
 default = []
@@ -22,7 +19,6 @@ official-release = []
 anyhow = "1"
 async-channel = "2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
-flate2 = "1"
 futures-lite = "2"
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { version = "=0.3.0", default-features = false }
@@ -62,6 +58,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
 ] }
+
+[dev-dependencies]
+flate2 = "1"
 
 [build-dependencies]
 embed-resource = "=3.0.12"

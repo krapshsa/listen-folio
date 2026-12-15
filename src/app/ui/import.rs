@@ -1,12 +1,12 @@
 use super::{
     DownloadProgress, button, download_progress, error_banner, format_mb, format_mb_pair,
     outline_button,
-    sidebar::{SettingsTab, Tone, status::labeled_progress_row},
+    sidebar::{SettingsTab, Tone},
     timestamp,
 };
 use crate::{
     app::{
-        GpuFailure, GpuState, LoadedPreview, LocalPreview, Model, Mp3Preview, Transcription,
+        GpuState, LoadedPreview, LocalPreview, Model, Mp3Preview, Transcription,
         TranscriptionPhase, UrlPreview, Workspace, theme::Palette, transcription::FuzzyEta,
     },
     i18n::{Locale, Text},
@@ -28,7 +28,7 @@ impl Workspace {
         let needs_model = !matches!(aggregate_model, Model::Ready(_) | Model::Checking);
         let recommended = self
             .hardware
-            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
+            .recommended_model(matches!(self.gpu, GpuState::Ready));
 
         div().flex_1().min_h_0().child(
             div()
@@ -62,7 +62,7 @@ impl Workspace {
                             self.transcribing.is_none() && self.url_preview.is_none(),
                             |page| {
                                 page.when_some(
-                                    self.gpu_acceleration_notice(NoticeSurface::Page, cx),
+                                    self.gpu_acceleration_notice(cx),
                                     |page, notice| page.child(div().mt_4().child(notice)),
                                 )
                             },
@@ -194,7 +194,6 @@ impl Workspace {
             .child(self.preview_model_section(
                 palette,
                 PreviewModelContext {
-                    detected_language: item.detected_language.as_deref(),
                     has_video: true,
                     using_source_subtitles,
                 },
@@ -203,7 +202,7 @@ impl Workspace {
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_subtitle_section(palette, loaded, item, cx))
             .when_some(
-                self.gpu_acceleration_notice(NoticeSurface::Card, cx),
+                self.gpu_acceleration_notice(cx),
                 |card, notice| card.child(notice),
             )
             .child(self.preview_actions(palette, Text::ChangeUrl, cx))
@@ -348,14 +347,13 @@ impl Workspace {
             .child(self.preview_model_section(
                 palette,
                 PreviewModelContext {
-                    detected_language: None,
                     has_video: card.has_video,
                     using_source_subtitles: false,
                 },
                 cx,
             ))
             .when_some(
-                self.gpu_acceleration_notice(NoticeSurface::Card, cx),
+                self.gpu_acceleration_notice(cx),
                 |card, notice| card.child(notice),
             )
             .child(self.preview_actions(palette, card.cancel_label, cx))
@@ -364,20 +362,15 @@ impl Workspace {
     fn preview_model_section(
         &self,
         palette: Palette,
-        context: PreviewModelContext<'_>,
+        context: PreviewModelContext,
         cx: &Context<Self>,
     ) -> Div {
         let ready = self.ready_models();
         let active_model = self.effective_selected_model();
-        let recommended = self
-            .hardware
-            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
-        let gpu_ready = matches!(self.gpu, GpuState::Ready(_));
+        let gpu_ready = matches!(self.gpu, GpuState::Ready);
+        let recommended = self.hardware.recommended_model(gpu_ready);
         let slow_warning = active_model
             .is_some_and(|kind| self.hardware.may_be_slow(kind, gpu_ready));
-        let non_english = context
-            .detected_language
-            .is_some_and(|lang| !is_english_language_tag(lang));
 
         div()
             .flex()
@@ -405,16 +398,6 @@ impl Workspace {
                                 .child(self.locale.text(Text::ModelSlowWarning)),
                         )
                     })
-                    .when(
-                        active_model.is_some_and(ModelKind::is_whisper),
-                        |section| {
-                            section.child(self.preview_parakeet_audit_row(
-                                palette,
-                                non_english,
-                                cx,
-                            ))
-                        },
-                    )
                     .when(context.has_video, |section| {
                         section.child(self.preview_video_ocr_row(
                             palette,
@@ -520,97 +503,6 @@ impl Workspace {
                     }))
                     .child(kind.label())
             }))
-    }
-
-    fn preview_parakeet_audit_row(
-        &self,
-        palette: Palette,
-        non_english: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        if !self.parakeet_ready() {
-            return div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap_2()
-                .pt_0p5()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.muted))
-                        .whitespace_normal()
-                        .child(self.locale.text(Text::ParakeetAuditInstallHint)),
-                )
-                .child(
-                    outline_button(
-                        palette,
-                        "preview-install-parakeet",
-                        self.locale.text(Text::InstallParakeet),
-                    )
-                    .h(px(26.))
-                    .px_2p5()
-                    .text_size(px(11.5))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_settings(SettingsTab::Environment, None, window, cx);
-                    })),
-                )
-                .into_any_element();
-        }
-
-        let checked = self.parakeet_audit && !non_english;
-        let next_enabled = !self.parakeet_audit;
-        let hint = if non_english {
-            self.locale.text(Text::ParakeetAuditEnglishOnly)
-        } else {
-            self.locale.text(Text::ParakeetAuditHint)
-        };
-        div()
-            .id("preview-parakeet-audit-toggle")
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(palette.line))
-            .bg(rgb(palette.surface))
-            .flex()
-            .items_start()
-            .gap_2()
-            .cursor_default()
-            .when(!non_english, |row| {
-                row.tab_index(0)
-                    .focus(move |style| style.border_color(rgb(palette.ink)))
-                    .hover(move |style| style.bg(rgb(palette.hover)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.set_parakeet_audit(next_enabled, cx);
-                    }))
-            })
-            .when(non_english, |row| row.opacity(0.55))
-            .child(preview_checkbox(palette, checked))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.ink))
-                            .child(self.locale.text(Text::ParakeetAuditLabel)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(palette.muted))
-                            .whitespace_normal()
-                            .child(hint),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn preview_video_ocr_row(
@@ -902,10 +794,10 @@ impl Workspace {
                 preview_option_row(
                     palette,
                     PreviewOption {
-                        id: "preview-mode-whisper-only",
+                        id: "preview-mode-speech-only",
                         selected: !loaded.use_source_subtitles,
-                        title: self.locale.text(Text::PreviewUseWhisperOnly),
-                        hint: self.locale.text(Text::PreviewUseWhisperOnlyHint),
+                        title: self.locale.text(Text::PreviewUseSpeechModelOnly),
+                        hint: self.locale.text(Text::PreviewUseSpeechModelOnlyHint),
                         badge: None,
                     },
                 )
@@ -989,9 +881,6 @@ impl Workspace {
             );
             (title, Some((bar, detail)))
         };
-        let show_audit_follows_note = !stopping
-            && matches!(job.phase, TranscriptionPhase::Recognizing)
-            && job.parakeet_audit_pending;
         div()
             .w_full()
             .flex()
@@ -1024,15 +913,6 @@ impl Workspace {
                         .text_color(rgb(palette.muted))
                         .child(detail),
                 )
-                .when(show_audit_follows_note, |zone| {
-                    zone.child(
-                        div()
-                            .mt_0p5()
-                            .text_size(px(11.5))
-                            .text_color(rgb(palette.muted))
-                            .child(self.locale.text(Text::ParakeetAuditFollowsNote)),
-                    )
-                })
             })
             .when(!stopping, |zone| {
                 zone.when_some(
@@ -1059,9 +939,7 @@ impl Workspace {
     fn transcription_processor_badge(&self, job: &Transcription, palette: Palette) -> Option<Div> {
         if !matches!(
             job.phase,
-            TranscriptionPhase::LoadingModel
-                | TranscriptionPhase::Recognizing
-                | TranscriptionPhase::AuditingWithParakeet
+            TranscriptionPhase::LoadingModel | TranscriptionPhase::Recognizing
         ) {
             return None;
         }
@@ -1095,52 +973,17 @@ impl Workspace {
         )
     }
 
-    fn gpu_acceleration_notice(&self, surface: NoticeSurface, cx: &Context<Self>) -> Option<Div> {
-        let notice = resolve_gpu_notice(&self.gpu, self.source.is_some())?;
-        let palette = self.palette();
-        match notice {
-            GpuNotice::Checking => Some(self.gpu_checking_notice(surface, palette)),
-            GpuNotice::Attention(kind) => Some(self.gpu_attention_notice(kind, palette, cx)),
+    fn gpu_acceleration_notice(&self, cx: &Context<Self>) -> Option<Div> {
+        if !matches!(self.gpu, GpuState::Failed) {
+            return None;
         }
+        let palette = self.palette();
+        Some(self.gpu_attention_notice(palette, cx))
     }
 
-    fn gpu_checking_notice(&self, surface: NoticeSurface, palette: Palette) -> Div {
-        let background = match surface {
-            NoticeSurface::Page => palette.panel,
-            NoticeSurface::Card => palette.surface,
-        };
-        div()
-            .px_4()
-            .pt_3()
-            .pb_1()
-            .rounded_lg()
-            .bg(rgb(background))
-            .border_1()
-            .border_color(rgb(palette.line))
-            .child(labeled_progress_row(
-                palette,
-                self.locale.text(Text::GpuNoticeCheckingTitle),
-                self.locale.text(Text::Checking).into(),
-                DownloadProgress::Indeterminate,
-            ))
-    }
-
-    fn gpu_attention_notice(
-        &self,
-        kind: GpuAttentionNotice,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let (title, detail) = match kind {
-            GpuAttentionNotice::SetupFailed => (
-                self.locale.text(Text::GpuNoticeSetupFailedTitle),
-                self.locale.text(Text::CpuAfterSetupFailed),
-            ),
-            GpuAttentionNotice::RunFailed => (
-                self.locale.text(Text::GpuNoticeRunFailedTitle),
-                self.locale.text(Text::CpuAfterRunFailed),
-            ),
-        };
+    fn gpu_attention_notice(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let title = self.locale.text(Text::GpuNoticeRunFailedTitle);
+        let detail = self.locale.text(Text::CpuAfterRunFailed);
         div()
             .px_4()
             .py_3()
@@ -1213,9 +1056,6 @@ impl Workspace {
             Some(name) if self.error.is_some() => {
                 (name, self.locale.text(Text::RetryOrChangeSource))
             }
-            Some(name) if matches!(self.gpu, GpuState::Checking) => {
-                (name, self.locale.text(Text::WaitingForAcceleration))
-            }
             Some(name) => (name, self.locale.text(Text::WaitingForModel)),
             None => (
                 self.locale.text(Text::DropMedia),
@@ -1287,11 +1127,7 @@ impl Workspace {
                         && (self.error.is_some() || self.stopped)
                         && (self.audio.is_none() || self.effective_selected_model().is_some()),
                     |row| {
-                        let retry_enabled = can_retry_transcription(
-                            self.can_import(),
-                            self.audio.is_some(),
-                            &self.gpu,
-                        );
+                        let retry_enabled = self.can_import();
                         row.child(
                             button(
                                 palette,
@@ -1375,8 +1211,7 @@ struct SimplePreviewCard {
 }
 
 #[derive(Clone, Copy)]
-struct PreviewModelContext<'a> {
-    detected_language: Option<&'a str>,
+struct PreviewModelContext {
     has_video: bool,
     using_source_subtitles: bool,
 }
@@ -1620,6 +1455,11 @@ fn transcription_stage_display(
             DownloadProgress::Indeterminate,
             locale.text(Text::LoadingModelDetail).into(),
         ),
+        TranscriptionPhase::Recognizing if progress == 0 => (
+            locale.text(Text::Transcribing),
+            DownloadProgress::Indeterminate,
+            locale.text(Text::LoadingModelDetail).into(),
+        ),
         TranscriptionPhase::Recognizing => {
             let detail = match eta {
                 Some(eta) => format!("{progress}% · {}", format_fuzzy_eta(locale, eta)),
@@ -1631,11 +1471,6 @@ fn transcription_stage_display(
                 detail,
             )
         }
-        TranscriptionPhase::AuditingWithParakeet => (
-            locale.text(Text::AuditingWithParakeet),
-            DownloadProgress::Indeterminate,
-            locale.text(Text::AuditingWithParakeetDetail).into(),
-        ),
     }
 }
 
@@ -1649,11 +1484,6 @@ fn format_fuzzy_eta(locale: Locale, eta: FuzzyEta) -> String {
             locale.with_two_values(Text::EtaHoursMinutes, hours, minutes)
         }
     }
-}
-
-fn is_english_language_tag(tag: &str) -> bool {
-    let lower = tag.trim().to_ascii_lowercase();
-    lower == "en" || lower.starts_with("en-") || lower.starts_with("en_")
 }
 
 fn preview_checkbox(palette: Palette, checked: bool) -> Div {
@@ -1730,37 +1560,6 @@ fn gpu_notice_heading(palette: Palette, title: &'static str) -> Div {
         )
 }
 
-#[derive(Clone, Copy)]
-enum NoticeSurface {
-    Page,
-    Card,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuNotice {
-    Checking,
-    Attention(GpuAttentionNotice),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuAttentionNotice {
-    SetupFailed,
-    RunFailed,
-}
-
-fn resolve_gpu_notice(gpu: &GpuState, has_source: bool) -> Option<GpuNotice> {
-    match gpu {
-        GpuState::Ready(_) | GpuState::Unavailable => None,
-        GpuState::Checking => has_source.then_some(GpuNotice::Checking),
-        GpuState::Failed(GpuFailure::Setup) => {
-            Some(GpuNotice::Attention(GpuAttentionNotice::SetupFailed))
-        }
-        GpuState::Failed(GpuFailure::Transcription) => {
-            Some(GpuNotice::Attention(GpuAttentionNotice::RunFailed))
-        }
-    }
-}
-
 enum ActiveProcessor<'a> {
     Gpu(&'a str),
     Cpu { gpu: &'a GpuState },
@@ -1776,7 +1575,7 @@ fn transcription_processor_status(
             Tone::Ready,
         ),
         ActiveProcessor::Cpu {
-            gpu: GpuState::Failed(_),
+            gpu: GpuState::Failed,
         } => (
             locale.text(Text::TranscribingWithCpuAfterFallback).into(),
             Tone::Attention,
@@ -1785,15 +1584,10 @@ fn transcription_processor_status(
     }
 }
 
-fn can_retry_transcription(can_import: bool, has_audio: bool, gpu: &GpuState) -> bool {
-    can_import && !(has_audio && matches!(gpu, GpuState::Checking))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveProcessor, FuzzyEta, GpuAttentionNotice, GpuFailure, GpuNotice, GpuState, Locale,
-        Tone, TranscriptionPhase, can_retry_transcription, format_fuzzy_eta, resolve_gpu_notice,
+        ActiveProcessor, FuzzyEta, GpuState, Locale, Tone, TranscriptionPhase, format_fuzzy_eta,
         transcription_processor_status, transcription_stage_display,
     };
 
@@ -1845,24 +1639,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_notice_shows_failures_and_checking_when_source_selected() {
-        assert_eq!(resolve_gpu_notice(&GpuState::Unavailable, false), None);
-        assert_eq!(resolve_gpu_notice(&GpuState::Checking, false), None);
-        assert_eq!(
-            resolve_gpu_notice(&GpuState::Checking, true),
-            Some(GpuNotice::Checking)
-        );
-        assert_eq!(
-            resolve_gpu_notice(&GpuState::Failed(GpuFailure::Setup), false),
-            Some(GpuNotice::Attention(GpuAttentionNotice::SetupFailed))
-        );
-        assert_eq!(
-            resolve_gpu_notice(&GpuState::Failed(GpuFailure::Transcription), false),
-            Some(GpuNotice::Attention(GpuAttentionNotice::RunFailed))
-        );
-    }
-
-    #[test]
     fn transcription_processor_status_formats_vulkan_cpu_and_fallback() {
         let (gpu_label, tone) =
             transcription_processor_status(ActiveProcessor::Gpu("RTX 4080"), Locale::English);
@@ -1871,7 +1647,7 @@ mod tests {
 
         let (_, tone) = transcription_processor_status(
             ActiveProcessor::Cpu {
-                gpu: &GpuState::Failed(GpuFailure::Transcription),
+                gpu: &GpuState::Failed,
             },
             Locale::English,
         );
@@ -1885,13 +1661,5 @@ mod tests {
         );
         assert_eq!(cpu_label.as_ref(), "Using CPU");
         assert!(matches!(tone, Tone::Neutral));
-    }
-
-    #[test]
-    fn retry_transcription_requires_can_import_and_settled_gpu() {
-        assert!(!can_retry_transcription(false, false, &GpuState::Unavailable));
-        assert!(!can_retry_transcription(true, true, &GpuState::Checking));
-        assert!(can_retry_transcription(true, false, &GpuState::Checking));
-        assert!(can_retry_transcription(true, true, &GpuState::Unavailable));
     }
 }

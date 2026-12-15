@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('launch', 'doctor', 'click', 'keys', 'screenshot', 'state', 'vulkan-probe', 'cleanup')]
+    [ValidateSet('launch', 'doctor', 'click', 'keys', 'screenshot', 'state', 'cleanup')]
     [string] $Action,
 
     [string] $Session,
@@ -384,7 +384,6 @@ switch ($Action) {
             $BinaryDir = Join-Path $RepoRoot 'target\release'
         }
         $srcExe = Join-Path $BinaryDir 'listenfolio.exe'
-        $srcVulkan = Join-Path $BinaryDir 'listenfolio-vulkan.exe'
         if (!(Test-Path -LiteralPath $srcExe -PathType Leaf)) {
             throw "Missing listenfolio.exe at $srcExe"
         }
@@ -395,9 +394,6 @@ switch ($Action) {
         [void][IO.Directory]::CreateDirectory($RunDir)
         $dstExe = Join-Path $RunDir 'listenfolio.exe'
         Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
-        if (Test-Path -LiteralPath $srcVulkan -PathType Leaf) {
-            Copy-Item -LiteralPath $srcVulkan -Destination (Join-Path $RunDir 'listenfolio-vulkan.exe') -Force
-        }
 
         $dataDir = Join-Path $RunDir 'data'
         $configDir = Join-Path $dataDir 'config'
@@ -473,30 +469,20 @@ switch ($Action) {
         $logExists = $info.log_path -and (Test-Path -LiteralPath $info.log_path -PathType Leaf)
         $logText = if ($logExists) { Get-Content -LiteralPath $info.log_path -Raw -Encoding UTF8 } else { '' }
         $errors = @($logText -split "`r?`n" | Where-Object { $_ -match '\[ERROR\]|panicked at' })
-        $vulkanPath = Join-Path $info.run_dir 'listenfolio-vulkan.exe'
-        $vulkanReady = $false
-        $vulkanDevice = $null
-        if (Test-Path -LiteralPath $vulkanPath -PathType Leaf) {
-            $probe = Invoke-NativeCapture -FilePath $vulkanPath -Arguments @('--probe')
-            $probeLines = @($probe.stdout -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
-            if ($probe.exit_code -eq 0 -and $probeLines.Count -ge 1 -and $probeLines[0].Trim() -eq 'listenfolio-vulkan/2') {
-                $vulkanReady = $true
-                if ($probeLines.Count -ge 2) { $vulkanDevice = $probeLines[1].Trim() }
-            }
-        }
+        $vulkanDll = Join-Path ([Environment]::GetFolderPath('System')) 'vulkan-1.dll'
+        $vulkanRuntimeInstalled = Test-Path -LiteralPath $vulkanDll -PathType Leaf
         $healthy = [bool]($proc -and $windowOk -and $logExists -and $errors.Count -eq 0)
         $report = [ordered]@{
-            healthy       = $healthy
-            pid           = $info.pid
-            process_alive = [bool]$proc
-            window_ok     = [bool]$windowOk
-            window_title  = if ($proc) { $proc.MainWindowTitle } else { $null }
-            metrics       = $metrics
-            exe_sha256    = $info.exe_sha256
-            log_exists    = [bool]$logExists
-            log_errors    = $errors
-            vulkan_ready  = $vulkanReady
-            vulkan_device = $vulkanDevice
+            healthy                  = $healthy
+            pid                      = $info.pid
+            process_alive            = [bool]$proc
+            window_ok                = [bool]$windowOk
+            window_title             = if ($proc) { $proc.MainWindowTitle } else { $null }
+            metrics                  = $metrics
+            exe_sha256               = $info.exe_sha256
+            log_exists               = [bool]$logExists
+            log_errors               = $errors
+            vulkan_runtime_installed = $vulkanRuntimeInstalled
         }
         $report | ConvertTo-Json -Depth 5
         if (!$healthy) { exit 1 }
@@ -635,18 +621,6 @@ switch ($Action) {
             transcripts = $transcripts
             log_tail    = $logTail
         } | ConvertTo-Json -Depth 6
-    }
-
-    'vulkan-probe' {
-        $info = Read-Session -Path $Session
-        $vulkanPath = Join-Path $info.run_dir 'listenfolio-vulkan.exe'
-        $probe = Invoke-NativeCapture -FilePath $vulkanPath -Arguments @('--probe')
-        [ordered]@{
-            exit_code = $probe.exit_code
-            stdout    = @($probe.stdout -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
-            stderr    = @($probe.stderr -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
-        } | ConvertTo-Json -Depth 4
-        if ($probe.exit_code -ne 0) { exit $probe.exit_code }
     }
 
     'cleanup' {

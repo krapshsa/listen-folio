@@ -776,7 +776,7 @@ fn load_downloaded_subtitles(
         .collect();
     subtitle_files.sort();
     let Some(path) = subtitle_files.into_iter().next() else {
-        log::warn!(target: "Import", "Source subtitles for language {lang} were not downloaded; falling back to Whisper.");
+        log::warn!(target: "Import", "Source subtitles for language {lang} were not downloaded; falling back to speech recognition.");
         return None;
     };
     let mut bytes = Vec::new();
@@ -787,13 +787,13 @@ fn load_downloaded_subtitles(
         return None;
     }
     if bytes.len() as u64 > MAX_SUBTITLE_FILE_BYTES {
-        log::warn!(target: "Import", "Source subtitle file exceeds size limit; falling back to Whisper.");
+        log::warn!(target: "Import", "Source subtitle file exceeds size limit; falling back to speech recognition.");
         return None;
     }
     let content = String::from_utf8_lossy(&bytes);
     let cues = parse_subtitles(&content);
     if cues.is_empty() {
-        log::warn!(target: "Import", "Source subtitle file ({lang}) contains no usable text; falling back to Whisper.");
+        log::warn!(target: "Import", "Source subtitle file ({lang}) contains no usable text; falling back to speech recognition.");
         return None;
     }
     log::info!(target: "Import", "Downloaded source subtitles ({lang}, {} cues).", cues.len());

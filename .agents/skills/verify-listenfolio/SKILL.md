@@ -1,11 +1,11 @@
 ---
 name: verify-listenfolio
-description: "Drive and verify the real ListenFolio Windows GPUI desktop app and bundled listenfolio-vulkan.exe worker in an isolated portable staging directory. Use when proving UI, theme, settings, transcript reading, vocabulary drawer, diagnostic log, or Vulkan GPU probe behavior end to end."
+description: "Drive and verify the real ListenFolio Windows GPUI desktop app in an isolated portable staging directory. Use when proving UI, theme, settings, transcript reading, vocabulary drawer, diagnostic log, or GPU acceleration behavior end to end."
 ---
 
 # Verify ListenFolio
 
-Drive the real `listenfolio.exe` Windows desktop executable (and bundled `listenfolio-vulkan.exe` worker) inside a disposable portable directory so verification never reads or mutates `target/release/data/` or any running user instance.
+Drive the real `listenfolio.exe` Windows desktop executable inside a disposable portable directory so verification never reads or mutates `target/release/data/` or any running user instance.
 
 Read [features/README.md](./features/README.md) before driving a feature. Each feature file lists exact user entry points, commands, observable states, and gotchas.
 
@@ -18,20 +18,20 @@ $ctrl = ".agents\skills\verify-listenfolio\scripts\control-listenfolio.ps1"
 powershell -NoProfile -ExecutionPolicy Bypass -File $ctrl <action> [options...]
 ```
 
-Supported actions: `launch`, `doctor`, `click`, `keys`, `screenshot`, `state`, `vulkan-probe`, `cleanup`.
+Supported actions: `launch`, `doctor`, `click`, `keys`, `screenshot`, `state`, `cleanup`.
 
 ## Launch
 
 ListenFolio resolves its `data/` directory relative to `std::env::current_exe()` (`src/app_dirs.rs`). Launching from a disposable staging directory gives full filesystem isolation, so two verification runs never collide.
 
-Prerequisites: `target/release/listenfolio.exe` and `target/release/listenfolio-vulkan.exe` must exist. If source changed, rebuild first per `AGENTS.md` (`cargo build --release --locked -p listenfolio`, keeping `listenfolio-vulkan.exe` beside `listenfolio.exe`).
+Prerequisites: `target/release/listenfolio.exe` must exist. If source changed, rebuild first per `AGENTS.md` (`cargo build --release --locked -p listenfolio`).
 
 ```powershell
 $launch = powershell -NoProfile -ExecutionPolicy Bypass -File $ctrl launch -Seed -Locale en -Theme light | ConvertFrom-Json
 $sess = $launch.session_file
 ```
 
-- Copies `target/release/listenfolio.exe` and `target/release/listenfolio-vulkan.exe` into `%TEMP%\listenfolio-verify-<id>\` (or `-RunDir <path>`).
+- Copies `target/release/listenfolio.exe` into `%TEMP%\listenfolio-verify-<id>\` (or `-RunDir <path>`).
 - Writes `data/config/auto-update-check` = `false` (verification scaffolding to prevent outbound GitHub API noise) plus optional `-Locale` (`en`, `zh-Hant`, `zh-Hans`, `ja`) and `-Theme` (`light`, `dark`).
 - With `-Seed`, creates `data/transcripts/Sample Lecture/` containing `audio.mp3` (copied from repo `test.mp3`), `metadata.json`, `transcript.json` (2 segments, 11 words, 1 low-confidence review word), and `vocabulary.json` (1 saved card for `audio`).
 - Ready when BOTH the visible top-level Win32 window titled `ListenFolio` exists AND `data/logs/listenfolio-*-<pid>.log` has recorded Direct3D/app initialization.
@@ -51,7 +51,7 @@ Checks (read-only):
 1. `pid` is alive and its `MainModule.FileName` matches `session.json`'s `exe_path`.
 2. `hwnd` is a valid visible window titled `ListenFolio` and reports logical/physical client metrics and DPI scale.
 3. The session log exists and has zero `[ERROR]` or panic entries.
-4. The staged `listenfolio-vulkan.exe --probe` exits `0` and prints `listenfolio-vulkan/2`.
+4. Reports whether `System32\vulkan-1.dll` is present on the host (`vulkan_runtime_installed`).
 
 Exits `0` with `"healthy": true` when ready to drive; exits `1` otherwise.
 
@@ -85,7 +85,6 @@ Proof commands:
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File $ctrl screenshot -Session $sess -Out "$proof\step.png"
 powershell -NoProfile -ExecutionPolicy Bypass -File $ctrl state -Session $sess | Set-Content -Encoding UTF8 "$proof\state.json"
-powershell -NoProfile -ExecutionPolicy Bypass -File $ctrl vulkan-probe -Session $sess | Set-Content -Encoding UTF8 "$proof\vulkan-probe.json"
 ```
 
 Proof standards:

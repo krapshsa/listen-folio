@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Cpu', 'Vulkan', 'Package')]
+    [ValidateSet('All', 'Core', 'Package')]
     [string] $Mode = 'All',
     [switch] $Json
 )
@@ -9,14 +9,11 @@ $ErrorActionPreference = 'Stop'
 
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $minRustVersion = [version]'1.85.0'
-$minCmakeVersion = [version]'3.25.0'
-$recommendedVulkanVersion = '1.4.363.1'
 
 $requiredScopes = switch ($Mode) {
-    'Cpu'     { @('core') }
-    'Vulkan'  { @('core', 'vulkan') }
-    'Package' { @('core', 'vulkan', 'package') }
-    'All'     { @('core', 'vulkan', 'package') }
+    'Core'    { @('core') }
+    'Package' { @('core', 'package') }
+    'All'     { @('core', 'package') }
 }
 
 $results = New-Object 'System.Collections.Generic.List[object]'
@@ -219,117 +216,7 @@ if ($rcExe -and $fxcExe) {
     Add-CheckResult -Id 'windows-sdk' -Scope 'core' -Status 'FAIL' -Detail "Missing Windows SDK tools: $($missingSdkTools -join ', ')." -Fix 'Install Windows 10/11 SDK via Visual Studio Installer (included with VCTools --includeRecommended).'
 }
 
-# 6. CMake (>= 3.25.0 in PATH)
-$cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
-if (-not $cmakeCmd) {
-    $defaultCmake = 'C:\Program Files\CMake\bin\cmake.exe'
-    $fixMsg = if (Test-Path -LiteralPath $defaultCmake -PathType Leaf) {
-        'Add C:\Program Files\CMake\bin to PATH and open a new terminal.'
-    } else {
-        'winget install --id Kitware.CMake --exact (then open a new terminal so cmake is in PATH)'
-    }
-    Add-CheckResult -Id 'cmake' -Scope 'core' -Status 'FAIL' -Detail 'cmake is not in PATH.' -Fix $fixMsg
-} else {
-    $cmakeProbe = Invoke-NativeLine -FilePath $cmakeCmd.Source -Arguments @('--version')
-    $cmakeFirst = if ($cmakeProbe.Lines.Count -gt 0) { $cmakeProbe.Lines[0] } else { '' }
-    $cmakeMatch = [regex]::Match($cmakeFirst, 'cmake version\s+(\d+\.\d+\.\d+)')
-    $cmakeVer = if ($cmakeMatch.Success) { [version]$cmakeMatch.Groups[1].Value } else { $null }
-    if ($cmakeProbe.ExitCode -ne 0 -or -not $cmakeVer) {
-        Add-CheckResult -Id 'cmake' -Scope 'core' -Status 'FAIL' -Detail "Unable to parse cmake version from $($cmakeCmd.Source)." -Fix 'winget install --id Kitware.CMake --exact'
-    } elseif ($cmakeVer -lt $minCmakeVersion) {
-        Add-CheckResult -Id 'cmake' -Scope 'core' -Status 'FAIL' -Detail "CMake $cmakeVer is older than required $minCmakeVersion." -Fix 'winget upgrade --id Kitware.CMake --exact'
-    } else {
-        Add-CheckResult -Id 'cmake' -Scope 'core' -Status 'PASS' -Detail "CMake $cmakeVer ($($cmakeCmd.Source))"
-    }
-}
-
-# 7. LLVM / libclang.dll (required by bindgen in whisper-rs-sys)
-$libclangPath = $null
-$libclangNote = ''
-if ($env:LIBCLANG_PATH) {
-    $candidate = if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
-        $env:LIBCLANG_PATH
-    } else {
-        Join-Path $env:LIBCLANG_PATH 'libclang.dll'
-    }
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-        $libclangPath = $candidate
-        $libclangNote = 'via LIBCLANG_PATH'
-    } else {
-        Add-CheckResult -Id 'llvm-libclang' -Scope 'core' -Status 'FAIL' -Detail "LIBCLANG_PATH is set to '$($env:LIBCLANG_PATH)', but libclang.dll was not found there." -Fix 'Fix LIBCLANG_PATH to point to the directory containing libclang.dll (e.g. C:\Program Files\LLVM\bin).'
-    }
-} else {
-    $defaultLibclang = 'C:\Program Files\LLVM\bin\libclang.dll'
-    if (Test-Path -LiteralPath $defaultLibclang -PathType Leaf) {
-        $libclangPath = $defaultLibclang
-        $libclangNote = 'default LLVM path; LIBCLANG_PATH not set'
-    } else {
-        $clangCmd = Get-Command clang -ErrorAction SilentlyContinue
-        if ($clangCmd) {
-            $besideClang = Join-Path (Split-Path -Parent $clangCmd.Source) 'libclang.dll'
-            if (Test-Path -LiteralPath $besideClang -PathType Leaf) {
-                $libclangPath = $besideClang
-                $libclangNote = 'detected beside clang in PATH'
-            }
-        }
-    }
-
-    if (-not $libclangPath) {
-        Add-CheckResult -Id 'llvm-libclang' -Scope 'core' -Status 'FAIL' -Detail 'LLVM libclang.dll not found (checked LIBCLANG_PATH, C:\Program Files\LLVM\bin, and PATH).' -Fix 'winget install --id LLVM.LLVM --exact; setx LIBCLANG_PATH "C:\Program Files\LLVM\bin"'
-    }
-}
-if ($libclangPath) {
-    Add-CheckResult -Id 'llvm-libclang' -Scope 'core' -Status 'PASS' -Detail "$libclangPath ($libclangNote)"
-}
-
-# 8. Vulkan SDK (required for listenfolio-vulkan.exe)
-$vulkanStatus = $null
-$vulkanDetail = ''
-$vulkanFix = ''
-if ($env:VULKAN_SDK) {
-    $glslc = Join-Path $env:VULKAN_SDK 'Bin\glslc.exe'
-    $vkLib = Join-Path $env:VULKAN_SDK 'Lib\vulkan-1.lib'
-    if (-not (Test-Path -LiteralPath $glslc -PathType Leaf)) {
-        $vulkanStatus = Resolve-RequiredStatus -Scope 'vulkan' -Passed $false
-        $vulkanDetail = "VULKAN_SDK=$($env:VULKAN_SDK) is missing Bin\glslc.exe."
-        $vulkanFix = "Install LunarG Windows Vulkan SDK $recommendedVulkanVersion (com.lunarg.vulkan.core) and set VULKAN_SDK. See docs/BUILDING.md."
-    } elseif (-not (Test-Path -LiteralPath $vkLib -PathType Leaf)) {
-        $vulkanStatus = Resolve-RequiredStatus -Scope 'vulkan' -Passed $false
-        $vulkanDetail = "VULKAN_SDK=$($env:VULKAN_SDK) is missing Lib\vulkan-1.lib."
-        $vulkanFix = "Install LunarG Windows Vulkan SDK $recommendedVulkanVersion (com.lunarg.vulkan.core) and set VULKAN_SDK. See docs/BUILDING.md."
-    } else {
-        $glslcProbe = Invoke-NativeLine -FilePath $glslc -Arguments @('--version')
-        if ($glslcProbe.ExitCode -eq 0) {
-            $glslcLine = if ($glslcProbe.Lines.Count -gt 0) { $glslcProbe.Lines[0] } else { 'glslc OK' }
-            $vulkanStatus = 'PASS'
-            $vulkanDetail = "$($env:VULKAN_SDK) ($glslcLine)"
-        } else {
-            $vulkanStatus = Resolve-RequiredStatus -Scope 'vulkan' -Passed $false
-            $vulkanDetail = "glslc.exe at $glslc failed to run (exit $($glslcProbe.ExitCode))."
-            $vulkanFix = "Reinstall LunarG Windows Vulkan SDK $recommendedVulkanVersion. See docs/BUILDING.md."
-        }
-    }
-} else {
-    $detectedSdk = Get-ChildItem -Path 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
-        Where-Object {
-            (Test-Path -LiteralPath (Join-Path $_.FullName 'Bin\glslc.exe') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $_.FullName 'Lib\vulkan-1.lib') -PathType Leaf)
-        } |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-
-    $vulkanStatus = Resolve-RequiredStatus -Scope 'vulkan' -Passed $false
-    if ($detectedSdk) {
-        $vulkanDetail = "VULKAN_SDK is not set, but a Vulkan SDK exists at $($detectedSdk.FullName)."
-        $vulkanFix = "setx VULKAN_SDK `"$($detectedSdk.FullName)`" (and set `$env:VULKAN_SDK in the current terminal)."
-    } else {
-        $vulkanDetail = 'VULKAN_SDK is not set and no Vulkan SDK was found under C:\VulkanSDK.'
-        $vulkanFix = "Install LunarG Windows Vulkan SDK $recommendedVulkanVersion (com.lunarg.vulkan.core) and set VULKAN_SDK. See docs/BUILDING.md."
-    }
-}
-Add-CheckResult -Id 'vulkan-sdk' -Scope 'vulkan' -Status $vulkanStatus -Detail $vulkanDetail -Fix $vulkanFix
-
-# 9. Visual C++ x64 Redistributable DLLs (required by scripts/build-windows-package.ps1)
+# 6. Visual C++ x64 Redistributable DLLs (required by scripts/build-windows-package.ps1)
 $redistRuntime = $vsInstallations | ForEach-Object {
     $redistRoot = Join-Path $_.Path 'VC\Redist\MSVC'
     if (Test-Path -LiteralPath $redistRoot -PathType Container) {
@@ -357,14 +244,6 @@ if ($redistRuntime) {
     }
 } else {
     Add-CheckResult -Id 'msvc-redist' -Scope 'package' -Status (Resolve-RequiredStatus -Scope 'package' -Passed $false) -Detail 'Visual Studio x64 VC++ Redistributable directory (VC\Redist\MSVC\...\x64\Microsoft.VC*.CRT) not found.' -Fix 'Install Microsoft.VisualStudio.Component.VC.Redist.14.Latest via Visual Studio Installer.'
-}
-
-# 10. Advisory: Workspace path safety (ASCII & short path for CMake / MAX_PATH)
-$hasNonAscii = $repo -match '[^\x20-\x7E]'
-if ($hasNonAscii -or $repo.Length -ge 100) {
-    Add-CheckResult -Id 'workspace-path' -Scope 'advisory' -Status 'WARN' -Detail "Workspace path '$repo' (length $($repo.Length)) may trigger CMake encoding or Windows MAX_PATH issues." -Fix 'Clone the repository into a short ASCII path such as C:\src\listenfolio.'
-} else {
-    Add-CheckResult -Id 'workspace-path' -Scope 'advisory' -Status 'PASS' -Detail "$repo (ASCII, length $($repo.Length))"
 }
 
 $failed = @($results.ToArray() | Where-Object { $_.status -eq 'FAIL' })

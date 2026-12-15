@@ -4,7 +4,7 @@ This directory is the maintained source for verifying user-facing behavior in Li
 
 ## Baseline preconditions
 
-- `target/release/listenfolio.exe` and `target/release/listenfolio-vulkan.exe` are present and up to date.
+- `target/release/listenfolio.exe` is present and up to date.
 - Launch an isolated instance with `control-listenfolio.ps1 launch -Seed -Locale en -Theme light` (sets `data/config/auto-update-check` to `false` and seeds `Sample Lecture` inside a disposable `%TEMP%\listenfolio-verify-<id>\` directory).
 - Run `control-listenfolio.ps1 doctor -Session $sess` and require `"healthy": true`, `"log_errors": []`, and `"window_title": "ListenFolio"`.
 - Store all screenshots and JSON state captures in a proof directory outside `$RunDir`.
@@ -22,8 +22,7 @@ This directory is the maintained source for verifying user-facing behavior in Li
 
 - Capture both the action and the resulting state (before/after screenshots + `state` JSON).
 - UI mutation proofs must check persisted files in `data/config/` or `data/transcripts/` alongside the rendered window.
-- CLI worker proofs (`vulkan-probe`) must record command, stdout, stderr, and exit code.
-- If a precondition is missing (for example, Whisper models, FFmpeg/yt-dlp, offline dictionaries, or network access in an offline sandbox), report the exact unmet precondition and mark that sub-feature unverified rather than weakening the check.
+- If a precondition is missing (for example, Transcribe 2.0 models/runtime, FFmpeg/yt-dlp, offline dictionaries, or network access in an offline sandbox), report the exact unmet precondition and mark that sub-feature unverified rather than weakening the check.
 - Never report a skipped entry point as verified through another entry point.
 
 ## Feature entry contract
@@ -39,5 +38,5 @@ Each feature file starts with an H1 title and one paragraph describing user-visi
 
 - [Settings and preferences](./settings-and-preferences.md) covers theme toggling, Settings modal navigation, interface language switching, radial menu style, and config persistence.
 - [History and transcript reading](./history-and-transcript.md) covers opening a transcript from the sidebar, transcript layout, vocabulary drawer, Anki export modal, and diagnostic log panel.
-- [Vulkan GPU acceleration](./vulkan-gpu-worker.md) covers `listenfolio-vulkan.exe --probe`, sidebar acceleration status, and the GPU acceleration settings tab.
+- [Vulkan GPU acceleration](./vulkan-gpu-worker.md) covers discrete GPU + `vulkan-1.dll` detection, sidebar acceleration status, and the GPU acceleration settings tab.
 - [Portable isolation and diagnostics](./portable-isolation-and-logs.md) covers portable `data/` directory isolation, UTF-8 diagnostic log creation, and clean startup without errors.

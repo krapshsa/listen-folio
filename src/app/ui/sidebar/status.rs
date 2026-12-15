@@ -1,7 +1,7 @@
 use super::{Tone, Workspace};
 use crate::{
     app::{
-        GpuFailure, GpuState, Model,
+        GpuState, Model,
         theme::Palette,
         ui::{DownloadProgress, button, download_progress, format_mb_pair, outline_button},
     },
@@ -82,7 +82,7 @@ impl Workspace {
     pub(in crate::app::ui) fn model_details(&self, cx: &Context<Self>) -> Div {
         let recommended = self
             .hardware
-            .recommended_model(matches!(self.gpu, GpuState::Ready(_) | GpuState::Checking));
+            .recommended_model(matches!(self.gpu, GpuState::Ready));
         div().children(
             ModelKind::ALL
                 .into_iter()
@@ -233,8 +233,8 @@ impl Workspace {
             Model::Ready(_) => (Text::Ready, Tone::Ready),
             Model::Error => (Text::PreparingFailed, Tone::Attention),
             Model::Downloading(bytes) => {
-                let (label, progress) =
-                    format_transfer(self.locale, *bytes, Some(kind.byte_len()));
+                let total = kind.download_bytes(self.hardware.vulkan_supported());
+                let (label, progress) = format_transfer(self.locale, *bytes, Some(total));
                 return (label, Tone::Neutral, Some(progress));
             }
         };
@@ -320,23 +320,20 @@ impl Workspace {
     pub(in crate::app::ui) fn acceleration_details(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         let processor = match self.gpu {
-            GpuState::Ready(_) => Some("Vulkan GPU"),
-            GpuState::Unavailable | GpuState::Failed(_) => Some("CPU"),
-            GpuState::Checking => None,
+            GpuState::Ready => "Vulkan GPU",
+            GpuState::Unavailable | GpuState::Failed => "CPU",
         };
         let (status, tone) = self.gpu_status();
         div()
-            .when_some(processor, |pane, processor| {
-                pane.child(
-                    detail_row(
-                        palette,
-                        self.locale.text(Text::CurrentProcessor),
-                        (processor, Tone::Neutral),
-                    )
-                    .border_b_1()
-                    .border_color(rgb(palette.line)),
+            .child(
+                detail_row(
+                    palette,
+                    self.locale.text(Text::CurrentProcessor),
+                    (processor, Tone::Neutral),
                 )
-            })
+                .border_b_1()
+                .border_color(rgb(palette.line)),
+            )
             .child(detail_row(
                 palette,
                 self.locale.text(Text::GpuAcceleration),
@@ -413,23 +410,18 @@ impl Workspace {
     fn gpu_status(&self) -> (&'static str, Tone) {
         let (status, tone) = match self.gpu {
             GpuState::Unavailable => (Text::Unavailable, Tone::Neutral),
-            GpuState::Checking => (Text::Checking, Tone::Neutral),
-            GpuState::Ready(_) => (Text::VulkanEnabled, Tone::Ready),
-            GpuState::Failed(GpuFailure::Setup) => (Text::AccelerationSetupFailed, Tone::Attention),
-            GpuState::Failed(GpuFailure::Transcription) => {
-                (Text::AccelerationRunFailed, Tone::Attention)
-            }
+            GpuState::Ready => (Text::VulkanEnabled, Tone::Ready),
+            GpuState::Failed => (Text::AccelerationRunFailed, Tone::Attention),
         };
         (self.locale.text(status), tone)
     }
 
     fn gpu_failure_notice(&self, cx: &Context<Self>) -> Option<Div> {
         let palette = self.palette();
-        let explanation = match self.gpu {
-            GpuState::Failed(GpuFailure::Setup) => Text::CpuAfterSetupFailed,
-            GpuState::Failed(GpuFailure::Transcription) => Text::CpuAfterRunFailed,
-            _ => return None,
-        };
+        if !matches!(self.gpu, GpuState::Failed) {
+            return None;
+        }
+        let explanation = Text::CpuAfterRunFailed;
         let diagnostics = outline_button(
             palette,
             "view-acceleration-diagnostic-log",
@@ -446,7 +438,7 @@ impl Workspace {
     }
 
     fn can_retry_gpu(&self) -> bool {
-        matches!(self.gpu, GpuState::Failed(_))
+        matches!(self.gpu, GpuState::Failed)
     }
 
     pub(in crate::app::ui) fn gpu_primary_retry_button(
@@ -498,10 +490,8 @@ impl Workspace {
 
 fn model_tier_description(kind: ModelKind) -> Text {
     match kind {
-        ModelKind::Small => Text::ModelSmallDesc,
-        ModelKind::LargeV3Turbo => Text::ModelTurboDesc,
-        ModelKind::LargeV3 => Text::ModelLargeDesc,
-        ModelKind::Parakeet => Text::ModelParakeetDesc,
+        ModelKind::Transcribe2Nano => Text::ModelTranscribe2NanoDesc,
+        ModelKind::Transcribe2 => Text::ModelTranscribe2Desc,
     }
 }
 
@@ -572,9 +562,8 @@ pub(in crate::app::ui) fn format_transfer(
 
 fn acceleration_status(gpu: &GpuState, locale: Locale) -> (SharedString, Tone) {
     match gpu {
-        GpuState::Ready(_) => (SharedString::new_static("Vulkan"), Tone::Ready),
-        GpuState::Checking => (locale.text(Text::Checking).into(), Tone::Neutral),
-        GpuState::Failed(_) => (
+        GpuState::Ready => (SharedString::new_static("Vulkan"), Tone::Ready),
+        GpuState::Failed => (
             locale.text(Text::AccelerationFailedBadge).into(),
             Tone::Attention,
         ),
@@ -693,22 +682,20 @@ pub(in crate::app::ui) fn labeled_progress_row(
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuFailure, GpuState, Locale, Model, Text, Tone, ToolStatus, acceleration_status,
-        environment_status,
+        GpuState, Locale, Model, Text, Tone, ToolStatus, acceleration_status, environment_status,
     };
 
     #[test]
-    fn acceleration_status_reflects_vulkan_cpu_checking_and_failures() {
+    fn acceleration_status_reflects_vulkan_cpu_and_failures() {
         let (cpu, tone) = acceleration_status(&GpuState::Unavailable, Locale::English);
         assert_eq!(cpu.as_ref(), "CPU");
         assert!(matches!(tone, Tone::Neutral));
 
-        let (checking, tone) = acceleration_status(&GpuState::Checking, Locale::English);
-        assert_eq!(checking.as_ref(), "Checking");
-        assert!(matches!(tone, Tone::Neutral));
+        let (ready, tone) = acceleration_status(&GpuState::Ready, Locale::English);
+        assert_eq!(ready.as_ref(), "Vulkan");
+        assert!(matches!(tone, Tone::Ready));
 
-        let (failed, tone) =
-            acceleration_status(&GpuState::Failed(GpuFailure::Setup), Locale::English);
+        let (failed, tone) = acceleration_status(&GpuState::Failed, Locale::English);
         assert_eq!(failed.as_ref(), "Failed");
         assert!(matches!(tone, Tone::Attention));
     }

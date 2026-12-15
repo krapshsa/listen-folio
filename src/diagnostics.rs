@@ -40,20 +40,14 @@ static LOGGER: TerminalLogger = TerminalLogger;
 impl Log for TerminalLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Info
-            || [app_dirs::SLUG, "whisper_rs", "cpal", "rodio", "symphonia"]
+            || [app_dirs::SLUG, "cpal", "rodio", "symphonia"]
                 .iter()
                 .any(|target| metadata.target().starts_with(target))
     }
 
     fn log(&self, record: &Record<'_>) {
         if self.enabled(record.metadata()) {
-            let target = record.target();
-            let source = if target.starts_with("whisper_rs") {
-                "Whisper"
-            } else {
-                target
-            };
-            write(record.level(), source, &record.args().to_string());
+            write(record.level(), record.target(), &record.args().to_string());
         }
     }
 
@@ -96,7 +90,6 @@ pub fn init() {
 
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(LevelFilter::Trace);
-        listenfolio_transcription::install_logging_hooks();
     }
 
     let previous = std::panic::take_hook();
@@ -305,10 +298,6 @@ impl ChildLog {
         let mut bytes = Vec::new();
         file.take(4096).read_to_end(&mut bytes)?;
         Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
-    }
-
-    pub fn reader(&self) -> io::Result<File> {
-        self.file.reopen()
     }
 }
 

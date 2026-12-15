@@ -1,5 +1,6 @@
 use crate::{
-    diagnostics, gpu,
+    crispasr::EngineFlavor,
+    diagnostics,
     hardware::Hardware,
     i18n::{Locale, Text},
     import::{self, Tool, ToolProgress, ToolStatus},
@@ -203,8 +204,6 @@ enum Message {
     Preparing(import::Preparation),
     MediaPrepared(anyhow::Result<(import::Audio, Option<Duration>)>),
     TranscriptionStarted,
-    AuditStarted,
-    GpuChecked(anyhow::Result<gpu::ProbedGpu>),
     GpuFallback(String),
     Transcribed(anyhow::Result<CompletedTranscription>),
     HistoryLoaded(anyhow::Result<Vec<Entry>>),
@@ -230,7 +229,6 @@ struct Transcription {
     phase: TranscriptionPhase,
     progress: u8,
     using_gpu: bool,
-    parakeet_audit_pending: bool,
     eta: Option<EtaEstimator>,
 }
 
@@ -238,11 +236,6 @@ impl Transcription {
     fn begin_recognizing(&mut self, now: Instant) {
         self.phase = TranscriptionPhase::Recognizing;
         self.eta = Some(EtaEstimator::new(now));
-    }
-
-    fn begin_audit(&mut self) {
-        self.phase = TranscriptionPhase::AuditingWithParakeet;
-        self.eta = None;
     }
 
     fn fallback_to_cpu(&mut self) {
@@ -280,7 +273,6 @@ enum TranscriptionPhase {
     LoadingModel,
     PreparingAudio(import::Preparation),
     Recognizing,
-    AuditingWithParakeet,
 }
 
 struct CompletedTranscription {
@@ -290,14 +282,8 @@ struct CompletedTranscription {
 
 enum GpuState {
     Unavailable,
-    Checking,
-    Ready(gpu::ProbedGpu),
-    Failed(GpuFailure),
-}
-
-enum GpuFailure {
-    Setup,
-    Transcription,
+    Ready,
+    Failed,
 }
 
 struct StoredEdit {
@@ -522,7 +508,6 @@ pub struct Workspace {
     focus: FocusHandle,
     hardware: Hardware,
     selected_model: ModelKind,
-    parakeet_audit: bool,
     models: [Model; ModelKind::ALL.len()],
     model_check_generation: [u64; ModelKind::ALL.len()],
     import_tools: [ToolStatus; Tool::ALL.len()],
@@ -646,9 +631,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hardware = Hardware::detect();
-        let gpu_worker = gpu::worker();
-        let selected_model = model::load_preferred(hardware.recommended_model(gpu_worker.is_some()));
-        let parakeet_audit = model::load_parakeet_audit();
+        let vulkan_supported = hardware.vulkan_supported();
+        let selected_model = model::load_preferred(hardware.recommended_model(vulkan_supported));
         let video_ocr_enabled = ocr::load_enabled();
         log::info!(
             target: "App",
@@ -677,7 +661,11 @@ impl Workspace {
                     }
                 }
                 for kind in order {
-                    let _ = check_sender.try_send(Message::Checked(kind, 0, model::check(kind)));
+                    let _ = check_sender.try_send(Message::Checked(
+                        kind,
+                        0,
+                        model::check(kind, vulkan_supported),
+                    ));
                 }
             })
             .detach();
@@ -716,15 +704,9 @@ impl Workspace {
         } else {
             (false, AppUpdateState::Idle)
         };
-        let gpu = if let Some(worker) = gpu_worker {
-            let sender = sender.clone();
-            executor
-                .spawn(async move {
-                    let checked = gpu::probe(&worker);
-                    let _ = sender.try_send(Message::GpuChecked(checked));
-                })
-                .detach();
-            GpuState::Checking
+        let gpu = if vulkan_supported {
+            log::info!(target: "Vulkan", "Vulkan GPU acceleration is ready.");
+            GpuState::Ready
         } else {
             GpuState::Unavailable
         };
@@ -857,7 +839,6 @@ impl Workspace {
             focus,
             hardware,
             selected_model,
-            parakeet_audit,
             models: std::array::from_fn(|_| Model::Checking),
             model_check_generation: [0; ModelKind::ALL.len()],
             import_tools: [ToolStatus::Checking; Tool::ALL.len()],
@@ -1670,17 +1651,6 @@ impl Workspace {
         self.ready_models().into_iter().next()
     }
 
-    pub(in crate::app) fn parakeet_ready(&self) -> bool {
-        matches!(self.models[ModelKind::Parakeet as usize], Model::Ready(_))
-    }
-
-    fn parakeet_paths(&self) -> Option<crate::parakeet::ParakeetPaths> {
-        match &self.models[ModelKind::Parakeet as usize] {
-            Model::Ready(dir) => Some(crate::parakeet::ParakeetPaths::from_dir(dir)),
-            _ => None,
-        }
-    }
-
     fn select_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
         if kind == self.selected_model || self.transcribing.is_some() {
             return;
@@ -1690,20 +1660,9 @@ impl Workspace {
         }
         self.selected_model = kind;
         if let Err(error) = model::save_preferred(kind) {
-            log::warn!(target: "Whisper", "Failed to save model preference: {error}");
+            log::warn!(target: "Transcribe2", "Failed to save model preference: {error}");
         }
         self.log(format!("Switched speech model to {}.", kind.label()));
-        cx.notify();
-    }
-
-    fn set_parakeet_audit(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.parakeet_audit == enabled {
-            return;
-        }
-        self.parakeet_audit = enabled;
-        if let Err(error) = model::save_parakeet_audit(enabled) {
-            log::warn!(target: "Parakeet", "Failed to save English audit preference: {error}");
-        }
         cx.notify();
     }
 
@@ -1747,12 +1706,12 @@ impl Workspace {
                 {
                     self.selected_model = fallback;
                     if let Err(error) = model::save_preferred(fallback) {
-                        log::warn!(target: "Whisper", "Failed to save model preference: {error}");
+                        log::warn!(target: "Transcribe2", "Failed to save model preference: {error}");
                     }
                 }
                 self.log(format!("Removed model {}.", kind.label()));
             }
-            Err(error) => log::warn!(target: "Whisper", "{error:#}"),
+            Err(error) => log::warn!(target: "Transcribe2", "{error:#}"),
         }
         cx.notify();
     }
@@ -1767,10 +1726,11 @@ impl Workspace {
         self.model_errors[idx] = None;
         self.log(format!("Downloading {}.", kind.label()));
         self.models[idx] = Model::Downloading(0);
+        let use_vulkan = self.hardware.vulkan_supported();
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let result = model::download(kind, |bytes| {
+                let result = model::download(kind, use_vulkan, |bytes| {
                     let _ = sender.try_send(Message::DownloadedBytes(kind, generation, bytes));
                 });
                 let _ = sender.try_send(Message::Downloaded(kind, generation, result));
@@ -1802,52 +1762,31 @@ impl Workspace {
         let Model::Ready(model) = &self.models[model_kind as usize] else {
             return;
         };
-        if matches!(self.gpu, GpuState::Checking) {
-            return;
-        }
         self.selected_model = model_kind;
         self.error = None;
         self.stopped = false;
         let control = Arc::new(TranscriptionControl::default());
-        let gpu_worker = match &self.gpu {
-            GpuState::Ready(probed) => Some(probed.worker.clone()),
-            _ => None,
-        };
-        let using_gpu = gpu_worker.is_some();
-        let has_source_subtitles = audio
-            .subtitles
-            .as_deref()
-            .is_some_and(|cues| !cues.is_empty());
-        let parakeet_audit = if model_kind.is_whisper()
-            && self.parakeet_audit
-            && !has_source_subtitles
-        {
-            self.parakeet_paths()
-        } else {
-            None
-        };
-        let parakeet_audit_pending = parakeet_audit.is_some();
+        let use_gpu = matches!(self.gpu, GpuState::Ready);
+        let engine_flavor = EngineFlavor::preferred(self.hardware.vulkan_supported());
         self.transcribing = Some(Transcription {
             control: Arc::clone(&control),
             phase: TranscriptionPhase::LoadingModel,
             progress: 0,
-            using_gpu,
-            parakeet_audit_pending,
+            using_gpu: use_gpu,
             eta: None,
         });
-        self.log(if model_kind.is_parakeet() {
-            "Preparing transcription with Parakeet."
-        } else if using_gpu {
-            "Preparing transcription with Vulkan GPU."
+        self.log(if use_gpu {
+            format!("Preparing {} transcription with Vulkan GPU.", model_kind.label())
         } else {
-            "Preparing transcription with CPU."
+            format!("Preparing {} transcription with CPU.", model_kind.label())
         });
         let request = TranscriptionRequest {
             audio: Arc::clone(audio),
-            model_kind,
             model_path: model.clone(),
-            gpu_worker,
-            parakeet_audit,
+            duration: self.media_duration,
+            use_gpu,
+            engine_flavor,
+            cpu_threads: self.hardware.cpu_threads,
             video_ocr: self.video_ocr_enabled,
             control,
         };
@@ -1881,8 +1820,7 @@ impl Workspace {
                 },
             }),
             progress: 0,
-            using_gpu: matches!(self.gpu, GpuState::Ready(_)),
-            parakeet_audit_pending: false,
+            using_gpu: matches!(self.gpu, GpuState::Ready),
             eta: None,
         });
         let sender = self.sender.clone();
@@ -1910,15 +1848,10 @@ impl Workspace {
     }
 
     fn gpu_needs_attention(&self) -> bool {
-        matches!(self.gpu, GpuState::Failed(_))
+        matches!(self.gpu, GpuState::Failed)
     }
 
     fn gpu_display_name(&self) -> Option<&str> {
-        if let GpuState::Ready(probed) = &self.gpu
-            && let Some(name) = probed.device_name.as_deref()
-        {
-            return Some(name);
-        }
         self.hardware.gpu.as_ref().map(|gpu| gpu.name.as_str())
     }
 
@@ -1927,23 +1860,15 @@ impl Workspace {
     }
 
     fn retry_gpu(&mut self, cx: &mut Context<Self>) {
-        if self.transcribing.is_some() || !matches!(self.gpu, GpuState::Failed(_)) {
+        if self.transcribing.is_some() || !matches!(self.gpu, GpuState::Failed) {
             return;
         }
-        let Some(worker) = gpu::worker() else {
-            self.gpu = GpuState::Unavailable;
-            cx.notify();
-            return;
+        self.gpu = if self.hardware.vulkan_supported() {
+            self.log("Re-enabled Vulkan GPU acceleration.");
+            GpuState::Ready
+        } else {
+            GpuState::Unavailable
         };
-        self.gpu = GpuState::Checking;
-        self.log("Re-checking Vulkan GPU acceleration.");
-        let sender = self.sender.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let result = gpu::probe(&worker);
-                let _ = sender.try_send(Message::GpuChecked(result));
-            })
-            .detach();
         cx.notify();
     }
 
@@ -2291,7 +2216,7 @@ impl Workspace {
             {
                 self.models[kind as usize] = Model::Invalid;
                 self.model_errors[kind as usize] = None;
-                log::warn!(target: "Whisper", "{} failed verification.", kind.label());
+                log::warn!(target: "Transcribe2", "{} failed verification.", kind.label());
             }
             Message::Checked(kind, generation, Err(error))
             | Message::Downloaded(kind, generation, Err(error))
@@ -2299,7 +2224,7 @@ impl Workspace {
             {
                 self.models[kind as usize] = Model::Error;
                 self.model_errors[kind as usize] = Some(Text::ModelFailed);
-                log::error!(target: "Whisper", "{error:#}");
+                log::error!(target: "Transcribe2", "{error:#}");
             }
             Message::Checked(kind, generation, Ok(model::Check::Verified(path)))
             | Message::Downloaded(kind, generation, Ok(path))
@@ -2411,34 +2336,8 @@ impl Workspace {
                 }
                 self.log("Model loaded; starting recognition.");
             }
-            Message::AuditStarted => {
-                if let Some(job) = &mut self.transcribing {
-                    job.begin_audit();
-                }
-            }
-            Message::GpuChecked(Ok(probed)) => {
-                self.gpu = GpuState::Ready(probed);
-                self.log("Vulkan GPU acceleration is ready.");
-                if !self.stopped && self.error.is_none() {
-                    self.start_transcription(cx);
-                }
-            }
-            Message::GpuChecked(Err(error)) => {
-                self.gpu = if self.hardware.gpu.is_some() {
-                    GpuState::Failed(GpuFailure::Setup)
-                } else {
-                    GpuState::Unavailable
-                };
-                log::warn!(
-                    target: "Vulkan",
-                    "Acceleration unavailable; falling back to CPU: {error:#}"
-                );
-                if !self.stopped && self.error.is_none() {
-                    self.start_transcription(cx);
-                }
-            }
             Message::GpuFallback(error) => {
-                self.gpu = GpuState::Failed(GpuFailure::Transcription);
+                self.gpu = GpuState::Failed;
                 log::warn!(
                     target: "Vulkan",
                     "Transcription failed; falling back to CPU: {error}"
@@ -3794,14 +3693,13 @@ mod tests {
     }
 
     #[test]
-    fn transcription_eta_resets_on_gpu_fallback_and_clears_on_audit() {
+    fn transcription_eta_resets_on_gpu_fallback() {
         let start = Instant::now();
         let mut job = Transcription {
             control: Arc::new(TranscriptionControl::default()),
             phase: TranscriptionPhase::LoadingModel,
             progress: 0,
             using_gpu: true,
-            parakeet_audit_pending: true,
             eta: None,
         };
 
@@ -3823,10 +3721,6 @@ mod tests {
         assert_eq!(job.recognizing_eta(), None);
         assert!(job.update_progress(10, retry_start + Duration::from_secs(14)));
         assert_eq!(job.recognizing_eta(), Some(FuzzyEta::Minutes(3)));
-
-        job.begin_audit();
-        assert!(matches!(job.phase, TranscriptionPhase::AuditingWithParakeet));
-        assert_eq!(job.recognizing_eta(), None);
     }
 
     #[test]
