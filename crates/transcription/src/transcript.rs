@@ -7,9 +7,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod hints;
 mod paragraphs;
+mod reference;
 mod refine;
 pub use hints::{MediaMetadata, TranscriptionHints};
 pub use paragraphs::{SegmentSplitMap, needs_joining_space};
+pub use reference::{UserContextMode, UserContextReport, apply_user_context};
 pub use refine::{RefineChange, RefineReport, refine};
 
 #[derive(Clone, Serialize, Deserialize)]

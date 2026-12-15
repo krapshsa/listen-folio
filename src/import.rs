@@ -512,25 +512,49 @@ fn is_ffmpeg_progress_line(line: &str) -> bool {
     .any(|prefix| trimmed.starts_with(prefix))
 }
 
+const MAX_REFERENCE_TEXT_BYTES: u64 = 512 * 1024;
+
 pub fn pick_media(owner: usize, locale: crate::i18n::Locale) -> Result<Option<PathBuf>> {
+    use crate::i18n::Text;
+    let filter = format!(
+        "{} (*.mp3;*.mp4;*.m4a)\0*.mp3;*.mp4;*.m4a\0\0",
+        locale.text(Text::SupportedMediaFilter)
+    );
+    pick_open_file(owner, locale.text(Text::ChooseMedia), &filter)
+}
+
+pub fn pick_text_file(owner: usize, locale: crate::i18n::Locale) -> Result<Option<PathBuf>> {
+    use crate::i18n::Text;
+    let filter = format!(
+        "{} (*.txt;*.md)\0*.txt;*.md\0\0",
+        locale.text(Text::ContextFileFilter)
+    );
+    pick_open_file(owner, locale.text(Text::ChooseContextFile), &filter)
+}
+
+pub fn load_reference_text(path: &Path) -> std::result::Result<String, crate::i18n::Text> {
+    use crate::i18n::Text;
+    let metadata = std::fs::metadata(path).map_err(|_| Text::ContextFileReadFailed)?;
+    if metadata.len() > MAX_REFERENCE_TEXT_BYTES {
+        return Err(Text::ContextFileTooLarge);
+    }
+    let bytes = std::fs::read(path).map_err(|_| Text::ContextFileReadFailed)?;
+    if bytes.len() as u64 > MAX_REFERENCE_TEXT_BYTES {
+        return Err(Text::ContextFileTooLarge);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Text::ContextFileReadFailed)?;
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+fn pick_open_file(owner: usize, title: &str, filter: &str) -> Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
         OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
-    use crate::i18n::Text;
-    let filter: Vec<u16> = format!(
-        "{} (*.mp3;*.mp4;*.m4a)\0*.mp3;*.mp4;*.m4a\0\0",
-        locale.text(Text::SupportedMediaFilter)
-    )
-    .encode_utf16()
-    .collect();
-    let title: Vec<u16> = locale
-        .text(Text::ChooseMedia)
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut file = vec![0u16; 32_768];
     let mut options = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,

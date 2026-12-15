@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const MAX_HINTS_TERMS: usize = 32;
+const MAX_USER_CONTEXT_TERMS: usize = 96;
+const MAX_USER_CONTEXT_SCAN_TERMS: usize = 256;
+const MAX_USER_CONTEXT_CHARS: usize = 200_000;
 const MAX_HINTS_PHRASES: usize = 4;
 const MAX_DESCRIPTION_CHARS: usize = 1200;
 const MAX_TERM_WORDS: usize = 4;
@@ -95,23 +98,138 @@ impl TranscriptionHints {
         *self = merged;
         added
     }
+
+    /// Merges high-signal terms and phrases from arbitrary user-provided notes or
+    /// reference text, placing them ahead of automatic metadata/OCR hints so they
+    /// receive top priority for ASR hotwords and post-pass refinement.
+    pub fn merge_user_context(&mut self, raw: &str) -> Vec<String> {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let bounded: String = trimmed.chars().take(MAX_USER_CONTEXT_CHARS).collect();
+        let mut scratch = HintCollector::with_max_terms(MAX_USER_CONTEXT_SCAN_TERMS);
+
+        for raw_line in bounded.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cleaned = strip_user_context_line_noise(line);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if looks_like_glossary_line(&cleaned) {
+                for item in split_glossary_items(&cleaned) {
+                    scratch.collect_user_glossary_item(item);
+                }
+            } else {
+                scratch.collect_prose(&cleaned, ProseStyle::Body);
+            }
+        }
+
+        let mut ranked: Vec<(i32, usize, String)> = scratch
+            .terms
+            .into_iter()
+            .enumerate()
+            .map(|(order, term)| {
+                let count = scratch
+                    .term_counts
+                    .get(&term.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(1);
+                let score = user_term_priority(&term, count);
+                (score, order, term)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let existing_keys: std::collections::HashSet<String> = self
+            .terms
+            .iter()
+            .map(|term| term.to_ascii_lowercase())
+            .collect();
+        let mut combined_terms: Vec<String> = Vec::with_capacity(MAX_USER_CONTEXT_TERMS);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut added = Vec::new();
+
+        for (_, _, term) in ranked {
+            if combined_terms.len() >= MAX_USER_CONTEXT_TERMS {
+                break;
+            }
+            let key = term.to_ascii_lowercase();
+            if seen.insert(key.clone()) {
+                if !existing_keys.contains(&key) {
+                    added.push(term.clone());
+                }
+                combined_terms.push(term);
+            }
+        }
+        for term in &self.terms {
+            if combined_terms.len() >= MAX_USER_CONTEXT_TERMS {
+                break;
+            }
+            let key = term.to_ascii_lowercase();
+            if seen.insert(key) {
+                combined_terms.push(term.clone());
+            }
+        }
+
+        let mut combined_phrases = scratch.phrases;
+        let mut phrase_seen: std::collections::HashSet<String> = combined_phrases
+            .iter()
+            .map(|phrase| phrase.to_ascii_lowercase())
+            .collect();
+        for phrase in &self.phrases {
+            if combined_phrases.len() >= MAX_HINTS_PHRASES {
+                break;
+            }
+            let key = phrase.to_ascii_lowercase();
+            if phrase_seen.insert(key) {
+                combined_phrases.push(phrase.clone());
+            }
+        }
+
+        self.terms = combined_terms;
+        self.phrases = combined_phrases;
+        added
+    }
 }
 
-#[derive(Default)]
 struct HintCollector {
     terms: Vec<String>,
     term_index: HashMap<String, usize>,
+    term_counts: HashMap<String, usize>,
+    max_terms: usize,
     phrases: Vec<String>,
     phrase_index: HashMap<String, usize>,
 }
 
+impl Default for HintCollector {
+    fn default() -> Self {
+        Self::with_max_terms(MAX_HINTS_TERMS)
+    }
+}
+
 impl HintCollector {
+    fn with_max_terms(max_terms: usize) -> Self {
+        Self {
+            terms: Vec::new(),
+            term_index: HashMap::new(),
+            term_counts: HashMap::new(),
+            max_terms,
+            phrases: Vec::new(),
+            phrase_index: HashMap::new(),
+        }
+    }
+
     fn from_existing(hints: &TranscriptionHints) -> Self {
-        let mut collector = Self::default();
+        let mut collector = Self::with_max_terms(hints.terms.len().max(MAX_HINTS_TERMS));
         for term in &hints.terms {
             let key = term.to_ascii_lowercase();
             if !collector.term_index.contains_key(&key) {
-                collector.term_index.insert(key, collector.terms.len());
+                collector.term_index.insert(key.clone(), collector.terms.len());
+                collector.term_counts.insert(key, 1);
                 collector.terms.push(term.clone());
             }
         }
@@ -123,6 +241,51 @@ impl HintCollector {
             }
         }
         collector
+    }
+
+    fn collect_user_glossary_item(&mut self, raw: &str) {
+        let trimmed = clean_entity_edges(raw);
+        if trimmed.is_empty() || looks_like_url_or_noise(&trimmed) {
+            return;
+        }
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() <= MAX_TERM_WORDS
+            && (has_uppercase(&trimmed)
+                || contains_cjk(&trimmed)
+                || trimmed.contains('.')
+                || trimmed.contains('-'))
+        {
+            self.add_user_term(&trimmed);
+        } else {
+            self.collect_prose(&trimmed, ProseStyle::Title);
+        }
+    }
+
+    fn add_user_term(&mut self, raw: &str) {
+        let cleaned = clean_entity_edges(raw);
+        let char_count = cleaned.chars().count();
+        if !(2..=48).contains(&char_count) || looks_like_url_or_noise(&cleaned) {
+            return;
+        }
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.is_empty() || words.len() > MAX_TERM_WORDS {
+            return;
+        }
+        if words.iter().all(|word| is_stop_word(word) || is_role_word(word)) {
+            return;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        *self.term_counts.entry(key.clone()).or_insert(0) += 1;
+        if let Some(&existing) = self.term_index.get(&key) {
+            if casing_score(&cleaned) > casing_score(&self.terms[existing]) {
+                self.terms[existing] = cleaned;
+            }
+            return;
+        }
+        if self.terms.len() < self.max_terms {
+            self.term_index.insert(key, self.terms.len());
+            self.terms.push(cleaned);
+        }
     }
     fn collect_ocr_segment(&mut self, text: &str) {
         let mut scratch = HintCollector::default();
@@ -166,13 +329,14 @@ impl HintCollector {
             return;
         }
         let key = cleaned.to_ascii_lowercase();
+        *self.term_counts.entry(key.clone()).or_insert(0) += 1;
         if let Some(&existing) = self.term_index.get(&key) {
             if casing_score(&cleaned) > casing_score(&self.terms[existing]) {
                 self.terms[existing] = cleaned;
             }
             return;
         }
-        if self.terms.len() < MAX_HINTS_TERMS {
+        if self.terms.len() < self.max_terms {
             self.term_index.insert(key, self.terms.len());
             self.terms.push(cleaned);
         }
@@ -683,14 +847,148 @@ fn is_acronym(word: &str) -> bool {
 
 fn is_camel_case(word: &str) -> bool {
     let mut saw_lower = false;
+    let mut leading_upper = 0usize;
+    let mut saw_non_upper = false;
     for ch in word.chars() {
         if ch.is_lowercase() {
+            if leading_upper >= 2 && !saw_non_upper {
+                return true;
+            }
             saw_lower = true;
-        } else if ch.is_uppercase() && saw_lower {
-            return true;
+            saw_non_upper = true;
+        } else if ch.is_uppercase() {
+            if saw_lower {
+                return true;
+            }
+            if !saw_non_upper {
+                leading_upper += 1;
+            }
+        } else {
+            saw_non_upper = true;
         }
     }
     false
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+        )
+    })
+}
+
+fn strip_user_context_line_noise(line: &str) -> String {
+    let stripped = strip_leading_timestamp(
+        line.trim_start_matches(['#', '>', '-', '*', '•', '–', '—'])
+            .trim_start(),
+    );
+    let mut out = String::with_capacity(stripped.len());
+    for word in stripped.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("www.")
+            || (word.contains('@') && word.contains('.'))
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn looks_like_glossary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 72 {
+        return false;
+    }
+    if trimmed.ends_with(['.', '?', '!', '。', '？', '！']) {
+        return false;
+    }
+    let word_count = trimmed.split_whitespace().count();
+    word_count <= 8 || trimmed.contains([',', '、', '，', ';', '；', '|'])
+}
+
+fn split_glossary_items(line: &str) -> Vec<&str> {
+    line.split([',', '、', '，', ';', '；', '|'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn user_term_priority(term: &str, count: usize) -> i32 {
+    let mut score = 0i32;
+    let words: Vec<&str> = term.split_whitespace().collect();
+    if is_camel_case(term) || term.contains('.') || (has_digit(term) && has_uppercase(term)) {
+        score += 32;
+    } else if words.len() >= 2 {
+        score += 22;
+    } else if is_acronym(term) || contains_cjk(term) {
+        score += 18;
+    } else {
+        score += 14;
+    }
+    score += ((count.saturating_sub(1)).min(3) as i32) * 4;
+    if is_very_common_entity(term) {
+        score -= 20;
+    }
+    score
+}
+
+fn is_very_common_entity(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "monday"
+            | "tuesday"
+            | "wednesday"
+            | "thursday"
+            | "friday"
+            | "saturday"
+            | "sunday"
+            | "january"
+            | "february"
+            | "march"
+            | "april"
+            | "may"
+            | "june"
+            | "july"
+            | "august"
+            | "september"
+            | "october"
+            | "november"
+            | "december"
+            | "apple"
+            | "google"
+            | "microsoft"
+            | "meta"
+            | "amazon"
+            | "windows"
+            | "linux"
+            | "iphone"
+            | "android"
+            | "youtube"
+            | "united states"
+            | "russia"
+            | "britain"
+            | "india"
+            | "china"
+            | "japan"
+            | "poland"
+            | "south korea"
+            | "europe"
+            | "supreme court"
+            | "prime minister"
+            | "financial times"
+            | "reuters"
+            | "the register"
+            | "the next web"
+            | "show notes"
+    )
 }
 
 fn is_worthy_single_word(word: &str) -> bool {

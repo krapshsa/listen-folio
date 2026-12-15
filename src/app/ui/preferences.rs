@@ -225,6 +225,9 @@ impl Workspace {
                 input.set_placeholder(locale.text(message), cx)
             });
         }
+        self.preview_context_input.update(cx, |area, cx| {
+            area.set_placeholder(locale.text(Text::PreviewContextPlaceholder), cx);
+        });
         cx.notify();
     }
 

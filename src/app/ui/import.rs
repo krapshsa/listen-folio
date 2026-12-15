@@ -201,6 +201,8 @@ impl Workspace {
             ))
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_subtitle_section(palette, loaded, item, cx))
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_context_section(palette, using_source_subtitles, cx))
             .when_some(
                 self.gpu_acceleration_notice(cx),
                 |card, notice| card.child(notice),
@@ -352,11 +354,228 @@ impl Workspace {
                 },
                 cx,
             ))
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_context_section(palette, false, cx))
             .when_some(
                 self.gpu_acceleration_notice(cx),
                 |card, notice| card.child(notice),
             )
             .child(self.preview_actions(palette, card.cancel_label, cx))
+    }
+
+    fn preview_context_section(
+        &self,
+        palette: Palette,
+        using_source_subtitles: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let char_count = self.preview_context_input.read(cx).text().trim().chars().count();
+        let has_text = char_count > 0;
+        let expanded = self.preview_context_open && !using_source_subtitles;
+        let chevron = if expanded { "▾" } else { "▸" };
+
+        if !expanded {
+            return div().child(
+                div()
+                    .id("preview-context-toggle")
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(palette.line))
+                    .bg(rgb(palette.surface))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_default()
+                    .when(!using_source_subtitles, |row| {
+                        row.tab_index(0)
+                            .focus(move |style| style.border_color(rgb(palette.ink)))
+                            .hover(move |style| style.bg(rgb(palette.hover)))
+                            .active(move |style| style.bg(rgb(palette.highlight)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_preview_context(window, cx);
+                            }))
+                    })
+                    .when(using_source_subtitles, |row| row.opacity(0.55))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .child(chevron),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.ink))
+                                            .child(self.locale.text(Text::PreviewContextLabel)),
+                                    )
+                                    .when(using_source_subtitles, |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(palette.muted))
+                                                .whitespace_normal()
+                                                .child(
+                                                    self.locale.text(
+                                                        Text::PreviewContextSkippedWithSubtitles,
+                                                    ),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(has_text && !using_source_subtitles, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.muted))
+                                .child(self.locale.with_value(Text::PreviewContextChars, char_count)),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("preview-context-toggle")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_sm()
+                            .px_1()
+                            .py_0p5()
+                            .cursor_default()
+                            .tab_index(0)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(move |style| style.border_color(rgb(palette.muted)))
+                            .hover(move |style| style.bg(rgb(palette.hover)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_preview_context(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.muted))
+                                    .child(chevron),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.ink))
+                                    .child(self.locale.text(Text::PreviewContextLabel)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(has_text, |actions| {
+                                actions.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.muted))
+                                        .child(
+                                            self.locale
+                                                .with_value(Text::PreviewContextChars, char_count),
+                                        ),
+                                )
+                            })
+                            .child(
+                                outline_button(
+                                    palette,
+                                    "preview-context-load-file",
+                                    self.locale.text(Text::PreviewContextLoadFile),
+                                )
+                                .h(px(26.))
+                                .px_2p5()
+                                .text_size(px(12.))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.choose_context_file(window, cx);
+                                })),
+                            )
+                            .when(has_text, |actions| {
+                                actions.child(
+                                    button(
+                                        palette,
+                                        "preview-context-clear",
+                                        self.locale.text(Text::PreviewContextClear),
+                                        false,
+                                    )
+                                    .h(px(26.))
+                                    .px_2()
+                                    .text_size(px(12.))
+                                    .cursor_default()
+                                    .tab_index(0)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .focus(move |style| style.border_color(rgb(palette.muted)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.clear_preview_context(cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_normal()
+                    .child(self.locale.text(Text::PreviewContextHint)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(palette.outline))
+                    .bg(rgb(palette.surface))
+                    .text_size(px(13.))
+                    .child(self.preview_context_input.clone()),
+            )
+            .when_some(self.preview_context_error, |section, err| {
+                section.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.danger))
+                        .whitespace_normal()
+                        .child(self.locale.text(err)),
+                )
+            })
     }
 
     fn preview_model_section(

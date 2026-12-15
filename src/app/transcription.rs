@@ -197,6 +197,7 @@ pub(super) struct TranscriptionRequest {
     pub engine_flavor: EngineFlavor,
     pub cpu_threads: usize,
     pub video_ocr: bool,
+    pub user_context: Option<String>,
     pub control: Arc<TranscriptionControl>,
 }
 
@@ -211,10 +212,22 @@ impl TranscriptionRequest {
             .duration
             .or_else(|| audio::duration(&self.audio.path).ok().flatten());
         let mut hints = self.audio.hints.clone();
-        if !has_source_subtitles
-            && let Some(video_duration) = duration
-        {
-            self.enrich_hints_with_video_ocr(&mut hints, video_duration);
+        if !has_source_subtitles {
+            if let Some(context) = self.user_context.as_deref() {
+                let added = hints.merge_user_context(context);
+                if !added.is_empty() {
+                    let preview: Vec<&str> = added.iter().take(8).map(String::as_str).collect();
+                    log::info!(
+                        target: "Transcription",
+                        "Extracted {} terms from user context ({}).",
+                        added.len(),
+                        preview.join(", ")
+                    );
+                }
+            }
+            if let Some(video_duration) = duration {
+                self.enrich_hints_with_video_ocr(&mut hints, video_duration);
+            }
         }
 
         let (transcript, gpu) = self.recognize(sender, duration, &hints)?;
@@ -239,34 +252,50 @@ impl TranscriptionRequest {
 
     fn post_process(
         &self,
-        transcript: Transcript,
+        mut transcript: Transcript,
         hints: &transcript::TranscriptionHints,
     ) -> Transcript {
+        if let Some(context) = self.user_context.as_deref().filter(|s| !s.trim().is_empty()) {
+            if self.control.cancelled() {
+                return transcript.into_readable_paragraphs();
+            }
+            let report = transcript::apply_user_context(&mut transcript, context, hints);
+            let pct = (report.coverage() * 100.0).round() as u32;
+            match report.mode {
+                Some(transcript::UserContextMode::ReferenceTranscript) => {
+                    log::info!(
+                        target: "Transcription",
+                        "User context aligned as reference transcript ({pct}% match, {}/{} words).",
+                        report.matched_asr_words,
+                        report.total_asr_words
+                    );
+                }
+                Some(transcript::UserContextMode::PartialReference) => {
+                    log::info!(
+                        target: "Transcription",
+                        "User context partially aligned ({pct}% match, {}/{} words).",
+                        report.matched_asr_words,
+                        report.total_asr_words
+                    );
+                }
+                Some(transcript::UserContextMode::NotesOnly) | None => {
+                    log::info!(
+                        target: "Transcription",
+                        "User context used as notes/keywords ({pct}% verbatim overlap)."
+                    );
+                }
+            }
+            log_refine_changes(&report.refine_report);
+            return transcript;
+        }
+
         let mut transcript = transcript.into_readable_paragraphs();
         if self.control.cancelled() {
             return transcript;
         }
 
         let report = transcript::refine(&mut transcript, hints);
-        if !report.changes.is_empty() {
-            let preview: Vec<String> = report
-                .changes
-                .iter()
-                .take(5)
-                .map(|change| {
-                    format!(
-                        "{} -> {} [{}]",
-                        change.original, change.replacement, change.reason
-                    )
-                })
-                .collect();
-            log::info!(
-                target: "Transcription",
-                "Auto-corrected {} proper nouns or phrases ({}).",
-                report.changes.len(),
-                preview.join(", ")
-            );
-        }
+        log_refine_changes(&report);
         transcript
     }
 
@@ -347,6 +376,28 @@ impl TranscriptionRequest {
             ready,
         )?;
         Ok((transcript, false))
+    }
+}
+
+fn log_refine_changes(report: &transcript::RefineReport) {
+    if !report.changes.is_empty() {
+        let preview: Vec<String> = report
+            .changes
+            .iter()
+            .take(5)
+            .map(|change| {
+                format!(
+                    "{} -> {} [{}]",
+                    change.original, change.replacement, change.reason
+                )
+            })
+            .collect();
+        log::info!(
+            target: "Transcription",
+            "Auto-corrected {} proper nouns or phrases ({}).",
+            report.changes.len(),
+            preview.join(", ")
+        );
     }
 }
 

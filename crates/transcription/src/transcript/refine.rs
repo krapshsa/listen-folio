@@ -578,6 +578,9 @@ fn matches_single_or_split_entity(span: &[Word], entity: &EntityCandidate) -> bo
         return false;
     }
 
+    if span.len() > 1 && joined == entity.joined_norm {
+        return any_capitalized || !all_common;
+    }
     if joined == entity.joined_norm
         || joined.len() < 4
         || joined.len().abs_diff(entity.joined_norm.len()) > 3

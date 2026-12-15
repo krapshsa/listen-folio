@@ -483,14 +483,14 @@ impl Render for TextInput {
     }
 }
 
-fn key_blocked_during_ime(ctrl_or_cmd: bool, key: &str) -> bool {
+pub(super) fn key_blocked_during_ime(ctrl_or_cmd: bool, key: &str) -> bool {
     matches!(
         key,
-        "enter" | "escape" | "backspace" | "delete" | "left" | "right" | "home" | "end"
+        "enter" | "escape" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end"
     ) || (ctrl_or_cmd && matches!(key, "a" | "c" | "x" | "v"))
 }
 
-fn text_runs(
+pub(super) fn text_runs(
     text_len: usize,
     marked: Option<Range<usize>>,
     font: Font,

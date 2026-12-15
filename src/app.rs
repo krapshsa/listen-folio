@@ -32,6 +32,7 @@ mod document;
 mod history;
 mod motion;
 mod subtitles;
+mod text_area;
 mod text_input;
 mod theme;
 mod transcription;
@@ -200,6 +201,7 @@ enum Message {
     DownloadedBytes(ModelKind, u64, u64),
     Downloaded(ModelKind, u64, anyhow::Result<PathBuf>),
     Picked(anyhow::Result<Option<PathBuf>>),
+    PickedContext(anyhow::Result<Option<PathBuf>>),
     PreviewLoaded(u64, anyhow::Result<import::RemotePreview>),
     Preparing(import::Preparation),
     MediaPrepared(anyhow::Result<(import::Audio, Option<Duration>)>),
@@ -529,6 +531,10 @@ pub struct Workspace {
     settings_button_focus: FocusHandle,
     url_input: Entity<text_input::TextInput>,
     preview_title_input: Entity<text_input::TextInput>,
+    preview_context_input: Entity<text_area::TextArea>,
+    preview_context_open: bool,
+    preview_context_error: Option<Text>,
+    pending_user_context: Option<String>,
     preview_request: u64,
     url_preview: Option<UrlPreview>,
     word_input: Entity<text_input::TextInput>,
@@ -759,6 +765,13 @@ impl Workspace {
             )
             .with_tab_stop()
         });
+        let preview_context_input = cx.new(|cx| {
+            text_area::TextArea::with_placeholder(
+                locale.text(Text::PreviewContextPlaceholder),
+                theme.palette(),
+                cx,
+            )
+        });
         let word_input = cx.new(|cx| {
             text_input::TextInput::with_placeholder(
                 locale.text(Text::CorrectionPlaceholder),
@@ -788,6 +801,15 @@ impl Workspace {
         cx.subscribe(
             &preview_title_input,
             |view, _, _: &text_input::Cancelled, cx| view.cancel_url_preview(cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &preview_context_input,
+            window,
+            |view, _, _: &text_area::Cancelled, window, cx| {
+                window.focus(&view.focus, cx);
+                cx.notify();
+            },
         )
         .detach();
         cx.subscribe(&word_input, |view, _, _: &text_input::Submitted, cx| {
@@ -860,6 +882,10 @@ impl Workspace {
             settings_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             url_input,
             preview_title_input,
+            preview_context_input,
+            preview_context_open: false,
+            preview_context_error: None,
+            pending_user_context: None,
             preview_request: 0,
             url_preview: None,
             word_input,
@@ -1066,6 +1092,8 @@ impl Workspace {
         ] {
             input.update(cx, |input, cx| input.set_palette(palette, cx));
         }
+        self.preview_context_input
+            .update(cx, |area, cx| area.set_palette(palette, cx));
     }
 
     fn can_switch_history(&self) -> bool {
@@ -1298,7 +1326,7 @@ impl Workspace {
             self.import_error(Text::UnsupportedFile, cx);
             return;
         };
-        self.clear_for_preview();
+        self.clear_for_preview(cx);
         let duration = matches!(format, import::Format::Mp3)
             .then(|| listenfolio_transcription::audio::duration(path).ok().flatten())
             .flatten();
@@ -1319,13 +1347,57 @@ impl Workspace {
         cx.notify();
     }
 
-    fn clear_for_preview(&mut self) {
+    fn choose_context_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_import() || self.url_preview.is_none() {
+            return;
+        }
+        self.picker_open = true;
+        self.preview_context_error = None;
+        let sender = self.sender.clone();
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize,
+            _ => 0,
+        };
+        let locale = self.locale;
+        cx.background_executor()
+            .spawn(async move {
+                let _ = sender.try_send(Message::PickedContext(import::pick_text_file(
+                    owner, locale,
+                )));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn toggle_preview_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_context_open = !self.preview_context_open;
+        if self.preview_context_open {
+            self.preview_context_input
+                .update(cx, |area, cx| area.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn clear_preview_context(&mut self, cx: &mut Context<Self>) {
+        self.preview_context_input
+            .update(cx, |area, cx| area.clear(cx));
+        self.preview_context_error = None;
+        cx.notify();
+    }
+
+    fn clear_for_preview(&mut self, cx: &mut Context<Self>) {
         self.cancel_url_preview_inner();
         self.error = None;
         self.url_error = None;
         self.stopped = false;
         self.source = None;
         self.audio = None;
+        self.preview_context_open = false;
+        self.preview_context_error = None;
+        self.pending_user_context = None;
+        self.preview_context_input
+            .update(cx, |area, cx| area.clear(cx));
     }
 
     fn import_error(&mut self, error: Text, cx: &mut Context<Self>) {
@@ -1352,7 +1424,7 @@ impl Workspace {
     }
 
     fn open_mp3_preview(&mut self, url: url::Url, name: String, cx: &mut Context<Self>) {
-        self.clear_for_preview();
+        self.clear_for_preview(cx);
         let default_title = Path::new(&name)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -1367,7 +1439,7 @@ impl Workspace {
     }
 
     fn start_url_preview(&mut self, source: import::Source, cx: &mut Context<Self>) {
-        self.clear_for_preview();
+        self.clear_for_preview(cx);
         self.preview_request = self.preview_request.wrapping_add(1);
         let request_id = self.preview_request;
         let control = Arc::new(TranscriptionControl::default());
@@ -1396,6 +1468,11 @@ impl Workspace {
         self.cancel_url_preview_inner();
         self.error = None;
         self.video_ocr_save_failed = false;
+        self.preview_context_open = false;
+        self.preview_context_error = None;
+        self.pending_user_context = None;
+        self.preview_context_input
+            .update(cx, |area, cx| area.clear(cx));
         cx.notify();
     }
 
@@ -1461,6 +1538,8 @@ impl Workspace {
             return;
         };
         let typed_title = self.preview_title_input.read(cx).text().trim().to_owned();
+        let raw_context = self.preview_context_input.read(cx).text().trim().to_owned();
+        let user_context = (!raw_context.is_empty()).then_some(raw_context);
         match preview {
             UrlPreview::Ready(loaded) => {
                 let Some(item) = loaded.current_item() else {
@@ -1480,13 +1559,14 @@ impl Workspace {
                 } else {
                     None
                 };
+                let context_for_job = subtitle_lang.is_none().then_some(user_context).flatten();
                 let options = import::RemoteOptions {
                     title: Some(title),
                     subtitle_lang,
                     hints: (!item.hints.is_empty()).then(|| Box::new(item.hints.clone())),
                 };
                 let source = loaded.preview.source.with_preview_options(item, options);
-                self.accept_source(source, cx);
+                self.accept_source(source, context_for_job, cx);
             }
             UrlPreview::LocalReady(local) => {
                 let title = (!typed_title.is_empty()).then_some(typed_title);
@@ -1495,6 +1575,7 @@ impl Workspace {
                         path: local.path,
                         title,
                     },
+                    user_context,
                     cx,
                 );
             }
@@ -1506,6 +1587,7 @@ impl Workspace {
                         name: mp3.name,
                         title,
                     },
+                    user_context,
                     cx,
                 );
             }
@@ -1517,9 +1599,15 @@ impl Workspace {
         }
     }
 
-    fn accept_source(&mut self, source: import::Source, cx: &mut Context<Self>) {
+    fn accept_source(
+        &mut self,
+        source: import::Source,
+        user_context: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         log::info!(target: "Import", "Imported {}.", source.label(Locale::English));
         self.reset_document(cx);
+        self.pending_user_context = user_context;
         self.source = Some(source);
         self.start_transcription(cx);
         cx.notify();
@@ -1561,6 +1649,11 @@ impl Workspace {
         self.url_input.update(cx, |input, cx| input.clear(cx));
         self.preview_title_input
             .update(cx, |input, cx| input.clear(cx));
+        self.preview_context_input
+            .update(cx, |area, cx| area.clear(cx));
+        self.preview_context_open = false;
+        self.preview_context_error = None;
+        self.pending_user_context = None;
         self.export_menu_open = false;
         self.speed_menu_open = false;
         self.speed_slider_dragging = false;
@@ -1788,6 +1881,7 @@ impl Workspace {
             engine_flavor,
             cpu_threads: self.hardware.cpu_threads,
             video_ocr: self.video_ocr_enabled,
+            user_context: self.pending_user_context.clone(),
             control,
         };
         let sender = self.sender.clone();
@@ -2254,6 +2348,29 @@ impl Workspace {
                     Err(error) => {
                         log::warn!(target: "Import", "{error:#}");
                         self.import_error(Text::PickerFailed, cx);
+                    }
+                }
+            }
+            Message::PickedContext(result) => {
+                self.picker_open = false;
+                match result {
+                    Ok(Some(path)) => match import::load_reference_text(&path) {
+                        Ok(text) => {
+                            self.preview_context_input
+                                .update(cx, |area, cx| area.set_text(&text, cx));
+                            self.preview_context_open = true;
+                            self.preview_context_error = None;
+                        }
+                        Err(err) => {
+                            self.preview_context_open = true;
+                            self.preview_context_error = Some(err);
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::warn!(target: "Import", "{error:#}");
+                        self.preview_context_open = true;
+                        self.preview_context_error = Some(Text::PickerFailed);
                     }
                 }
             }
