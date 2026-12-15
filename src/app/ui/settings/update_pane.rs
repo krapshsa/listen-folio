@@ -20,6 +20,9 @@ use gpui::{prelude::*, *};
 impl Workspace {
     pub(super) fn update_settings_section(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
+        if !update::supports_updates() {
+            return self.local_build_updates_section(palette);
+        }
         let busy = self.app_update.is_busy()
             || matches!(self.app_update, AppUpdateState::ReadyToRestart { .. });
         let check_label = if matches!(self.app_update, AppUpdateState::Checking) {
@@ -67,6 +70,46 @@ impl Workspace {
                     self.locale.text(Text::AutoCheckUpdatesSaveFailed),
                 ))
             })
+    }
+
+    fn local_build_updates_section(&self, palette: Palette) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_heading(
+                palette,
+                self.locale.text(Text::AppUpdates),
+                self.locale.text(Text::AppUpdatesHint),
+            ))
+            .child(
+                status_panel_frame(palette)
+                    .child(status_header_row(
+                        palette,
+                        self.current_version_label(),
+                        Some(self.locale.text(Text::LocalBuildBadge).into()),
+                        Tone::Neutral,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.muted))
+                            .whitespace_normal()
+                            .child(self.locale.text(Text::LocalBuildUpdatesDisabled)),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .child(external_release_link(
+                                palette,
+                                "settings-open-github-releases",
+                                self.locale.text(Text::OpenGitHubReleases),
+                                update::RELEASES_PAGE_URL.to_owned(),
+                            )),
+                    ),
+            )
     }
 
     fn current_version_label(&self) -> String {

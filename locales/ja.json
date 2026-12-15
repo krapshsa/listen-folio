@@ -400,6 +400,8 @@
   "RetryUpdate": "再試行",
   "SettingsUpdateAvailableTip": "設定 · 新バージョン v{} あり",
   "SettingsUpdateReadyTip": "設定 · バージョン v{} の準備完了",
+  "LocalBuildBadge": "ローカルビルド",
+  "LocalBuildUpdatesDisabled": "ソースからのローカルビルドです。上書きを防ぐため自動アップデートは無効になっています。",
   "VideoOcrSection": "動画内の文字認識（OCR）",
   "VideoOcrSectionHint": "字幕のない動画を文字起こしする際、Windows 内蔵のオフライン OCR で画面上の固有名詞を読み取りスペル精度を高めます。処理はすべてローカルメモリ内で行われ、アップロードや画像の保存は行いません。",
   "VideoOcrToggleLabel": "ローカル動画 OCR で固有名詞を補助",

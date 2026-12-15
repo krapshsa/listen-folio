@@ -400,6 +400,8 @@
   "RetryUpdate": "重試",
   "SettingsUpdateAvailableTip": "設定 · 發現新版本 v{}",
   "SettingsUpdateReadyTip": "設定 · 新版本 v{} 已就緒",
+  "LocalBuildBadge": "本地建置",
+  "LocalBuildUpdatesDisabled": "此為本地原始碼建置，已停用自動更新，避免覆寫自編版本。",
   "VideoOcrSection": "影片畫面文字辨識（OCR）",
   "VideoOcrSectionHint": "轉錄無字幕影片時，使用 Windows 內建離線 OCR 讀取畫面上的專有名詞以修正拼字。所有處理皆在本機記憶體完成，不會上傳雲端，也不會儲存截圖。",
   "VideoOcrToggleLabel": "使用本機影片 OCR 輔助專有名詞",

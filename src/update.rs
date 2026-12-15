@@ -21,6 +21,22 @@ use std::{
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const RELEASES_PAGE_URL: &str = "https://github.com/krapshsa/listen-folio/releases";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildChannel {
+    Local,
+    Official,
+}
+
+pub(crate) const BUILD_CHANNEL: BuildChannel = if cfg!(feature = "official-release") {
+    BuildChannel::Official
+} else {
+    BuildChannel::Local
+};
+
+pub(crate) const fn supports_updates() -> bool {
+    matches!(BUILD_CHANNEL, BuildChannel::Official)
+}
+
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/krapshsa/listen-folio/releases/latest";
 const RELEASE_PAGE_PREFIX: &str = "https://github.com/krapshsa/listen-folio/releases/";
@@ -200,7 +216,7 @@ fn save_auto_check_to(directory: &Path, enabled: bool) -> io::Result<()> {
 
 /// Checks GitHub Releases for a newer stable release than `CURRENT_VERSION`.
 pub(crate) fn check_for_updates() -> std::result::Result<CheckOutcome, UpdateError> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    if !supports_updates() || !cfg!(all(windows, target_arch = "x86_64")) {
         return Ok(CheckOutcome::UpToDate);
     }
     let current = SemVer::parse(CURRENT_VERSION).ok_or_else(|| {
@@ -225,6 +241,12 @@ pub(crate) fn download_and_stage(
     release: &ReleaseInfo,
     mut on_progress: impl FnMut(UpdateProgress),
 ) -> std::result::Result<StagedUpdate, UpdateError> {
+    if !supports_updates() {
+        return Err(UpdateError::new(
+            UpdateFailure::Generic,
+            anyhow!("Automatic update downloads are disabled in local builds"),
+        ));
+    }
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(UpdateError::new(
             UpdateFailure::Generic,
@@ -1511,5 +1533,35 @@ mod tests {
             classify_download_error(network).kind,
             UpdateFailure::Network
         );
+    }
+
+    #[test]
+    fn build_channel_matches_official_release_feature() {
+        if cfg!(feature = "official-release") {
+            assert_eq!(BUILD_CHANNEL, BuildChannel::Official);
+            assert!(supports_updates());
+        } else {
+            assert_eq!(BUILD_CHANNEL, BuildChannel::Local);
+            assert!(!supports_updates());
+        }
+    }
+
+    #[test]
+    fn local_build_disables_update_checks_and_downloads() {
+        if supports_updates() {
+            return;
+        }
+        assert_eq!(check_for_updates().unwrap(), CheckOutcome::UpToDate);
+        let release = ReleaseInfo {
+            version: "9.9.9".to_owned(),
+            html_url: RELEASES_PAGE_URL.to_owned(),
+            download_url: format!("{DOWNLOAD_URL_PREFIX}v9.9.9/{WINDOWS_ASSET_NAME}"),
+            sha256: "a".repeat(64),
+            asset_size: Some(1024),
+            notes: None,
+        };
+        let err = download_and_stage(&release, |_| panic!("unexpected progress callback"))
+            .unwrap_err();
+        assert_eq!(err.kind, UpdateFailure::Generic);
     }
 }

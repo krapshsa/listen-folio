@@ -1,5 +1,6 @@
 param(
-    [string] $OutputPath
+    [string] $OutputPath,
+    [switch] $OfficialRelease
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,19 @@ foreach ($name in $buildEnv.Keys) {
     [Environment]::SetEnvironmentVariable($name, $buildEnv[$name], 'Process')
 }
 try {
-    cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --release --locked -p listenfolio --target x86_64-pc-windows-msvc --target-dir $target
+    $cargoArgs = @(
+        'build',
+        '--manifest-path', (Join-Path $repo 'Cargo.toml'),
+        '--release',
+        '--locked',
+        '-p', 'listenfolio',
+        '--target', 'x86_64-pc-windows-msvc',
+        '--target-dir', $target
+    )
+    if ($OfficialRelease) {
+        $cargoArgs += @('--features', 'official-release')
+    }
+    & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     foreach ($name in $previousEnv.Keys) {

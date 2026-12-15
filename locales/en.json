@@ -400,6 +400,8 @@
   "RetryUpdate": "Retry",
   "SettingsUpdateAvailableTip": "Settings · Update v{} available",
   "SettingsUpdateReadyTip": "Settings · Update v{} ready to install",
+  "LocalBuildBadge": "Local build",
+  "LocalBuildUpdatesDisabled": "Built from source. Automatic updates are disabled so local builds are not overwritten by GitHub Releases.",
   "VideoOcrSection": "Video text recognition (OCR)",
   "VideoOcrSectionHint": "Uses built-in offline Windows OCR on sampled frames to improve proper-noun spelling when no subtitles are used. Processed locally in memory without uploading or saving frames.",
   "VideoOcrToggleLabel": "Use local video OCR for proper nouns",

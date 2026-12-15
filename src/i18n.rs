@@ -481,6 +481,8 @@ define_texts! {
     RetryUpdate,
     SettingsUpdateAvailableTip,
     SettingsUpdateReadyTip,
+    LocalBuildBadge,
+    LocalBuildUpdatesDisabled,
     VideoOcrSection,
     VideoOcrSectionHint,
     VideoOcrToggleLabel,

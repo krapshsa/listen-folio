@@ -151,7 +151,7 @@ jobs:
           if (!(Test-Path -LiteralPath $env:VULKAN_WORKER_PATH -PathType Leaf)) {
             throw 'The build requires a Vulkan worker executable.'
           }
-          .\scripts\build-windows-package.ps1
+          .\scripts\build-windows-package.ps1 -OfficialRelease
           if ($LASTEXITCODE -ne 0) { throw 'Windows application packaging failed.' }
 
       - name: Inspect ZIP contents and verify the Vulkan worker

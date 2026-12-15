@@ -689,27 +689,32 @@ impl Workspace {
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
         Self::spawn_tool_checks(&sender, tool_check_generation, cx);
-        let auto_check_updates = update::load_auto_check();
         executor
             .spawn(async move {
                 update::cleanup_stale_updates();
             })
             .detach();
-        let app_update = if auto_check_updates {
-            let update_sender = sender.clone();
-            executor
-                .spawn(async move {
-                    let result = update::check_for_updates();
-                    let _ = update_sender.try_send(Message::AppUpdateChecked(
-                        0,
-                        UpdateCheckTrigger::Automatic,
-                        result,
-                    ));
-                })
-                .detach();
-            AppUpdateState::Checking
+        let (auto_check_updates, app_update) = if update::supports_updates() {
+            let auto_check = update::load_auto_check();
+            let state = if auto_check {
+                let update_sender = sender.clone();
+                executor
+                    .spawn(async move {
+                        let result = update::check_for_updates();
+                        let _ = update_sender.try_send(Message::AppUpdateChecked(
+                            0,
+                            UpdateCheckTrigger::Automatic,
+                            result,
+                        ));
+                    })
+                    .detach();
+                AppUpdateState::Checking
+            } else {
+                AppUpdateState::Idle
+            };
+            (auto_check, state)
         } else {
-            AppUpdateState::Idle
+            (false, AppUpdateState::Idle)
         };
         let gpu = if let Some(worker) = gpu_worker {
             let sender = sender.clone();
@@ -1115,7 +1120,7 @@ impl Workspace {
     }
 
     fn check_app_updates(&mut self, cx: &mut Context<Self>) {
-        if self.app_update.is_busy() {
+        if !update::supports_updates() || self.app_update.is_busy() {
             return;
         }
         self.app_update_generation = self.app_update_generation.wrapping_add(1);
@@ -1136,7 +1141,7 @@ impl Workspace {
     }
 
     fn download_app_update(&mut self, cx: &mut Context<Self>) {
-        if self.app_update.is_busy() {
+        if !update::supports_updates() || self.app_update.is_busy() {
             return;
         }
         let Some(release) = self.app_update.take_release() else {
@@ -1164,7 +1169,7 @@ impl Workspace {
     }
 
     fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
-        if !self.can_apply_app_update() {
+        if !update::supports_updates() || !self.can_apply_app_update() {
             return;
         }
         let AppUpdateState::ReadyToRestart {
@@ -1185,6 +1190,9 @@ impl Workspace {
     }
 
     fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        if !update::supports_updates() {
+            return;
+        }
         let next = !self.auto_check_updates;
         if let Err(error) = update::save_auto_check(next) {
             log::warn!(target: "Update", "Failed to save auto-update preference: {error}");

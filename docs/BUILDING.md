@@ -154,6 +154,8 @@ Keeping `target\release\listenfolio-vulkan.exe` next to `target\release\listenfo
 .\scripts\verify-windows-packages.ps1
 ```
 
+Local builds disable automatic GitHub Releases updates by default; pass `-OfficialRelease` to `scripts/build-windows-package.ps1` only when packaging official release builds.
+
 ## 5. Common Troubleshooting
 
 - **`cmake` not found in PowerShell**: Visual Studio's bundled CMake is not added to the global `PATH`. Install standalone `Kitware.CMake` (which adds `C:\Program Files\CMake\bin` to `PATH`) and open a new terminal.
