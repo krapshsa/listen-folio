@@ -21,20 +21,8 @@ use std::{
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const RELEASES_PAGE_URL: &str = "https://github.com/krapshsa/listen-folio/releases";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BuildChannel {
-    Local,
-    Official,
-}
-
-pub(crate) const BUILD_CHANNEL: BuildChannel = if cfg!(feature = "official-release") {
-    BuildChannel::Official
-} else {
-    BuildChannel::Local
-};
-
 pub(crate) const fn supports_updates() -> bool {
-    matches!(BUILD_CHANNEL, BuildChannel::Official)
+    cfg!(feature = "official-release")
 }
 
 const LATEST_RELEASE_API: &str =
@@ -1121,10 +1109,8 @@ fn verify_staged_file_hashes(
 ) -> Result<()> {
     for (name, expected_sha) in PACKAGE_FILES.iter().zip(expected.iter()) {
         let path = staged_dir.join(name);
-        let file = File::open(&path)
-            .with_context(|| format!("Extracted update file not found: {}", path.display()))?;
-        let actual_sha = mirror::sha256_reader(file)
-            .with_context(|| format!("Failed to read extracted update file: {}", path.display()))?;
+        let actual_sha = mirror::sha256_file(&path)
+            .with_context(|| format!("Failed to hash extracted update file: {}", path.display()))?;
         ensure!(
             actual_sha.eq_ignore_ascii_case(expected_sha),
             "SHA-256 verification failed for staged update file {name}"
@@ -1532,13 +1518,7 @@ mod tests {
 
     #[test]
     fn build_channel_matches_official_release_feature() {
-        if cfg!(feature = "official-release") {
-            assert_eq!(BUILD_CHANNEL, BuildChannel::Official);
-            assert!(supports_updates());
-        } else {
-            assert_eq!(BUILD_CHANNEL, BuildChannel::Local);
-            assert!(!supports_updates());
-        }
+        assert_eq!(supports_updates(), cfg!(feature = "official-release"));
     }
 
     #[test]

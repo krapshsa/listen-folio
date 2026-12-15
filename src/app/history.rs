@@ -675,7 +675,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel_history_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.take_confirming_history_delete() {
+        if let Some(target) = take_confirming_delete(&mut self.history_deletion, false) {
             window.focus(&target.return_focus, cx);
             self.save_vocabulary(cx);
             cx.notify();
@@ -724,10 +724,6 @@ impl Workspace {
             fallback
         };
         window.focus(next, cx);
-    }
-
-    fn take_confirming_history_delete(&mut self) -> Option<HistoryTarget> {
-        take_confirming_delete(&mut self.history_deletion, false)
     }
 
     fn delete_history(
@@ -1767,7 +1763,7 @@ mod tests {
         let webm_file = sandbox.path().join("source.webm");
         fs::write(&audio_file, b"mp3")?;
         fs::write(&webm_file, b"webm")?;
-        let audio = Audio::from_archive(audio_file, Some(webm_file.clone()), TranscriptionHints::default());
+        let audio = Audio::from_archive(audio_file, Some(webm_file), TranscriptionHints::default());
         let transcript = Transcript {
             duration: Duration::from_secs(3),
             segments: Vec::new(),

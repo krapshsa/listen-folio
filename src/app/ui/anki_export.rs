@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(summaries[0].card_count, 3);
         assert!(selected.contains(&entry.folder));
 
-        reconcile_stored_summary(&mut summaries, &mut selected, &mut include_unsaved, entry.clone(), 4);
+        reconcile_stored_summary(&mut summaries, &mut selected, &mut include_unsaved, entry, 4);
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].card_count, 4);
         Ok(())

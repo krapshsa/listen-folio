@@ -101,8 +101,6 @@ impl TranscriptionControl {
 }
 
 pub struct WordPiece {
-    pub offset: usize,
-    pub piece_len: usize,
     pub text: String,
     pub space_before: bool,
 }
@@ -111,14 +109,12 @@ pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
     let mut words: Vec<WordPiece> = Vec::new();
     let mut prefix = String::new();
     let mut space_before = false;
-    for (offset, piece) in text.split_word_bound_indices() {
+    for piece in text.split_word_bounds() {
         if piece.chars().all(char::is_whitespace) {
             space_before = !words.is_empty();
         } else if piece.chars().any(char::is_alphanumeric) {
             prefix.push_str(piece);
             words.push(WordPiece {
-                offset,
-                piece_len: piece.len(),
                 text: std::mem::take(&mut prefix),
                 space_before,
             });

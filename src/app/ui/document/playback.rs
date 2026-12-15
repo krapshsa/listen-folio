@@ -17,6 +17,7 @@ const SPEED_SLIDER_THUMB: f32 = 14.;
 const SPEED_POPOVER_WIDTH: Pixels = px(336.);
 const SPEED_EPSILON: f32 = 1e-3;
 
+#[derive(Clone, Copy)]
 struct SpeedStepButton {
     id: &'static str,
     glyph: &'static str,
@@ -223,7 +224,7 @@ impl Workspace {
                                 .text_color(rgb(palette.ink))
                                 .child(format!("{speed:.2}x")),
                         )
-                        .child(self.speed_slider_row(palette, speed, slider_bounds, cx))
+                        .child(self.speed_slider_row(palette, speed, &slider_bounds, cx))
                         .child(self.speed_preset_row(palette, speed, cx)),
                 ),
         )
@@ -233,7 +234,7 @@ impl Workspace {
         &self,
         palette: Palette,
         speed: f32,
-        slider_bounds: Rc<Cell<Bounds<Pixels>>>,
+        slider_bounds: &Rc<Cell<Bounds<Pixels>>>,
         cx: &Context<Self>,
     ) -> Div {
         let at_min = speed <= MIN_PLAYBACK_SPEED + SPEED_EPSILON;
@@ -302,12 +303,12 @@ impl Workspace {
         &self,
         palette: Palette,
         speed: f32,
-        bounds: Rc<Cell<Bounds<Pixels>>>,
+        bounds: &Rc<Cell<Bounds<Pixels>>>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let ratio = speed_to_ratio(speed);
-        let measured = Rc::clone(&bounds);
-        let click_bounds = Rc::clone(&bounds);
+        let measured = Rc::clone(bounds);
+        let click_bounds = Rc::clone(bounds);
         div()
             .on_children_prepainted(move |children, _, _| {
                 if let Some(track) = children.first() {

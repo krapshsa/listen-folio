@@ -68,13 +68,10 @@ impl Tool {
     }
 
     fn executable(self) -> &'static str {
-        match (self, cfg!(windows)) {
-            (Self::Ffmpeg, true) => "ffmpeg.exe",
-            (Self::Ffmpeg, false) => "ffmpeg",
-            (Self::YtDlp, true) => "yt-dlp.exe",
-            (Self::YtDlp, false) => "yt-dlp",
-            (Self::QuickJs, true) => "qjs.exe",
-            (Self::QuickJs, false) => "qjs",
+        match self {
+            Self::Ffmpeg => "ffmpeg.exe",
+            Self::YtDlp => "yt-dlp.exe",
+            Self::QuickJs => "qjs.exe",
         }
     }
 

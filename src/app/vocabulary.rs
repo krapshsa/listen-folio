@@ -373,7 +373,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_import() || self.saving_document {
+        if !self.can_import() {
             return;
         }
         if self

@@ -144,7 +144,7 @@ pub fn models_root() -> Result<PathBuf> {
     Ok(app_dirs::data_dir()?.join("models").join("transcribe2"))
 }
 
-pub fn engine_dir(flavor: EngineFlavor) -> Result<PathBuf> {
+fn engine_dir(flavor: EngineFlavor) -> Result<PathBuf> {
     Ok(models_root()?.join(flavor.dir_name()))
 }
 
@@ -205,6 +205,7 @@ pub fn remove_all_engines() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub struct TranscribeOptions<'a> {
     pub executable: &'a Path,
     pub model: &'a Path,

@@ -1,7 +1,7 @@
-use futures_lite::io::{AsyncRead, AsyncSeek, AsyncWrite};
+use futures_lite::io::{AsyncRead, AsyncSeek};
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -17,24 +17,6 @@ impl AsyncRead for SyncFile {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         Poll::Ready(self.0.read(buf))
-    }
-}
-
-impl AsyncWrite for SyncFile {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.0.write(buf))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.0.flush())
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.0.flush())
     }
 }
 

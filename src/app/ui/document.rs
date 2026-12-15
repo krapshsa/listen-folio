@@ -1,4 +1,7 @@
-use super::{Palette, button, error_banner, outline_button, progress, text_tooltip, timestamp};
+use super::{
+    DownloadProgress, Palette, button, download_progress, error_banner, outline_button,
+    text_tooltip, timestamp,
+};
 use crate::app::{
     Document, ExportFormat, HistoryRename, RenameLocation, RenameState, VIDEO_FEEDBACK_DURATION,
     VideoPlaybackFeedback, Workspace,
@@ -215,7 +218,6 @@ impl Workspace {
                                         workspace: entity.clone(),
                                         palette,
                                         row,
-                                        show_top_border: true,
                                     }
                                     .render(
                                         active_column,
@@ -893,7 +895,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .py_3()
-            .child(progress(palette, ratio))
+            .child(download_progress(palette, DownloadProgress::Determinate(ratio)))
             .when_some(duration, |bar, duration| {
                 let limit = duration.saturating_sub(Duration::from_millis(50));
                 bar.cursor_pointer()

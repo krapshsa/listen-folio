@@ -249,7 +249,7 @@ impl ChildLog {
         self.file.as_file().try_clone()
     }
 
-    pub fn poll(&mut self) {
+    fn poll(&mut self) {
         self.poll_with(|_| true);
     }
 

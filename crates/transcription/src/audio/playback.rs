@@ -12,7 +12,7 @@ pub struct Player {
     stream: OutputStream,
     offset: Duration,
     speed: f32,
-    stretch: Option<Arc<StretchControl>>,
+    stretch: Arc<StretchControl>,
 }
 
 impl Player {
@@ -20,43 +20,28 @@ impl Player {
         let mut stream = OutputStreamBuilder::open_default_stream()
             .context("Failed to open audio output device")?;
         stream.log_on_drop(false);
-        let mut player = Self {
-            sink: Sink::connect_new(stream.mixer()),
+        let speed = 1.0;
+        let (sink, stretch) = build_stretched_sink(&stream, path, Duration::ZERO, speed, false)?;
+        Ok(Self {
+            sink,
             stream,
             offset: Duration::ZERO,
-            speed: 1.0,
-            stretch: None,
-        };
-        player.load(path, Duration::ZERO, false)?;
-        Ok(player)
+            speed,
+            stretch,
+        })
     }
 
     fn load(&mut self, path: &Path, start: Duration, play: bool) -> Result<()> {
-        let mut source = open(path)?;
-        if !start.is_zero() {
-            source
-                .try_seek(start)
-                .map_err(|error| anyhow!("Failed to seek to target position: {error}"))?;
-        }
-        let control = Arc::new(StretchControl::new(self.speed, source.sample_rate()));
-        let stretched = TimeStretch::new(source, Arc::clone(&control));
-        let sink = Sink::connect_new(self.stream.mixer());
-        sink.pause();
-        sink.append(stretched);
+        let (sink, stretch) = build_stretched_sink(&self.stream, path, start, self.speed, play)?;
         self.sink = sink;
         self.offset = start;
-        self.stretch = Some(control);
-        if play {
-            self.sink.play();
-        }
+        self.stretch = stretch;
         Ok(())
     }
 
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = clamp_speed(speed);
-        if let Some(control) = &self.stretch {
-            control.set_speed(self.speed);
-        }
+        self.stretch.set_speed(self.speed);
     }
 
     pub fn seek_and_play(&mut self, path: &Path, start: Duration) -> Result<()> {
@@ -75,11 +60,7 @@ impl Player {
     }
 
     pub fn position(&self) -> Duration {
-        let elapsed = self
-            .stretch
-            .as_ref()
-            .map_or_else(|| self.sink.get_pos(), |control| control.position());
-        self.offset + elapsed
+        self.offset + self.stretch.position()
     }
 
     pub fn playing(&self) -> bool {
@@ -89,4 +70,28 @@ impl Player {
     pub fn ended(&self) -> bool {
         self.sink.empty()
     }
+}
+
+fn build_stretched_sink(
+    stream: &OutputStream,
+    path: &Path,
+    start: Duration,
+    speed: f32,
+    play: bool,
+) -> Result<(Sink, Arc<StretchControl>)> {
+    let mut source = open(path)?;
+    if !start.is_zero() {
+        source
+            .try_seek(start)
+            .map_err(|error| anyhow!("Failed to seek to target position: {error}"))?;
+    }
+    let control = Arc::new(StretchControl::new(speed, source.sample_rate()));
+    let stretched = TimeStretch::new(source, Arc::clone(&control));
+    let sink = Sink::connect_new(stream.mixer());
+    sink.pause();
+    sink.append(stretched);
+    if play {
+        sink.play();
+    }
+    Ok((sink, control))
 }

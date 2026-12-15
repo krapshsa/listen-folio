@@ -55,6 +55,7 @@ enum Possessive {
     RestoreApostropheS,
 }
 
+#[derive(Clone, Copy)]
 struct SpanReplacement<'a> {
     start: usize,
     end: usize,
@@ -1056,7 +1057,7 @@ fn clear_overlapping_alternatives(words: &mut [Word], start: usize, end: usize) 
 /// - `Huang` / `Wong` -> `WNK`
 /// - `Darrell` / `Daryl` -> `TRL`
 /// - `Nvidia` (`ANFT`) vs `Ed Vidia` (`ATFT`) -> edit distance 1
-pub(crate) fn phonetic_code(word: &str) -> String {
+pub(super) fn phonetic_code(word: &str) -> String {
     let mut s = normalized_letters(word);
     if s.is_empty() {
         return String::new();
@@ -1235,7 +1236,7 @@ fn is_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
 }
 
-pub(super) fn levenshtein(a: &str, b: &str) -> usize {
+fn levenshtein(a: &str, b: &str) -> usize {
     let a_bytes = a.as_bytes();
     let b_bytes = b.as_bytes();
     if a_bytes.is_empty() {
@@ -1257,7 +1258,7 @@ pub(super) fn levenshtein(a: &str, b: &str) -> usize {
     prev[b_bytes.len()]
 }
 
-pub(super) fn normalized_similarity(a: &str, b: &str) -> f32 {
+fn normalized_similarity(a: &str, b: &str) -> f32 {
     let max_len = a.len().max(b.len());
     if max_len == 0 {
         return 1.0;

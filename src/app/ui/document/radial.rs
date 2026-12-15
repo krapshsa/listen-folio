@@ -549,7 +549,7 @@ impl Workspace {
             WordDirection::Up => {
                 if let Some(text) = self.word_copy_text(word) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                    self.show_word_copy_bubble(target.anchor, cx);
+                    self.show_word_copy_bubble(word.anchor, cx);
                 }
             }
             WordDirection::Left => self.start_word_edit(word, window, cx),
@@ -924,6 +924,7 @@ struct RoundedCorner {
     side_edge: Point<Pixels>,
 }
 
+#[derive(Clone, Copy)]
 struct SectorCornerSpec {
     radius: f32,
     diagonal: f32,

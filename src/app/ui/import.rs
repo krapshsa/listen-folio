@@ -39,7 +39,11 @@ impl Workspace {
                     view.accept_paths(paths.paths(), cx);
                 }))
                 .child(
-                    page_width()
+                    div()
+                        .w_full()
+                        .max_w(rems(55.))
+                        .mx_auto()
+                        .px_6()
                         .pt(px(50.))
                         .pb_8()
                         .child(
@@ -1197,74 +1201,87 @@ impl Workspace {
             return None;
         }
         let palette = self.palette();
-        Some(self.gpu_attention_notice(palette, cx))
-    }
-
-    fn gpu_attention_notice(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        let title = self.locale.text(Text::GpuNoticeRunFailedTitle);
-        let detail = self.locale.text(Text::CpuAfterRunFailed);
-        div()
-            .px_4()
-            .py_3()
-            .rounded_lg()
-            .bg(Hsla::from(rgb(palette.review)).opacity(0.08))
-            .border_1()
-            .border_color(Hsla::from(rgb(palette.review)).opacity(0.35))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(gpu_notice_heading(palette, title))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
-                    .whitespace_normal()
-                    .child(detail),
-            )
-            .child(self.gpu_notice_actions(palette, cx))
-    }
-
-    fn gpu_notice_actions(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let retry_action = self
             .gpu_outline_retry_button("import-gpu-retry", cx)
             .map(|control| control.h(px(28.)).px_3().text_size(px(12.)));
-        div()
-            .mt_1p5()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .when_some(retry_action, |row, control| row.child(control))
-            .child(
-                outline_button(
-                    palette,
-                    "import-gpu-diagnostics",
-                    self.locale.text(Text::ViewDiagnosticLog),
-                )
-                .h(px(28.))
-                .px_3()
-                .text_size(px(12.))
-                .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
-            )
-            .child(
-                button(
-                    palette,
-                    "import-gpu-details",
-                    self.locale.text(Text::AccelerationDetails),
-                    false,
-                )
-                .h(px(28.))
-                .px_2p5()
-                .text_size(px(12.))
-                .cursor_default()
-                .tab_index(0)
+        Some(
+            div()
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .bg(Hsla::from(rgb(palette.review)).opacity(0.08))
                 .border_1()
-                .border_color(gpui::transparent_black())
-                .focus(move |style| style.border_color(rgb(palette.muted)))
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.open_settings(SettingsTab::Environment, None, window, cx);
-                })),
-            )
+                .border_color(Hsla::from(rgb(palette.review)).opacity(0.35))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(palette.review)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.ink))
+                                .child(self.locale.text(Text::GpuNoticeRunFailedTitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .whitespace_normal()
+                        .child(self.locale.text(Text::CpuAfterRunFailed)),
+                )
+                .child(
+                    div()
+                        .mt_1p5()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .when_some(retry_action, |row, control| row.child(control))
+                        .child(
+                            outline_button(
+                                palette,
+                                "import-gpu-diagnostics",
+                                self.locale.text(Text::ViewDiagnosticLog),
+                            )
+                            .h(px(28.))
+                            .px_3()
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
+                        )
+                        .child(
+                            button(
+                                palette,
+                                "import-gpu-details",
+                                self.locale.text(Text::AccelerationDetails),
+                                false,
+                            )
+                            .h(px(28.))
+                            .px_2p5()
+                            .text_size(px(12.))
+                            .cursor_default()
+                            .tab_index(0)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(move |style| style.border_color(rgb(palette.muted)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_settings(SettingsTab::Environment, None, window, cx);
+                            })),
+                        ),
+                ),
+        )
     }
 
     fn import_actions(&self, zone: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
@@ -1754,31 +1771,7 @@ fn download_transfer_display(
     }
 }
 
-fn page_width() -> Div {
-    div().w_full().max_w(rems(55.)).mx_auto().px_6()
-}
-
-fn gpu_notice_heading(palette: Palette, title: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .size(px(6.))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(rgb(palette.review)),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.ink))
-                .child(title),
-        )
-}
-
+#[derive(Clone, Copy)]
 enum ActiveProcessor<'a> {
     Gpu(&'a str),
     Cpu { gpu: &'a GpuState },

@@ -2,8 +2,9 @@ use gpui::{prelude::*, *};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(super) const MAX_TEXT_AREA_BYTES: usize = 512 * 1024;
+const MAX_TEXT_AREA_BYTES: usize = 512 * 1024;
 const LINE_HEIGHT: Pixels = px(20.);
+const TEXT_AREA_HEIGHT: Pixels = px(140.);
 const WHEEL_LINE_PX: f32 = 24.;
 
 pub(super) struct Cancelled;
@@ -27,7 +28,6 @@ pub(super) struct TextArea {
     focus: FocusHandle,
     text: String,
     placeholder: &'static str,
-    read_only: bool,
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
@@ -39,7 +39,6 @@ pub(super) struct TextArea {
     ink: u32,
     muted: u32,
     selection: u32,
-    height: Pixels,
 }
 
 impl EventEmitter<Cancelled> for TextArea {}
@@ -54,7 +53,6 @@ impl TextArea {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             text: String::new(),
             placeholder,
-            read_only: false,
             anchor: 0,
             cursor: 0,
             marked: None,
@@ -66,7 +64,6 @@ impl TextArea {
             ink: palette.ink,
             muted: palette.muted,
             selection: palette.highlight,
-            height: px(140.),
         }
     }
 
@@ -190,9 +187,6 @@ impl TextArea {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
-        }
         let key = &event.keystroke;
         let ctrl_or_cmd = key.modifiers.control || key.modifiers.platform;
         if self.marked.is_some()
@@ -220,19 +214,9 @@ impl TextArea {
                 }
             }
             (_, "enter") => {
-                if self.marked.is_some() {
-                    cx.stop_propagation();
-                    return;
-                }
                 self.edit(selection, "\n");
             }
-            (_, "escape") => {
-                if self.marked.is_some() {
-                    cx.stop_propagation();
-                    return;
-                }
-                cx.emit(Cancelled);
-            }
+            (_, "escape") => cx.emit(Cancelled),
             (_, "backspace") => {
                 let range = if selection.is_empty() {
                     self.prev_grapheme(self.cursor)..self.cursor
@@ -358,9 +342,6 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
-            return;
-        }
         self.edit(self.edit_range(range), text);
         cx.notify();
     }
@@ -373,9 +354,6 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
-            return;
-        }
         let marked = self.edit(self.edit_range(range), text);
         if let Some(selection) = selected {
             let inserted = &self.text[marked.clone()];
@@ -440,12 +418,11 @@ impl Render for TextArea {
         let ink = rgb(self.ink);
         let scroll_y = self.scroll_y;
         let ensure_cursor_visible = self.ensure_cursor_visible;
-        let height = self.height;
 
         div()
             .id("text-area")
             .w_full()
-            .h(height)
+            .h(TEXT_AREA_HEIGHT)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
@@ -518,13 +495,13 @@ impl Render for TextArea {
                         let runs = super::text_input::text_runs(
                             display_text.len(),
                             marked.clone(),
-                            style.font(),
+                            &style.font(),
                             color.into(),
                         );
                         let shaped = window
                             .text_system()
                             .shape_text(
-                                display_text.clone(),
+                                display_text,
                                 font_size,
                                 &runs,
                                 Some(wrap_width),
@@ -693,13 +670,16 @@ fn index_for_content_point(
     paragraphs: &[ShapedParagraph],
     local: Point<Pixels>,
 ) -> usize {
-    if paragraphs.is_empty() || text.is_empty() {
+    if text.is_empty() {
         return 0;
     }
+    let Some(last) = paragraphs.last() else {
+        return 0;
+    };
     let para = paragraphs
         .iter()
         .find(|p| local.y < p.y_top + p.height)
-        .unwrap_or_else(|| paragraphs.last().unwrap());
+        .unwrap_or(last);
     let rel_pos = point(
         local.x.max(px(0.)),
         (local.y - para.y_top).clamp(px(0.), (para.height - px(1.)).max(px(0.))),

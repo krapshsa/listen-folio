@@ -274,7 +274,11 @@ fn download_model_from_mirrors(
                     .as_file()
                     .sync_all()
                     .context("Failed to save model")?;
-                return persist(temporary, path);
+                temporary
+                    .persist(path)
+                    .map_err(|error| error.error)
+                    .with_context(|| format!("Failed to save {}", path.display()))?;
+                return Ok(());
             }
             Err(error) => {
                 log::warn!(
@@ -292,14 +296,6 @@ fn download_model_from_mirrors(
         Some(error) => Err(error).context("Failed to download Transcribe 2.0 model"),
         None => bail!("No available model download mirrors"),
     }
-}
-
-fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to save {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]

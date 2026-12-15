@@ -65,7 +65,7 @@ impl ScalarAnimator {
         self.frame_scheduled
     }
 
-    pub(super) fn snap(&mut self, target: f32) {
+    fn snap(&mut self, target: f32) {
         self.value = target.clamp(0., 1.);
         self.transition = None;
     }
@@ -78,7 +78,7 @@ impl ScalarAnimator {
         }
     }
 
-    pub(super) fn transition_to(&mut self, target: f32, now: Instant) {
+    fn transition_to(&mut self, target: f32, now: Instant) {
         let target = target.clamp(0., 1.);
         if let Some(active) = self.transition {
             let (sampled, _) = active.sample(now);

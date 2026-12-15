@@ -179,7 +179,7 @@ impl Workspace {
                             .active(move |style| style.bg(rgb(palette.highlight)))
                             .focus(move |style| style.border_color(rgb(palette.ink)))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.apply_word_edit_suggestion(suggestion.clone(), cx);
+                                view.apply_word_edit_suggestion(&suggestion, cx);
                             }))
                     })
                     .when(!enabled, |btn| btn.opacity(0.45))

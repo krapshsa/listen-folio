@@ -258,7 +258,7 @@ impl Workspace {
                 theme_button(
                     palette,
                     self.theme,
-                    self.theme_icon_angle(),
+                    super::theme::icon_angle(self.theme_motion.value()),
                     self.locale,
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -426,10 +426,6 @@ fn error_banner(palette: Palette, message: &str) -> Div {
 pub(super) enum DownloadProgress {
     Determinate(f32),
     Indeterminate,
-}
-
-fn progress(palette: Palette, ratio: f32) -> Div {
-    download_progress(palette, DownloadProgress::Determinate(ratio))
 }
 
 fn download_progress(palette: Palette, state: DownloadProgress) -> Div {

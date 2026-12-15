@@ -288,7 +288,7 @@ impl AnkiSettings {
         }
     }
 
-    pub(super) fn load_from(directory: &Path) -> io::Result<Self> {
+    fn load_from(directory: &Path) -> io::Result<Self> {
         match fs::read_to_string(directory.join(SETTINGS_FILE)) {
             Ok(raw) => match serde_json::from_str(&raw) {
                 Ok(settings) => Ok(settings),
@@ -305,7 +305,7 @@ impl AnkiSettings {
         }
     }
 
-    pub(super) fn save_to(&self, directory: &Path) -> io::Result<()> {
+    fn save_to(&self, directory: &Path) -> io::Result<()> {
         let payload = serde_json::to_vec_pretty(self)
             .map_err(|error| io::Error::other(format!("serialize anki settings: {error}")))?;
         app_dirs::write_atomic(&directory.join(SETTINGS_FILE), &payload)
@@ -538,6 +538,7 @@ pub(super) fn export_apkg(request: ExportRequest) -> Result<ExportSummary> {
     })
 }
 
+#[derive(Clone, Copy)]
 struct DocumentCardsSource<'a> {
     document: &'a Document,
     lookups: &'a [Lookup],

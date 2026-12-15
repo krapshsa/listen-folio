@@ -31,7 +31,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn vram_gb(&self) -> u64 {
+    fn vram_gb(&self) -> u64 {
         round_gib(self.vram_bytes)
     }
 }
@@ -101,7 +101,7 @@ impl Hardware {
         }
     }
 
-    pub fn ram_gb(&self) -> u64 {
+    fn ram_gb(&self) -> u64 {
         round_gib(self.ram_bytes)
     }
 }

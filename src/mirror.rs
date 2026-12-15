@@ -305,6 +305,7 @@ impl<'a> DownloadState<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ResumeRequest<'a> {
     url: &'a str,
     constraint: LengthConstraint,
@@ -429,7 +430,7 @@ fn download_with_resume(
     output: &mut File,
     on_progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<u64> {
-    let agent = download_agent();
+    let agent = http_agent(DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT);
     let mut state = DownloadState::new(output, request.constraint)?;
     let mut resume_attempts = 0usize;
 
@@ -525,10 +526,6 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
     }
     ensure!(total > 0, "Speed probe response is empty");
     Ok((total, started.elapsed()))
-}
-
-fn download_agent() -> ureq::Agent {
-    http_agent(DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT)
 }
 
 fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<ureq::Response> {

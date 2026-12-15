@@ -284,8 +284,7 @@ fn strip_non_spoken_line_prefixes(line: &str) -> String {
 
     // Strip short speaker prefixes like "Host:", "Speaker 1:", "Sarah Lane:"
     // while keeping lines like "source: 9to5Mac" or normal sentences intact.
-    if let Some((prefix, rest)) = split_speaker_prefix(current) {
-        let _ = prefix;
+    if let Some(rest) = strip_speaker_prefix(current) {
         current = rest;
     }
 
@@ -326,7 +325,7 @@ fn is_timestamp_like(token: &str) -> bool {
     })
 }
 
-fn split_speaker_prefix(line: &str) -> Option<(&str, &str)> {
+fn strip_speaker_prefix(line: &str) -> Option<&str> {
     let colon_idx = line.find([':', '：'])?;
     if colon_idx == 0 || colon_idx > 32 {
         return None;
@@ -352,7 +351,7 @@ fn split_speaker_prefix(line: &str) -> Option<(&str, &str)> {
                 .next()
                 .is_some_and(|ch| ch.is_uppercase() || ch.is_ascii_digit() || !ch.is_ascii())
     });
-    looks_like_label.then_some((prefix, rest))
+    looks_like_label.then_some(rest)
 }
 
 fn strip_inline_urls_and_timestamps(line: &str) -> String {

@@ -92,7 +92,7 @@ impl Workspace {
         let (status_label, tone, progress) = self.model_row_status(kind, state);
         let header_status = progress.is_none().then_some(status_label.as_str());
         let action = self.model_row_action(kind, state, cx);
-        let error = self.model_errors[kind as usize];
+        let error = matches!(state, Model::Error).then_some(Text::ModelFailed);
         div()
             .border_b_1()
             .border_color(rgb(palette.line))
@@ -387,38 +387,27 @@ impl Workspace {
         )
     }
 
-    fn can_retry_gpu(&self) -> bool {
-        matches!(self.gpu, GpuState::Failed)
-    }
-
     pub(in crate::app::ui) fn gpu_outline_retry_button(
         &self,
         id: &'static str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !self.can_retry_gpu() {
+        if !matches!(self.gpu, GpuState::Failed) {
             return None;
         }
-        let control = outline_button(
-            self.palette(),
-            id,
-            self.locale.text(Text::RetryAcceleration),
-        );
-        Some(self.wire_gpu_retry_button(control, cx))
-    }
-
-    fn wire_gpu_retry_button(
-        &self,
-        control: Stateful<Div>,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
         let enabled = self.transcribing.is_none();
-        control
+        Some(
+            outline_button(
+                self.palette(),
+                id,
+                self.locale.text(Text::RetryAcceleration),
+            )
             .tab_stop(enabled)
             .when(enabled, |button| {
                 button.on_click(cx.listener(|view, _, _, cx| view.retry_gpu(cx)))
             })
-            .when(!enabled, |button| button.opacity(0.5))
+            .when(!enabled, |button| button.opacity(0.5)),
+        )
     }
 }
 

@@ -26,12 +26,6 @@ impl SetupCallout {
     fn index(self) -> usize {
         self as usize
     }
-
-    fn target_tab(self) -> SettingsTab {
-        match self {
-            Self::ModelAndTools | Self::Model | Self::Tools => SettingsTab::Environment,
-        }
-    }
 }
 
 impl Workspace {
@@ -48,7 +42,6 @@ impl Workspace {
         let dismiss_tip = self.locale.text(Text::Later);
         let arrow_center = ARROW_BOTTOM + ARROW_HEIGHT / 2.;
         let bottom = (environment_center_from_bottom() - arrow_center).max(12.);
-        let target_tab = callout.target_tab();
 
         Some(
             div()
@@ -71,7 +64,7 @@ impl Workspace {
                         .tab_index(0)
                         .focus(move |style| style.border_2().border_color(border))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_settings(target_tab, None, window, cx);
+                            view.open_settings(SettingsTab::Environment, None, window, cx);
                         }))
                         .pl_3()
                         .pr_2()

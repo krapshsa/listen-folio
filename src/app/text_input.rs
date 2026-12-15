@@ -150,10 +150,7 @@ impl TextInput {
                 .find_map(|(index, _)| (index > self.cursor).then_some(index))
                 .unwrap_or(self.text.len())
         };
-        match (
-            key.modifiers.control || key.modifiers.platform,
-            key.key.as_str(),
-        ) {
+        match (ctrl_or_cmd, key.key.as_str()) {
             (true, "a") => self.select_all(),
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -170,20 +167,8 @@ impl TextInput {
                     }
                 }
             }
-            (_, "enter") => {
-                if self.marked.is_some() {
-                    cx.stop_propagation();
-                    return;
-                }
-                cx.emit(Submitted);
-            }
-            (_, "escape") => {
-                if self.marked.is_some() {
-                    cx.stop_propagation();
-                    return;
-                }
-                cx.emit(Cancelled);
-            }
+            (_, "enter") => cx.emit(Submitted),
+            (_, "escape") => cx.emit(Cancelled),
             (_, "backspace") => {
                 let range = if selection.is_empty() {
                     before()..self.cursor
@@ -423,7 +408,7 @@ impl Render for TextInput {
                 canvas(
                     move |bounds, window, _| {
                         let style = window.text_style();
-                        let runs = text_runs(text.len(), marked.clone(), style.font(), color.into());
+                        let runs = text_runs(text.len(), marked.clone(), &style.font(), color.into());
                         let line = window.text_system().shape_line(
                             text,
                             style.font_size.to_pixels(window.rem_size()),
@@ -493,7 +478,7 @@ pub(super) fn key_blocked_during_ime(ctrl_or_cmd: bool, key: &str) -> bool {
 pub(super) fn text_runs(
     text_len: usize,
     marked: Option<Range<usize>>,
-    font: Font,
+    font: &Font,
     color: Hsla,
 ) -> Vec<TextRun> {
     let make_run = |len: usize, underlined: bool| TextRun {
@@ -561,7 +546,7 @@ mod tests {
     fn text_runs_underlines_only_marked_ime_span() {
         let font = gpui::font("Segoe UI");
         let color = gpui::black();
-        let runs = text_runs(10, Some(2..7), font, color);
+        let runs = text_runs(10, Some(2..7), &font, color);
         assert_eq!(runs.len(), 3);
         assert_eq!(runs[0].len, 2);
         assert!(runs[0].underline.is_none());

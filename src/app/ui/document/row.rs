@@ -13,7 +13,6 @@ pub(super) struct TranscriptRow {
     pub workspace: WeakEntity<Workspace>,
     pub palette: Palette,
     pub row: usize,
-    pub show_top_border: bool,
 }
 
 pub(super) struct SubtitleOverlay {
@@ -72,9 +71,8 @@ impl TranscriptRow {
                 .items_start()
                 .gap_4()
                 .py_3()
-                .when(self.show_top_border, |row| {
-                    row.border_t_1().border_color(rgb(self.palette.line))
-                })
+                .border_t_1()
+                .border_color(rgb(self.palette.line))
                 .child(self.timestamp_button(start))
                 .child(self.paragraph(
                     active_column,
@@ -196,13 +194,12 @@ impl SubtitleOverlay {
     }
 }
 
-fn lookup_mark_for_span(
+fn span_byte_range(
     span: WordSpan,
-    number: usize,
     row: usize,
     column_offset: usize,
     word_ranges: &[Range<usize>],
-) -> Option<VocabularyMark> {
+) -> Option<Range<usize>> {
     let block_end = column_offset + word_ranges.len().checked_sub(1)?;
     if span.row != row || span.end_column < column_offset || span.start_column > block_end {
         return None;
@@ -211,8 +208,29 @@ fn lookup_mark_for_span(
     let local_end = span.end_column.min(block_end) - column_offset;
     let byte_start = word_ranges.get(local_start)?.start;
     let byte_end = word_ranges.get(local_end)?.end;
-    (byte_start < byte_end).then_some(VocabularyMark {
-        range: byte_start..byte_end,
+    (byte_start < byte_end).then_some(byte_start..byte_end)
+}
+
+fn range_for_column(
+    word_ranges: &[Range<usize>],
+    column_offset: usize,
+    column: usize,
+) -> Option<Range<usize>> {
+    column
+        .checked_sub(column_offset)
+        .and_then(|local| word_ranges.get(local).cloned())
+}
+
+fn lookup_mark_for_span(
+    span: WordSpan,
+    number: usize,
+    row: usize,
+    column_offset: usize,
+    word_ranges: &[Range<usize>],
+) -> Option<VocabularyMark> {
+    let range = span_byte_range(span, row, column_offset, word_ranges)?;
+    Some(VocabularyMark {
+        range,
         number,
         show_number: span.start_column >= column_offset,
         underline: span.is_phrase(),
@@ -241,23 +259,11 @@ fn phrase_preview_byte_range(
     column_offset: usize,
     word_ranges: &[Range<usize>],
 ) -> Option<Range<usize>> {
-    let block_end = column_offset + word_ranges.len().checked_sub(1)?;
-    if span.row != row || span.end_column < column_offset || span.start_column > block_end {
-        return None;
-    }
-    let local_start = span.start_column.saturating_sub(column_offset);
-    let local_end = span.end_column.min(block_end) - column_offset;
-    let byte_start = word_ranges.get(local_start)?.start;
-    let byte_end = word_ranges.get(local_end)?.end;
-    (byte_start < byte_end).then(|| core_byte_range(text, byte_start..byte_end))
+    span_byte_range(span, row, column_offset, word_ranges)
+        .map(|range| core_byte_range(text, range))
 }
 
 impl InteractiveWordText {
-    fn range_for_column(&self, column: usize) -> Option<Range<usize>> {
-        column
-            .checked_sub(self.column_offset)
-            .and_then(|local| self.word_ranges.get(local).cloned())
-    }
 
     fn render(
         self,
@@ -267,8 +273,8 @@ impl InteractiveWordText {
         phrase_anchor_column: Option<usize>,
     ) -> Stateful<Div> {
         let edit_range = editing.and_then(|edit| {
-            let start = self.range_for_column(edit.span.start_column)?.start;
-            let end = self.range_for_column(edit.span.end_column)?.end;
+            let start = range_for_column(&self.word_ranges, self.column_offset, edit.span.start_column)?.start;
+            let end = range_for_column(&self.word_ranges, self.column_offset, edit.span.end_column)?.end;
             (start < end).then(|| core_byte_range(&self.text, start..end))
         });
         let preview_range = if edit_range.is_none() {
@@ -324,7 +330,7 @@ impl InteractiveWordText {
         });
         if !active_covered
             && let Some(range) = active_column
-                .and_then(|column| self.range_for_column(column))
+                .and_then(|column| range_for_column(&self.word_ranges, self.column_offset, column))
                 .map(|range| core_byte_range(&self.text, range))
         {
             highlights.push((
@@ -338,12 +344,10 @@ impl InteractiveWordText {
         }
         highlights.sort_by_key(|(range, _)| range.start);
         let text = StyledText::new(self.text.clone()).with_highlights(highlights);
-        let display_text = self.text.clone();
         let layout = text.layout().clone();
         let review = self.review_ranges();
         let phrase_anchor = phrase_anchor_column.and_then(|column| {
-            let range = self
-                .range_for_column(column)
+            let range = range_for_column(&self.word_ranges, self.column_offset, column)
                 .map(|range| core_byte_range(self.text.as_ref(), range))?;
             Some(((self.row, column), range))
         });
@@ -356,21 +360,17 @@ impl InteractiveWordText {
             })
             .collect();
         let style = self.style;
-        let anchor_workspace = self.workspace.clone();
-        let anchor_document = Arc::clone(&self.document);
-        let anchor_layout = layout.clone();
-        let anchor_text = self.text.clone();
         let target = WordTarget {
             document: self.document,
             row: self.row,
             column_offset: self.column_offset,
             text: self.text,
             word_ranges: self.word_ranges,
-            layout: layout.clone(),
+            layout,
             workspace: self.workspace,
         };
         let left_target = target.clone();
-        let edit_target = target.clone();
+        let right_target = target.clone();
         div()
             .id(self.id)
             .relative()
@@ -385,37 +385,37 @@ impl InteractiveWordText {
                 left_target.begin_gesture(event, cx);
             })
             .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                target.begin_gesture(event, cx);
+                right_target.begin_gesture(event, cx);
             })
             .child(text)
             .when(!review.is_empty(), |paragraph| {
                 paragraph.child(review_marks(
-                    layout.clone(),
-                    display_text.clone(),
+                    target.layout.clone(),
+                    target.text.clone(),
                     review,
                     style.review_color,
                 ))
             })
             .when(!marks.is_empty(), |paragraph| {
                 paragraph.child(vocabulary_marks(
-                    layout,
-                    display_text,
+                    target.layout.clone(),
+                    target.text.clone(),
                     marks,
                     style.vocabulary_number,
                 ))
             })
             .when_some(phrase_anchor, |paragraph, (card_position, range)| {
                 paragraph.child(phrase_anchor_sync(
-                    anchor_workspace,
-                    anchor_document,
-                    anchor_layout,
-                    anchor_text,
+                    target.workspace.clone(),
+                    Arc::clone(&target.document),
+                    target.layout.clone(),
+                    target.text.clone(),
                     card_position,
                     range,
                 ))
             })
             .when_some(editing, |paragraph, edit| {
-                paragraph.child(adjacent_word_click_events(edit_target, edit))
+                paragraph.child(adjacent_word_click_events(target, edit))
             })
     }
 
@@ -453,9 +453,7 @@ impl WordTarget {
     }
 
     fn range_for_column(&self, column: usize) -> Option<Range<usize>> {
-        column
-            .checked_sub(self.column_offset)
-            .and_then(|local| self.word_ranges.get(local).cloned())
+        range_for_column(&self.word_ranges, self.column_offset, column)
     }
 
     fn is_current(&self, view: &Workspace) -> bool {
@@ -475,15 +473,7 @@ impl WordTarget {
         };
         let _ = self.workspace.update(cx, |view, cx| {
             if self.is_current(view) && view.editing_word.is_none() {
-                view.begin_word_gesture(
-                    WordMenu {
-                        position,
-                        anchor,
-                        word,
-                    },
-                    event.button,
-                    cx,
-                );
+                view.begin_word_gesture(WordMenu { position, word }, event.button, cx);
             }
         });
     }

@@ -335,7 +335,6 @@ impl WordEdit {
 struct WordMenu {
     word: WordEdit,
     position: Point<Pixels>,
-    anchor: Point<Pixels>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,7 +601,6 @@ pub struct Workspace {
     terminal_list: ListState,
     terminal_revision: u64,
     error: Option<Text>,
-    model_errors: [Option<Text>; ModelKind::ALL.len()],
     player: Option<Player>,
     playback_speed: f32,
     speed_menu_open: bool,
@@ -682,7 +680,9 @@ impl Workspace {
             })
             .detach();
         let tool_check_generation = [0; Tool::ALL.len()];
-        Self::spawn_tool_checks(&sender, tool_check_generation, cx);
+        for tool in Tool::ALL {
+            Self::spawn_tool_check(tool, tool_check_generation[tool as usize], &sender, cx);
+        }
         executor
             .spawn(async move {
                 update::cleanup_stale_updates();
@@ -954,7 +954,6 @@ impl Workspace {
             terminal_list: ListState::new(0, ListAlignment::Bottom, px(160.)),
             terminal_revision: 0,
             error: None,
-            model_errors: [None; ModelKind::ALL.len()],
             player: None,
             playback_speed: 1.0,
             speed_menu_open: false,
@@ -993,10 +992,6 @@ impl Workspace {
 
     fn theme_darkness(&self) -> f32 {
         self.theme_motion.value()
-    }
-
-    fn theme_icon_angle(&self) -> f32 {
-        theme::icon_angle(self.theme_motion.value())
     }
 
     fn vocabulary_progress(&self) -> f32 {
@@ -1114,8 +1109,7 @@ impl Workspace {
     }
 
     fn can_apply_app_update(&self) -> bool {
-        self.can_switch_history()
-            && self.opening_history.is_none()
+        self.can_import()
             && !self.vocabulary_sync.in_flight
             && !self
                 .models
@@ -1230,16 +1224,6 @@ impl Workspace {
                 }
             })
             .detach();
-    }
-
-    fn spawn_tool_checks(
-        sender: &Sender<Message>,
-        generations: [u64; Tool::ALL.len()],
-        cx: &Context<Self>,
-    ) {
-        for tool in Tool::ALL {
-            Self::spawn_tool_check(tool, generations[tool as usize], sender, cx);
-        }
     }
 
     fn recheck_import_tools(&mut self, cx: &mut Context<Self>) {
@@ -1487,13 +1471,13 @@ impl Workspace {
         let has_subtitles = !item.subtitles.is_empty();
         loaded.use_source_subtitles = has_subtitles;
         loaded.selected_subtitle = has_subtitles.then_some(0);
-        let new_title = item.title.clone();
         let edited_manually =
             self.preview_title_input.read(cx).text().trim() != loaded.last_applied_title.trim();
         if !edited_manually {
-            loaded.last_applied_title = new_title.clone();
+            let new_title = item.title.clone();
             self.preview_title_input
                 .update(cx, |input, cx| input.edit_text(&new_title, cx));
+            loaded.last_applied_title = new_title;
         }
         cx.notify();
     }
@@ -1793,7 +1777,6 @@ impl Workspace {
                 self.model_check_generation[kind as usize] =
                     self.model_check_generation[kind as usize].wrapping_add(1);
                 self.models[kind as usize] = Model::Missing;
-                self.model_errors[kind as usize] = None;
                 if kind == self.selected_model
                     && let Some(fallback) = self.ready_models().into_iter().next()
                 {
@@ -1816,7 +1799,6 @@ impl Workspace {
         }
         self.model_check_generation[idx] = self.model_check_generation[idx].wrapping_add(1);
         let generation = self.model_check_generation[idx];
-        self.model_errors[idx] = None;
         self.log(format!("Downloading {}.", kind.label()));
         self.models[idx] = Model::Downloading(0);
         let use_vulkan = self.hardware.vulkan_supported();
@@ -1833,18 +1815,12 @@ impl Workspace {
     }
 
     fn start_transcription(&mut self, cx: &mut Context<Self>) {
-        if !self.can_import() {
+        if !self.can_import() || self.transcript.is_some() {
             return;
         }
         let Some(source) = &self.source else {
             return;
         };
-        if self.transcribing.is_some()
-            || self.transcript.is_some()
-            || self.opening_history.is_some()
-        {
-            return;
-        }
         let Some(audio) = &self.audio else {
             self.prepare_media(source.clone(), cx);
             return;
@@ -1984,16 +1960,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_terminal(&mut self, cx: &mut Context<Self>) {
-        self.terminal = false;
-        self.terminal_task = None;
-        diagnostics::set_notifier(None);
-        cx.notify();
-    }
-
     fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
         if self.terminal {
-            self.close_terminal(cx);
+            self.terminal = false;
+            self.terminal_task = None;
+            diagnostics::set_notifier(None);
+            cx.notify();
         } else {
             self.open_terminal(cx);
         }
@@ -2303,13 +2275,11 @@ impl Workspace {
                 if generation == self.model_check_generation[kind as usize] =>
             {
                 self.models[kind as usize] = Model::Missing;
-                self.model_errors[kind as usize] = None;
             }
             Message::Checked(kind, generation, Ok(model::Check::Invalid))
                 if generation == self.model_check_generation[kind as usize] =>
             {
                 self.models[kind as usize] = Model::Invalid;
-                self.model_errors[kind as usize] = None;
                 log::warn!(target: "Transcribe2", "{} failed verification.", kind.label());
             }
             Message::Checked(kind, generation, Err(error))
@@ -2317,7 +2287,6 @@ impl Workspace {
                 if generation == self.model_check_generation[kind as usize] =>
             {
                 self.models[kind as usize] = Model::Error;
-                self.model_errors[kind as usize] = Some(Text::ModelFailed);
                 log::error!(target: "Transcribe2", "{error:#}");
             }
             Message::Checked(kind, generation, Ok(model::Check::Verified(path)))
@@ -2325,7 +2294,6 @@ impl Workspace {
                 if generation == self.model_check_generation[kind as usize] =>
             {
                 self.models[kind as usize] = Model::Ready(path);
-                self.model_errors[kind as usize] = None;
                 if !matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
                     self.selected_model = kind;
                 }
@@ -2762,10 +2730,6 @@ impl Workspace {
         self.spawn_video_decoder(at, cx);
     }
 
-    fn switch_video_quality(&mut self, at: Duration, cx: &mut Context<Self>) {
-        self.spawn_video_decoder(at, cx);
-    }
-
     fn spawn_video_decoder(&mut self, at: Duration, cx: &mut Context<Self>) {
         self.video_decoder = None;
         self.video_error = None;
@@ -2823,7 +2787,6 @@ impl Workspace {
         &self,
     ) -> Option<(PhrasePopover, &[dictionary::PhraseSuggestion])> {
         if !self.can_import()
-            || self.saving_document
             || self.editing_word.is_some()
             || self.word_menu.is_some()
         {
@@ -2915,12 +2878,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn apply_word_edit_suggestion(&mut self, suggestion: String, cx: &mut Context<Self>) {
+    fn apply_word_edit_suggestion(&mut self, suggestion: &str, cx: &mut Context<Self>) {
         if self.saving_document || self.editing_word.is_none() {
             return;
         }
         self.word_input.update(cx, |input, cx| {
-            input.edit_text(&suggestion, cx);
+            input.edit_text(suggestion, cx);
         });
         self.commit_word_edit(cx);
     }
@@ -3162,7 +3125,7 @@ impl Workspace {
         }
         self.phrase_popover = None;
         self.ensure_dictionaries_loaded(cx);
-        let has_current = self.transcript.is_some() && !self.shows_import_page();
+        let has_current = self.transcript.is_some();
         let default_scope = if has_current && !self.vocabulary.is_empty() {
             ui::AnkiExportScope::Current
         } else {
@@ -3220,32 +3183,18 @@ impl Workspace {
     }
 
     fn start_anki_export(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = &mut self.anki_export_modal else {
+        let Some(modal) = self.anki_export_modal.as_ref() else {
             return;
         };
         if modal.exporting {
             return;
         }
-
-        let Some((scope, selected_folders, include_unsaved_current, summaries)) =
-            self.anki_export_modal.as_ref().map(|modal| {
-                (
-                    modal.scope,
-                    modal.selected_folders.clone(),
-                    modal.include_unsaved_current,
-                    modal.summaries.clone(),
-                )
-            })
-        else {
-            return;
-        };
-
-        let has_current = self.transcript.is_some() && !self.shows_import_page();
-        let current_snapshot = if has_current
-            && let Some(document) = &self.transcript
-            && !self.vocabulary.is_empty()
-        {
-            Some(anki::CurrentTranscriptSnapshot {
+        let scope = modal.scope;
+        let current_snapshot = self
+            .transcript
+            .as_ref()
+            .filter(|_| !self.vocabulary.is_empty())
+            .map(|document| anki::CurrentTranscriptSnapshot {
                 folder: self.active_entry.as_ref().map(|entry| entry.folder.clone()),
                 title: self.document_title().to_owned(),
                 created_at: self
@@ -3258,10 +3207,7 @@ impl Workspace {
                     .iter()
                     .map(|card| card.lookup.clone())
                     .collect(),
-            })
-        } else {
-            None
-        };
+            });
 
         let (export_current, history_entries, suggested_stem) = match scope {
             ui::AnkiExportScope::Current => {
@@ -3273,18 +3219,19 @@ impl Workspace {
                 (current_snapshot, history_entries, self.document_title().to_owned())
             }
             ui::AnkiExportScope::Batch => {
-                let entries = summaries
-                    .into_iter()
-                    .filter(|item| selected_folders.contains(&item.entry.folder))
-                    .map(|item| item.entry)
+                let entries = modal
+                    .summaries
+                    .iter()
+                    .filter(|item| modal.selected_folders.contains(&item.entry.folder))
+                    .map(|item| item.entry.clone())
                     .collect::<Vec<_>>();
-                let current = if include_unsaved_current {
+                let current = if modal.include_unsaved_current {
                     current_snapshot
                 } else {
                     current_snapshot.filter(|snap| {
                         snap.folder
                             .as_ref()
-                            .is_some_and(|folder| selected_folders.contains(folder))
+                            .is_some_and(|folder| modal.selected_folders.contains(folder))
                     })
                 };
                 let stem = self.anki_settings.effective_deck_name().to_owned();
@@ -3407,7 +3354,12 @@ impl Workspace {
         self.speed_slider_dragging = false;
         self.video_size = size;
         let returning_to_transcript = previous.is_overlay() && !size.is_overlay();
-        self.dismiss_video_layout_overlays(window, cx);
+        self.word_menu = None;
+        self.word_gesture = None;
+        self.phrase_popover = None;
+        if self.editing_word.is_some() && !self.saving_document {
+            self.cancel_word_edit(window, cx);
+        }
         if returning_to_transcript
             && self.follow
             && let Some((row, _)) = self.active_word
@@ -3415,7 +3367,10 @@ impl Workspace {
             self.list.scroll_to_reveal_item(row);
         }
         if size == VideoSize::Large {
-            self.enter_window_fullscreen(window);
+            if !self.video_fullscreen_window && !window.is_fullscreen() {
+                self.video_fullscreen_window = true;
+                window.toggle_fullscreen();
+            }
         } else {
             self.exit_window_fullscreen(window);
         }
@@ -3439,28 +3394,12 @@ impl Workspace {
         }
     }
 
-    fn enter_window_fullscreen(&mut self, window: &Window) {
-        if !self.video_fullscreen_window && !window.is_fullscreen() {
-            self.video_fullscreen_window = true;
-            window.toggle_fullscreen();
-        }
-    }
-
     fn exit_window_fullscreen(&mut self, window: &Window) {
         if self.video_fullscreen_window {
             // GPUI's Windows toggle_fullscreen runs asynchronously on the main executor;
             // tracking ownership avoids missing a rapid Enter+Esc transition.
             self.video_fullscreen_window = false;
             window.toggle_fullscreen();
-        }
-    }
-
-    fn dismiss_video_layout_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.word_menu = None;
-        self.word_gesture = None;
-        self.phrase_popover = None;
-        if self.editing_word.is_some() && !self.saving_document {
-            self.cancel_word_edit(window, cx);
         }
     }
 
@@ -3480,7 +3419,7 @@ impl Workspace {
                 self.position
                     .min(duration.saturating_sub(Duration::from_millis(100)))
             });
-        self.switch_video_quality(at, cx);
+        self.spawn_video_decoder(at, cx);
     }
 
     fn set_playback_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
