@@ -11,9 +11,9 @@ playback = ["rodio/playback"]
 
 [dependencies]
 anyhow = "1"
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data", "auto"] }
 rodio = { version = "=0.21.1", default-features = false, features = ["symphonia-mp3"] }
 serde = { version = "1", features = ["derive"] }
-unicode-segmentation = "1"
 
 [dev-dependencies]
 serde_json = "1"

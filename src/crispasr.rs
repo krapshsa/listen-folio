@@ -9,6 +9,7 @@ use async_zip::base::read::seek::ZipFileReader;
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use listenfolio_transcription::transcript::{
     Segment, Transcript, TranscriptionControl, TranscriptionHints, Word, needs_joining_space,
+    split_word_pieces,
 };
 use serde::Deserialize;
 use std::{
@@ -325,6 +326,8 @@ fn check_exit(status: ExitStatus, output: &ChildLog) -> Result<()> {
     bail!("Transcribe 2.0 failed ({status}): {detail}")
 }
 
+const MAX_INTERPOLATED_CHAR_MS: i64 = 400;
+
 #[derive(Deserialize)]
 struct CrispOutput {
     #[serde(default)]
@@ -333,6 +336,10 @@ struct CrispOutput {
 
 #[derive(Deserialize)]
 struct CrispSegment {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    offsets: Option<CrispOffsets>,
     #[serde(default)]
     words: Vec<CrispWord>,
     #[serde(default)]
@@ -345,7 +352,7 @@ struct CrispWord {
     offsets: CrispOffsets,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct CrispOffsets {
     from: i64,
     to: i64,
@@ -358,6 +365,20 @@ struct CrispToken {
     p: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct CharTiming {
+    from: i64,
+    to: i64,
+    interpolated: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TokenChar {
+    ch: char,
+    confidence: Option<f32>,
+    is_lexical: bool,
+}
+
 fn millis_clamped(ms: i64, limit: Option<Duration>) -> Duration {
     let dur = Duration::from_millis(ms.max(0) as u64);
     match limit {
@@ -366,73 +387,291 @@ fn millis_clamped(ms: i64, limit: Option<Duration>) -> Duration {
     }
 }
 
-fn align_token_confidence(words: &[CrispWord], tokens: &[CrispToken]) -> Vec<Option<f32>> {
-    let mut confidences = Vec::with_capacity(words.len());
-    let mut target = String::new();
-    let mut acc = String::new();
-    let mut tok_idx = 0usize;
-    for word in words {
-        target.clear();
-        target.extend(word.text.chars().filter(|ch| !ch.is_whitespace()));
-        if target.is_empty() {
-            confidences.push(None);
+fn decode_byte_fallback_token(text: &str) -> Option<u8> {
+    let hex = text.strip_prefix("<0x")?.strip_suffix('>')?;
+    (hex.len() == 2)
+        .then(|| u8::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+fn decode_token_chars(tokens: &[CrispToken]) -> Vec<TokenChar> {
+    let mut out = Vec::new();
+    let mut pending_bytes: Vec<(u8, Option<f32>)> = Vec::new();
+
+    let flush_pending = |pending: &mut Vec<(u8, Option<f32>)>, out: &mut Vec<TokenChar>| {
+        if pending.is_empty() {
+            return;
+        }
+        let raw: Vec<u8> = pending.iter().map(|&(byte, _)| byte).collect();
+        let min_p = pending
+            .iter()
+            .filter_map(|&(_, score)| score)
+            .reduce(f32::min);
+        for ch in String::from_utf8_lossy(&raw).chars() {
+            if !ch.is_whitespace() {
+                out.push(TokenChar {
+                    ch,
+                    confidence: min_p,
+                    is_lexical: ch.is_alphanumeric(),
+                });
+            }
+        }
+        pending.clear();
+    };
+
+    for token in tokens {
+        let score = token
+            .p
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 1.0));
+        if let Some(byte) = decode_byte_fallback_token(&token.text) {
+            pending_bytes.push((byte, score));
+            let raw: Vec<u8> = pending_bytes.iter().map(|&(b, _)| b).collect();
+            if std::str::from_utf8(&raw).is_ok() {
+                flush_pending(&mut pending_bytes, &mut out);
+            }
             continue;
         }
-        acc.clear();
-        let mut lexical_min_p: Option<f32> = None;
-        let mut fallback_min_p: Option<f32> = None;
-        let saved_idx = tok_idx;
-        while tok_idx < tokens.len() && acc.len() < target.len() {
-            let token = &tokens[tok_idx];
-            if let Some(p) = token.p.filter(|score| score.is_finite()) {
-                let clamped = p.clamp(0.0, 1.0);
-                fallback_min_p = Some(fallback_min_p.map_or(clamped, |cur| cur.min(clamped)));
-                if token.text.chars().any(char::is_alphanumeric) {
-                    lexical_min_p = Some(lexical_min_p.map_or(clamped, |cur| cur.min(clamped)));
-                }
+        flush_pending(&mut pending_bytes, &mut out);
+        let token_has_alnum = token.text.chars().any(char::is_alphanumeric);
+        for ch in token
+            .text
+            .chars()
+            .filter(|&ch| ch != '\u{2581}' && !ch.is_whitespace())
+        {
+            out.push(TokenChar {
+                ch,
+                confidence: score,
+                is_lexical: token_has_alnum && ch.is_alphanumeric(),
+            });
+        }
+    }
+    flush_pending(&mut pending_bytes, &mut out);
+    out
+}
+
+fn chars_match(left: char, right: char) -> bool {
+    left == right || left.eq_ignore_ascii_case(&right)
+}
+
+fn align_char_confidences(
+    text_non_ws: &[(usize, char)],
+    tokens: &[CrispToken],
+) -> Vec<Option<(f32, bool)>> {
+    let token_chars = decode_token_chars(tokens);
+    let mut out = vec![None; text_non_ws.len()];
+    let mut tok_idx = 0usize;
+    for (idx, &(_, ch)) in text_non_ws.iter().enumerate() {
+        let end = (tok_idx + 6).min(token_chars.len());
+        if let Some(offset) = token_chars[tok_idx..end]
+            .iter()
+            .position(|tc| chars_match(tc.ch, ch))
+        {
+            let matched = token_chars[tok_idx + offset];
+            if let Some(score) = matched.confidence {
+                out[idx] = Some((score, matched.is_lexical));
             }
-            acc.extend(
-                token
-                    .text
-                    .chars()
-                    .filter(|&ch| ch != '\u{2581}' && !ch.is_whitespace()),
-            );
-            tok_idx += 1;
-            if acc == target {
+            tok_idx += offset + 1;
+        }
+    }
+    out
+}
+
+fn align_char_timestamps(
+    text_non_ws: &[(usize, char)],
+    crisp_words: &[CrispWord],
+    segment_offsets: Option<CrispOffsets>,
+) -> Vec<Option<CharTiming>> {
+    let mut timings: Vec<Option<CharTiming>> = vec![None; text_non_ws.len()];
+    let mut cursor = 0usize;
+    let mut matched_indices = Vec::new();
+    let mut word_chars = Vec::new();
+
+    for word in crisp_words {
+        word_chars.clear();
+        word_chars.extend(word.text.chars().filter(|ch| !ch.is_whitespace()));
+        if word_chars.is_empty() {
+            continue;
+        }
+        let first_lookahead = if word_chars.len() == 1 { 8 } else { 24 };
+        matched_indices.clear();
+        let mut scan = cursor;
+        let mut all_matched = true;
+        for (k, &wc) in word_chars.iter().enumerate() {
+            let lookahead = if k == 0 { first_lookahead } else { 4 };
+            let limit = (scan + lookahead).min(text_non_ws.len());
+            if let Some(rel) = text_non_ws[scan..limit]
+                .iter()
+                .position(|&(_, ch)| chars_match(ch, wc))
+            {
+                let idx = scan + rel;
+                matched_indices.push(idx);
+                scan = idx + 1;
+            } else {
+                all_matched = false;
                 break;
             }
         }
-        if acc == target {
-            confidences.push(lexical_min_p.or(fallback_min_p));
-        } else {
-            tok_idx = saved_idx;
-            confidences.push(None);
+        if all_matched && !matched_indices.is_empty() {
+            let count = matched_indices.len() as i64;
+            let from = word.offsets.from.max(0);
+            let to = word.offsets.to.max(from);
+            let span = to - from;
+            for (k, &idx) in matched_indices.iter().enumerate() {
+                let c_from = from + span * (k as i64) / count;
+                let c_to = from + span * ((k as i64) + 1) / count;
+                timings[idx] = Some(CharTiming {
+                    from: c_from,
+                    to: c_to.max(c_from),
+                    interpolated: false,
+                });
+            }
+            cursor = scan;
         }
     }
-    confidences
+
+    if timings.iter().all(Option::is_none)
+        && let Some(offsets) = segment_offsets
+        && !text_non_ws.is_empty()
+    {
+        let count = text_non_ws.len() as i64;
+        let from = offsets.from.max(0);
+        let to = offsets.to.max(from);
+        let span = to - from;
+        for (k, slot) in timings.iter_mut().enumerate() {
+            let c_from = from + span * (k as i64) / count;
+            let c_to = from + span * ((k as i64) + 1) / count;
+            *slot = Some(CharTiming {
+                from: c_from,
+                to: c_to.max(c_from),
+                interpolated: true,
+            });
+        }
+        return timings;
+    }
+
+    // Interpolate characters dropped from CrispASR's `words` (e.g. punctuation and
+    // byte-fallback kanji in Japanese-detected chunks), capping duration so a dropped
+    // character does not swallow a long silence pause.
+    let mut idx = 0usize;
+    while idx < timings.len() {
+        if timings[idx].is_some() {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < timings.len() && timings[idx].is_none() {
+            idx += 1;
+        }
+        let run_end = idx;
+        let left_t = if run_start > 0 {
+            timings[run_start - 1].map_or(0, |timing| timing.to)
+        } else {
+            timings
+                .get(run_end)
+                .and_then(|slot| slot.map(|timing| timing.from))
+                .or_else(|| segment_offsets.map(|offsets| offsets.from.max(0)))
+                .unwrap_or(0)
+        };
+        let raw_right = timings
+            .get(run_end)
+            .and_then(|slot| slot.map(|timing| timing.from))
+            .or_else(|| segment_offsets.map(|offsets| offsets.to.max(0)))
+            .unwrap_or(left_t)
+            .max(left_t);
+        let len = (run_end - run_start) as i64;
+        let right_t = raw_right.min(left_t.saturating_add(MAX_INTERPOLATED_CHAR_MS.saturating_mul(len)));
+        for k in 0..(run_end - run_start) {
+            let c_from = left_t + (right_t - left_t) * (k as i64) / len;
+            let c_to = left_t + (right_t - left_t) * ((k as i64) + 1) / len;
+            timings[run_start + k] = Some(CharTiming {
+                from: c_from,
+                to: c_to.max(c_from),
+                interpolated: true,
+            });
+        }
+    }
+
+    timings
+}
+
+fn synthesize_segment_text(words: &[CrispWord]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&str> = None;
+    for word in words {
+        let trimmed = word.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(previous) = prev {
+            let standalone_punct =
+                !trimmed.chars().any(char::is_alphanumeric) && trimmed.chars().count() > 1;
+            if needs_joining_space(previous, trimmed) || standalone_punct {
+                out.push(' ');
+            }
+        }
+        out.push_str(trimmed);
+        prev = Some(trimmed);
+    }
+    out
 }
 
 fn build_transcript(output: CrispOutput, known_duration: Option<Duration>) -> Transcript {
     let mut words: Vec<Word> = Vec::new();
     for segment in output.transcription {
-        let confidences = align_token_confidence(&segment.words, &segment.tokens);
-        for (entry, confidence) in segment.words.into_iter().zip(confidences) {
-            let text = entry.text.trim().to_owned();
-            if text.is_empty() {
-                continue;
+        let owned_text;
+        let text = {
+            let trimmed = segment.text.trim();
+            if !trimmed.is_empty() {
+                trimmed
+            } else {
+                owned_text = synthesize_segment_text(&segment.words);
+                owned_text.as_str()
             }
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let pieces = split_word_pieces(text);
+        if pieces.is_empty() {
+            continue;
+        }
+
+        let text_non_ws: Vec<(usize, char)> = text
+            .char_indices()
+            .filter(|(_, ch)| !ch.is_whitespace())
+            .collect();
+        let char_confidences = align_char_confidences(&text_non_ws, &segment.tokens);
+        let char_timings = align_char_timestamps(&text_non_ws, &segment.words, segment.offsets);
+
+        for (piece_idx, piece) in pieces.into_iter().enumerate() {
+            let first_ci = text_non_ws.partition_point(|&(bi, _)| bi < piece.byte_range.start);
+            let end_ci = text_non_ws.partition_point(|&(bi, _)| bi < piece.byte_range.end);
+
             let prev_start = words.last().map_or(Duration::ZERO, |word| word.start);
-            let start = millis_clamped(entry.offsets.from, known_duration).max(prev_start);
+            let (raw_from, raw_to) = project_piece_timing(
+                &text_non_ws[first_ci..end_ci],
+                &char_timings[first_ci..end_ci],
+                prev_start.as_millis() as i64,
+            );
+            let start = millis_clamped(raw_from, known_duration).max(prev_start);
             let min_end = match known_duration {
                 Some(limit) => (start + Duration::from_millis(1)).min(limit),
                 None => start + Duration::from_millis(1),
             };
-            let end = millis_clamped(entry.offsets.to, known_duration).max(min_end);
-            let space_before = words
-                .last()
-                .is_some_and(|previous| needs_joining_space(&previous.text, &text));
+            let end = millis_clamped(raw_to, known_duration).max(min_end);
+
+            let confidence = project_piece_confidence(&char_confidences[first_ci..end_ci]);
+            let space_before = if piece_idx == 0 {
+                words
+                    .last()
+                    .is_some_and(|previous| needs_joining_space(&previous.text, &piece.text))
+            } else {
+                piece.space_before
+            };
+
             words.push(Word {
-                text,
+                text: piece.text,
                 space_before,
                 start,
                 end,
@@ -454,6 +693,48 @@ fn build_transcript(output: CrispOutput, known_duration: Option<Duration>) -> Tr
         _ => Vec::new(),
     };
     Transcript { duration, segments }
+}
+
+fn project_piece_timing(
+    chars: &[(usize, char)],
+    timings: &[Option<CharTiming>],
+    fallback_ms: i64,
+) -> (i64, i64) {
+    // Prefer directly mapped characters and lexical characters so dropped trailing
+    // punctuation (e.g. `?` in Japanese-detected chunks) does not stretch the word's
+    // end timestamp into a following pause.
+    let mut primary_from: Option<i64> = None;
+    let mut primary_to: Option<i64> = None;
+    let mut fallback_from: Option<i64> = None;
+    let mut fallback_to: Option<i64> = None;
+
+    for (&(_, ch), slot) in chars.iter().zip(timings) {
+        let Some(timing) = slot else {
+            continue;
+        };
+        fallback_from.get_or_insert(timing.from);
+        fallback_to = Some(timing.to);
+        if !timing.interpolated || ch.is_alphanumeric() {
+            primary_from.get_or_insert(timing.from);
+            primary_to = Some(timing.to);
+        }
+    }
+
+    let from = primary_from.or(fallback_from).unwrap_or(fallback_ms);
+    let to = primary_to.or(fallback_to).unwrap_or(from);
+    (from, to)
+}
+
+fn project_piece_confidence(confidences: &[Option<(f32, bool)>]) -> Option<f32> {
+    let mut lexical_min: Option<f32> = None;
+    let mut fallback_min: Option<f32> = None;
+    for &(score, is_lexical) in confidences.iter().flatten() {
+        fallback_min = Some(fallback_min.map_or(score, |cur| cur.min(score)));
+        if is_lexical {
+            lexical_min = Some(lexical_min.map_or(score, |cur| cur.min(score)));
+        }
+    }
+    lexical_min.or(fallback_min)
 }
 
 fn download_and_extract_engine(
@@ -615,6 +896,161 @@ mod tests {
         assert_eq!(words[1].confidence, Some(0.72));
         assert_eq!(words[2].text, "...");
         assert_eq!(words[2].confidence, Some(0.54));
+    }
+
+    #[test]
+    fn splits_merged_japanese_clause_in_english_detected_chunk_and_decodes_byte_fallback() {
+        let raw = r#"{
+            "transcription": [{
+                "text": "bit. ちょっと久しぶり。焦点しました。Are you",
+                "words": [
+                    {"text": "bit.", "offsets": {"from": 8160, "to": 8480}},
+                    {"text": "ちょっと久しぶり。焦点しました。Are", "offsets": {"from": 8560, "to": 12560}},
+                    {"text": "you", "offsets": {"from": 12560, "to": 12800}}
+                ],
+                "tokens": [
+                    {"text": "\u2581bit", "p": 0.99},
+                    {"text": ".", "p": 0.50},
+                    {"text": "\u2581", "p": 0.41},
+                    {"text": "ちょっと", "p": 0.98},
+                    {"text": "久", "p": 0.99},
+                    {"text": "し", "p": 0.99},
+                    {"text": "ぶ", "p": 0.99},
+                    {"text": "り", "p": 0.99},
+                    {"text": "。", "p": 0.60},
+                    {"text": "<0xE7>", "p": 0.40},
+                    {"text": "<0x84>", "p": 0.99},
+                    {"text": "<0xA6>", "p": 0.99},
+                    {"text": "点", "p": 0.99},
+                    {"text": "しました", "p": 0.99},
+                    {"text": "。", "p": 0.95},
+                    {"text": "A", "p": 0.81},
+                    {"text": "re", "p": 0.99},
+                    {"text": "\u2581you", "p": 0.99}
+                ]
+            }]
+        }"#;
+        let parsed: CrispOutput = serde_json::from_str(raw).unwrap();
+        let transcript = build_transcript(parsed, Some(Duration::from_secs(20)));
+        let words = &transcript.segments[0].words;
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "bit.",
+                "ちょっと",
+                "久しぶり。",
+                "焦点",
+                "しま",
+                "した。",
+                "Are",
+                "you"
+            ]
+        );
+        assert_eq!(words[0].end, Duration::from_millis(8480));
+        assert!(words[1].space_before);
+        assert!(!words[2].space_before);
+        assert!(!words[6].space_before);
+        assert!(words[7].space_before);
+        // Byte-fallback kanji 焦 (<0xE7><0x84><0xA6>) preserves its 0.40 low confidence.
+        assert_eq!(words[3].confidence, Some(0.40));
+        assert_eq!(words[6].confidence, Some(0.81));
+        assert!(words[1].start == Duration::from_millis(8560));
+        assert!(words[6].end == Duration::from_millis(12560));
+        assert!(words.windows(2).all(|pair| pair[0].start <= pair[1].start));
+    }
+
+    #[test]
+    fn repairs_shattered_english_dropped_kanji_and_punctuation_in_japanese_detected_chunk() {
+        let raw = r#"{
+            "transcription": [{
+                "text": "How are you doing? It's 新衣装の枠として、メイド衣装。",
+                "words": [
+                    {"text": "H", "offsets": {"from": 1000, "to": 1100}},
+                    {"text": "ow", "offsets": {"from": 1100, "to": 1300}},
+                    {"text": "are", "offsets": {"from": 1300, "to": 1500}},
+                    {"text": "you", "offsets": {"from": 1500, "to": 1700}},
+                    {"text": "doing", "offsets": {"from": 1700, "to": 2000}},
+                    {"text": "It", "offsets": {"from": 3600, "to": 3800}},
+                    {"text": "s", "offsets": {"from": 3800, "to": 3900}},
+                    {"text": "新", "offsets": {"from": 4000, "to": 4100}},
+                    {"text": "衣", "offsets": {"from": 4100, "to": 4200}},
+                    {"text": "装", "offsets": {"from": 4200, "to": 4400}},
+                    {"text": "の", "offsets": {"from": 4400, "to": 4500}},
+                    {"text": "として", "offsets": {"from": 4900, "to": 5200}},
+                    {"text": "メ", "offsets": {"from": 5300, "to": 5400}},
+                    {"text": "イ", "offsets": {"from": 5400, "to": 5500}},
+                    {"text": "ド", "offsets": {"from": 5500, "to": 5600}},
+                    {"text": "衣", "offsets": {"from": 5600, "to": 5700}},
+                    {"text": "装", "offsets": {"from": 5700, "to": 5900}}
+                ],
+                "tokens": [
+                    {"text": "H", "p": 0.47},
+                    {"text": "ow", "p": 0.99},
+                    {"text": "\u2581are", "p": 0.99},
+                    {"text": "\u2581you", "p": 0.99},
+                    {"text": "\u2581doing", "p": 0.99},
+                    {"text": "?", "p": 0.40},
+                    {"text": "\u2581It", "p": 0.85},
+                    {"text": "'", "p": 0.99},
+                    {"text": "s", "p": 0.99},
+                    {"text": "\u2581", "p": 0.90},
+                    {"text": "新", "p": 0.99},
+                    {"text": "衣", "p": 0.99},
+                    {"text": "装", "p": 0.99},
+                    {"text": "の", "p": 0.99},
+                    {"text": "<0xE6>", "p": 0.92},
+                    {"text": "<0x9E>", "p": 0.99},
+                    {"text": "<0xA0>", "p": 0.99},
+                    {"text": "として", "p": 0.99},
+                    {"text": "、", "p": 0.50},
+                    {"text": "メ", "p": 0.99},
+                    {"text": "イ", "p": 0.99},
+                    {"text": "ド", "p": 0.99},
+                    {"text": "衣", "p": 0.99},
+                    {"text": "装", "p": 0.99},
+                    {"text": "。", "p": 0.50}
+                ]
+            }]
+        }"#;
+        let parsed: CrispOutput = serde_json::from_str(raw).unwrap();
+        let transcript = build_transcript(parsed, Some(Duration::from_secs(10)));
+        let words = &transcript.segments[0].words;
+        let reconstructed: String = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i > 0 && w.space_before {
+                    format!(" {}", w.text)
+                } else {
+                    w.text.clone()
+                }
+            })
+            .collect();
+        assert_eq!(
+            reconstructed,
+            "How are you doing? It's 新衣装の枠として、メイド衣装。"
+        );
+
+        let how = words.iter().find(|w| w.text == "How").unwrap();
+        assert_eq!((how.start, how.end), (Duration::from_millis(1000), Duration::from_millis(1300)));
+        assert_eq!(how.confidence, Some(0.47));
+
+        // Dropped `?` must not stretch `doing?` across the 1.6s pause before `It's`.
+        let doing = words.iter().find(|w| w.text == "doing?").unwrap();
+        assert_eq!(doing.end, Duration::from_millis(2000));
+        assert_eq!(doing.confidence, Some(0.99));
+
+        let its = words.iter().find(|w| w.text == "It's").unwrap();
+        assert_eq!((its.start, its.end), (Duration::from_millis(3600), Duration::from_millis(3900)));
+
+        // Dropped byte-fallback kanji `枠` is recovered with interpolated timing and decoded confidence.
+        let waku = words.iter().find(|w| w.text == "枠").unwrap();
+        assert_eq!((waku.start, waku.end), (Duration::from_millis(4500), Duration::from_millis(4900)));
+        assert_eq!(waku.confidence, Some(0.92));
+
+        let maid = words.iter().find(|w| w.text == "メイド").unwrap();
+        assert_eq!((maid.start, maid.end), (Duration::from_millis(5300), Duration::from_millis(5600)));
     }
 
     #[test]

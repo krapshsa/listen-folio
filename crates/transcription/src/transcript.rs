@@ -1,9 +1,10 @@
+use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
 use serde::{Deserialize, Serialize};
 use std::{
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 mod hints;
 pub mod ngram;
@@ -104,33 +105,143 @@ impl TranscriptionControl {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordPiece {
     pub text: String,
+    pub byte_range: Range<usize>,
     pub space_before: bool,
 }
 
+fn is_hyphen_joiner(piece: &str) -> bool {
+    matches!(piece, "-" | "‐" | "‑")
+}
+
+fn is_opening_punctuation(piece: &str) -> bool {
+    let mut chars = piece.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    chars.all(|ch| ch == first)
+        && matches!(
+            first,
+            '(' | '[' | '{' | '“' | '‘' | '「' | '『' | '（' | '【' | '《' | '〈' | '〔'
+        )
+}
+
+/// Splits text into displayable word pieces across space-delimited scripts and
+/// unspaced CJK/Japanese runs using ICU4X's dictionary-backed word segmenter.
+///
+/// Preserves hyphenated ASCII compounds (e.g. `mixed-language`), attaches
+/// opening brackets/quotes to the following word, and attaches closing/trailing
+/// punctuation to the preceding word.
 pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
+    let segmenter = WordSegmenter::new_auto(WordBreakInvariantOptions::default());
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut iter = segmenter.segment_str(text).peekable();
+    while let Some(start) = iter.next() {
+        let Some(&end) = iter.peek() else {
+            break;
+        };
+        if start < end {
+            raw.push((start, end));
+        }
+    }
+
+    // Keep hyphenated ASCII compounds (e.g. "mixed-language", "co-op", "3-gram") together.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let (start, mut end) = raw[i];
+        while i + 2 < raw.len() {
+            let (sep_start, sep_end) = raw[i + 1];
+            let (next_start, next_end) = raw[i + 2];
+            if is_hyphen_joiner(&text[sep_start..sep_end])
+                && text[start..end]
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+                && text[next_start..next_end]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            {
+                end = next_end;
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        merged.push((start, end));
+        i += 1;
+    }
+
     let mut words: Vec<WordPiece> = Vec::new();
     let mut prefix = String::new();
+    let mut prefix_start: Option<usize> = None;
+    let mut prefix_end = 0usize;
+    let mut prefix_space_before = false;
     let mut space_before = false;
-    for piece in text.split_word_bounds() {
+
+    for (start, end) in merged {
+        let piece = &text[start..end];
         if piece.chars().all(char::is_whitespace) {
+            if !prefix.is_empty() {
+                let p_start = prefix_start.take().unwrap_or(start);
+                words.push(WordPiece {
+                    text: std::mem::take(&mut prefix),
+                    byte_range: p_start..prefix_end,
+                    space_before: prefix_space_before,
+                });
+                prefix_space_before = false;
+            }
             space_before = !words.is_empty();
         } else if piece.chars().any(char::is_alphanumeric) {
+            let (word_start, word_space_before) = match prefix_start.take() {
+                Some(p_start) => (p_start, prefix_space_before),
+                None => (start, space_before),
+            };
             prefix.push_str(piece);
             words.push(WordPiece {
                 text: std::mem::take(&mut prefix),
-                space_before,
+                byte_range: word_start..end,
+                space_before: word_space_before,
             });
+            prefix_space_before = false;
             space_before = false;
-        } else if !space_before && let Some(word) = words.last_mut() {
+        } else if !space_before
+            && prefix.is_empty()
+            && !is_opening_punctuation(piece)
+            && let Some(word) = words.last_mut()
+        {
             word.text.push_str(piece);
+            word.byte_range.end = end;
         } else {
+            if prefix_start.is_none() {
+                prefix_start = Some(start);
+                prefix_space_before = space_before;
+            }
             prefix.push_str(piece);
+            prefix_end = end;
+            space_before = false;
         }
     }
-    if let Some(word) = words.last_mut() {
-        word.text.push_str(&prefix);
+
+    if !prefix.is_empty() {
+        let p_start = prefix_start.unwrap_or(0);
+        if !prefix_space_before
+            && !words.is_empty()
+            && !is_opening_punctuation(&prefix)
+            && let Some(word) = words.last_mut()
+        {
+            word.text.push_str(&prefix);
+            word.byte_range.end = prefix_end;
+        } else {
+            words.push(WordPiece {
+                text: prefix,
+                byte_range: p_start..prefix_end,
+                space_before: prefix_space_before,
+            });
+        }
     }
     words
 }
@@ -266,5 +377,86 @@ mod tests {
             "今日は", "いい", "天気", "ですね"
         ])));
         assert!(!is_likely_english(&mk_transcript(&[])));
+    }
+
+    #[test]
+    fn split_word_pieces_segments_mixed_english_japanese_and_chinese_losslessly() {
+        let cases = [
+            (
+                "bit. ちょっと久しぶりって感じかな。とにかくね、Are you",
+                vec![
+                    ("bit.", false),
+                    ("ちょっと", true),
+                    ("久しぶり", false),
+                    ("って", false),
+                    ("感じ", false),
+                    ("かな。", false),
+                    ("とにかく", false),
+                    ("ね、", false),
+                    ("Are", false),
+                    ("you", true),
+                ],
+            ),
+            (
+                "我今天用Rust寫了一個mixed-language的分詞測試。",
+                vec![
+                    ("我", false),
+                    ("今天", false),
+                    ("用", false),
+                    ("Rust", false),
+                    ("寫了", false),
+                    ("一個", false),
+                    ("mixed-language", false),
+                    ("的", false),
+                    ("分詞", false),
+                    ("測試。", false),
+                ],
+            ),
+            (
+                "彼は「こんにちは」と言った。アイリス（IRyS）です。",
+                vec![
+                    ("彼", false),
+                    ("は", false),
+                    ("「こんにちは」", false),
+                    ("と", false),
+                    ("言", false),
+                    ("った。", false),
+                    ("アイリス", false),
+                    ("（IRyS）", false),
+                    ("です。", false),
+                ],
+            ),
+            (
+                "Hello & world! why?why?",
+                vec![
+                    ("Hello", false),
+                    ("&", true),
+                    ("world!", true),
+                    ("why?", true),
+                    ("why?", false),
+                ],
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let pieces = split_word_pieces(input);
+            let actual: Vec<(&str, bool)> = pieces
+                .iter()
+                .map(|p| (p.text.as_str(), p.space_before))
+                .collect();
+            assert_eq!(actual, expected, "input: {input}");
+            let reconstructed: String = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    if i > 0 && p.space_before {
+                        format!(" {}", p.text)
+                    } else {
+                        p.text.clone()
+                    }
+                })
+                .collect();
+            assert_eq!(reconstructed, input);
+        }
     }
 }
