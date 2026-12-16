@@ -44,7 +44,7 @@ pub fn refine_with_ngram(
             refine_single_and_split_entities(segment, &pool, &mut report);
             refine_honorific_surnames(segment, &pool, &mut report);
             refine_person_given_names(segment, &pool, &mut report);
-            refine_exact_casing(segment, &pool, &mut report);
+            refine_exact_casing(segment, &pool, ngram, &mut report);
         }
     }
 
@@ -93,6 +93,8 @@ struct EntityCandidate {
     joined_phonetic: String,
     source: CandidateSource,
     has_uppercase: bool,
+    is_distinctive_case: bool,
+    is_all_caps: bool,
 }
 
 impl EntityCandidate {
@@ -109,6 +111,13 @@ impl EntityCandidate {
         let joined_norm = norm_words.concat();
         let joined_phonetic = phonetic_code(&joined_norm);
         let has_uppercase = display.chars().any(char::is_uppercase);
+        let is_distinctive_case = words.len() == 1 && has_internal_uppercase(&display);
+        let alpha_count = display.chars().filter(|ch| ch.is_alphabetic()).count();
+        let is_all_caps = alpha_count > 0
+            && display
+                .chars()
+                .filter(|ch| ch.is_alphabetic())
+                .all(char::is_uppercase);
         Some(Self {
             display,
             words,
@@ -118,6 +127,8 @@ impl EntityCandidate {
             joined_phonetic,
             source,
             has_uppercase,
+            is_distinctive_case,
+            is_all_caps,
         })
     }
 
@@ -552,7 +563,11 @@ fn refine_single_and_split_entities(
             }
             let entity = pool.entities.iter().find(|entity| {
                 entity.words.len() == 1
-                    && entity.joined_norm.len() >= 5
+                    && (entity.joined_norm.len() >= 5
+                        || (span_len == 1
+                            && entity.source.is_metadata()
+                            && entity.is_distinctive_case
+                            && entity.joined_norm.len() == 4))
                     && matches_single_or_split_entity(span, entity)
             })?;
             Some((span_len, entity))
@@ -642,7 +657,13 @@ fn matches_single_or_split_entity(span: &[Word], entity: &EntityCandidate) -> bo
     let char_sim = normalized_similarity(&joined, &entity.joined_norm);
 
     if phonetic_dist == 0 {
+        if entity.joined_norm.len() < 5 {
+            return any_capitalized && !all_common && char_sim >= 0.75;
+        }
         return char_sim >= 0.55 && (min_conf < 0.85 || !all_common);
+    }
+    if entity.joined_norm.len() < 5 {
+        return false;
     }
     phonetic_dist == 1
         && entity.joined_phonetic.len() >= 4
@@ -769,17 +790,31 @@ fn has_clause_break(trailing: &str) -> bool {
         .any(|ch| matches!(ch, '.' | '!' | '?' | ',' | ';' | ':'))
 }
 
-fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut RefineReport) {
+fn refine_exact_casing(
+    segment: &mut Segment,
+    pool: &CandidatePool,
+    ngram: Option<&NgramScorer>,
+    report: &mut RefineReport,
+) {
     for entity in &pool.entities {
         if !entity.source.is_metadata() || !entity.has_uppercase {
             continue;
         }
+        let is_all_caps_dict_word = entity.words.len() == 1
+            && entity.is_all_caps
+            && entity.joined_norm.len() >= 4
+            && ngram.is_some_and(|scorer| scorer.contains_word(&entity.joined_norm));
         let len = entity.words.len();
         if len > segment.words.len() {
             continue;
         }
         for idx in 0..=segment.words.len() - len {
             let span = &segment.words[idx..idx + len];
+            if is_all_caps_dict_word
+                && !span[0].text.chars().any(char::is_uppercase)
+            {
+                continue;
+            }
             let all_exact = span
                 .iter()
                 .enumerate()
@@ -1293,7 +1328,7 @@ fn encode_consonant(bytes: &[u8], i: usize, out: &mut String) -> usize {
             1
         }
         b'w' if next == Some(b'h') => {
-            push_phonetic(out, 'W');
+            push_phonetic(out, if next2 == Some(b'o') { 'H' } else { 'W' });
             2
         }
         b'w' => {
@@ -2162,5 +2197,99 @@ ngram 1=5
             join_words(&transcript.segments[0].words),
             "Katelyn called, then Katelyn, I think, met Caitlin Clark and Dr. Caitlin."
         );
+    }
+
+    #[test]
+    fn repairs_whole_life_to_hololive_and_iris_to_irys_without_corrupting_lowercase_whole_life() {
+        let hints = TranscriptionHints {
+            terms: vec!["FancyRyS".into(), "IRyS".into(), "hololive".into()],
+            phrases: Vec::new(),
+        };
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(20),
+            segments: vec![
+                segment_from(vec![
+                    make_word("Hi", 0, 200, Some(0.87)),
+                    make_word("Iris,", 200, 500, Some(0.26)),
+                    make_word("it's", 500, 700, Some(1.0)),
+                    make_word("Iris", 700, 1000, Some(1.0)),
+                    make_word("from", 1000, 1200, Some(1.0)),
+                    make_word("Whole", 1200, 1500, Some(0.99)),
+                    make_word("Life", 1500, 1800, Some(1.0)),
+                    make_word("Promise.", 1800, 2200, Some(1.0)),
+                ]),
+                segment_from(vec![
+                    make_word("I", 3000, 3100, Some(1.0)),
+                    make_word("waited", 3100, 3400, Some(1.0)),
+                    make_word("my", 3400, 3600, Some(1.0)),
+                    make_word("whole", 3600, 3900, Some(0.99)),
+                    make_word("life", 3900, 4200, Some(1.0)),
+                    make_word("for", 4200, 4400, Some(1.0)),
+                    make_word("whole", 4400, 4700, Some(0.52)),
+                    make_word("live.", 4700, 5000, Some(0.60)),
+                ]),
+            ],
+        };
+
+        let report = refine(&mut transcript, &hints);
+        assert!(!report.changes.is_empty());
+        assert_eq!(
+            join_words(&transcript.segments[0].words),
+            "Hi IRyS, it's IRyS from hololive Promise."
+        );
+        assert_eq!(
+            join_words(&transcript.segments[1].words),
+            "I waited my whole life for hololive."
+        );
+    }
+
+    #[test]
+    fn refine_exact_casing_does_not_shout_ordinary_lowercase_dictionary_words() {
+        let arpa = "\
+\\data\\
+ngram 1=4
+
+\\1-grams:
+-99\t<s>\t-0.5
+-1.1\t</s>
+-3.5\tball\t-0.2
+-3.8\toutfit\t-0.2
+
+\\end\\
+";
+        let dir = std::env::temp_dir().join(format!(
+            "listenfolio-refine-allcaps-guard-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("allcaps-3gram.bin");
+        ngram::compile_arpa(std::io::Cursor::new(arpa.as_bytes()), &index).unwrap();
+        let scorer = NgramScorer::open(&index).unwrap();
+
+        let hints = TranscriptionHints {
+            terms: vec!["BALL".into(), "OUTFIT".into(), "SNL".into()],
+            phrases: Vec::new(),
+        };
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(10),
+            segments: vec![segment_from(vec![
+                make_word("new", 0, 200, Some(0.99)),
+                make_word("outfit", 200, 500, Some(0.99)),
+                make_word("at", 500, 700, Some(0.99)),
+                make_word("the", 700, 900, Some(0.99)),
+                make_word("ball", 900, 1200, Some(0.99)),
+                make_word("on", 1200, 1400, Some(0.99)),
+                make_word("snl.", 1400, 1700, Some(0.99)),
+            ])],
+        };
+
+        let _ = refine_with_ngram(&mut transcript, &hints, Some(&scorer));
+        assert_eq!(
+            join_words(&transcript.segments[0].words),
+            "new outfit at the ball on SNL."
+        );
+
+        drop(scorer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

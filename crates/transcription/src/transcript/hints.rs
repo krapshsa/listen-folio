@@ -254,7 +254,8 @@ impl HintCollector {
             && (has_uppercase(&trimmed)
                 || contains_cjk(&trimmed)
                 || trimmed.contains('.')
-                || trimmed.contains('-'))
+                || trimmed.contains('-')
+                || (words.len() == 1 && is_standalone_lowercase_term(&trimmed)))
         {
             self.add_user_term(&trimmed);
         } else {
@@ -345,11 +346,59 @@ impl HintCollector {
         if trimmed.is_empty() || looks_like_url_or_noise(&trimmed) {
             return;
         }
-        let words = trimmed.split_whitespace().count();
-        if words <= MAX_TERM_WORDS && has_uppercase(&trimmed) {
+        let segments = split_channel_label(&trimmed);
+        if segments.len() > 1 {
+            for segment in segments {
+                self.collect_channel_segment(&segment);
+            }
+            return;
+        }
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() <= MAX_TERM_WORDS && has_uppercase(&trimmed) {
             self.add_term(&trimmed);
+            if words.len() == 1 {
+                self.collect_hyphenated_brand_parts(words[0]);
+            }
+        } else if words.len() == 1 && is_standalone_lowercase_term(&trimmed) {
+            self.insert_term(&trimmed, None, false);
         } else {
             self.collect_prose(&trimmed, ProseStyle::Title);
+        }
+    }
+
+    fn collect_channel_segment(&mut self, segment: &str) {
+        let cleaned = clean_entity_edges(segment);
+        if cleaned.is_empty() || looks_like_url_or_noise(&cleaned) {
+            return;
+        }
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.is_empty() || words.len() > MAX_TERM_WORDS {
+            self.collect_prose(&cleaned, ProseStyle::Title);
+            return;
+        }
+        if words.len() == 1 {
+            let word = words[0];
+            if is_stop_word(word) || is_role_word(word) || is_common_headline_word(word) {
+                return;
+            }
+            if has_uppercase(word) || word.chars().count() >= 3 {
+                self.insert_term(word, None, false);
+            }
+            self.collect_hyphenated_brand_parts(word);
+        } else if has_uppercase(&cleaned) {
+            self.add_term(&cleaned);
+        }
+    }
+
+    fn collect_hyphenated_brand_parts(&mut self, word: &str) {
+        if !word.contains('-') {
+            return;
+        }
+        for part in word.split('-') {
+            let trimmed = part.trim();
+            if trimmed.chars().all(char::is_alphabetic) && is_standalone_lowercase_term(trimmed) {
+                self.insert_term(trimmed, None, false);
+            }
         }
     }
 
@@ -372,6 +421,14 @@ impl HintCollector {
         }) && words.iter().any(|word| !is_connector_word(word));
         if has_entity_casing {
             self.add_term(&trimmed);
+            return;
+        }
+        if words.len() == 2
+            && is_region_or_language_marker(words[1])
+            && is_lowercase_brand_word(words[0])
+        {
+            self.insert_term(words[0], None, false);
+            self.insert_term(&trimmed, None, false);
         }
     }
 
@@ -398,11 +455,12 @@ impl HintCollector {
                 continue;
             }
             let title_case_heavy = matches!(style, ProseStyle::Title) && looks_title_cased(&tokens);
+            let all_caps_heavy = looks_all_caps_clause(&tokens);
             let mut run: Vec<&ClauseToken<'_>> = Vec::new();
             let mut run_started_at_clause_start = false;
             for (index, token) in tokens.iter().enumerate() {
                 let at_start = index == 0;
-                if token.is_entity_candidate(at_start, title_case_heavy) {
+                if token.is_entity_candidate(at_start, title_case_heavy, all_caps_heavy) {
                     if run.is_empty() {
                         run_started_at_clause_start = at_start;
                     }
@@ -520,14 +578,25 @@ impl<'a> ClauseToken<'a> {
         Some(Self { core, ends_phrase })
     }
 
-    fn is_entity_candidate(&self, at_start: bool, title_case_heavy: bool) -> bool {
-        if is_acronym(self.core) || is_camel_case(self.core) {
+    fn is_entity_candidate(
+        &self,
+        at_start: bool,
+        title_case_heavy: bool,
+        all_caps_heavy: bool,
+    ) -> bool {
+        if is_camel_case(self.core) {
             return !is_stop_word(self.core);
+        }
+        if is_acronym(self.core) {
+            return !all_caps_heavy && !is_stop_word(self.core);
         }
         if has_digit(self.core) && has_uppercase(self.core) {
             return true;
         }
         if !starts_with_uppercase(self.core) {
+            return false;
+        }
+        if all_caps_heavy && is_all_caps_word(self.core) {
             return false;
         }
         if is_role_word(self.core) {
@@ -701,18 +770,48 @@ fn is_closing_single_quote(chars: &[(usize, char)], idx: usize) -> bool {
     prev_ok && next_ok
 }
 
+fn is_clause_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '|'
+            | '?'
+            | '!'
+            | '\u{3010}'
+            | '\u{3011}'
+            | '\u{300C}'
+            | '\u{300D}'
+            | '\u{300E}'
+            | '\u{300F}'
+            | '\u{3014}'
+            | '\u{3015}'
+            | '\u{300A}'
+            | '\u{300B}'
+            | '\u{3008}'
+            | '\u{3009}'
+            | '\u{FF08}'
+            | '\u{FF09}'
+            | '\u{FF3B}'
+            | '\u{FF3D}'
+            | '\u{FF01}'
+            | '\u{FF1F}'
+            | '\u{3002}'
+            | '\u{FF5C}'
+            | '\u{FF0F}'
+            | '\u{25BC}'
+    )
+}
+
 fn split_clauses(text: &str) -> Vec<&str> {
     let mut clauses = Vec::new();
     let mut start = 0;
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_split = matches!(bytes[i], b'\n' | b'|' | b'?' | b'!')
-            || (bytes[i] == b':'
+    for (i, ch) in text.char_indices() {
+        let is_split = is_clause_separator(ch)
+            || (ch == ':'
                 && bytes
                     .get(i + 1)
                     .is_none_or(|next| next.is_ascii_whitespace()))
-            || (bytes[i] == b'.'
+            || (ch == '.'
                 && bytes
                     .get(i + 1)
                     .is_some_and(|next| next.is_ascii_whitespace())
@@ -722,9 +821,8 @@ fn split_clauses(text: &str) -> Vec<&str> {
             if !slice.is_empty() {
                 clauses.push(slice);
             }
-            start = i + 1;
+            start = i + ch.len_utf8();
         }
-        i += 1;
     }
     let tail = text[start..].trim();
     if !tail.is_empty() {
@@ -794,6 +892,72 @@ fn looks_like_url_or_noise(text: &str) -> bool {
         || lower.contains(".org/")
 }
 
+fn split_channel_label(label: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_part in label.split(['|', '/']) {
+        let mut current = Vec::new();
+        for token in raw_part.split_whitespace() {
+            let normalized = token.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(normalized.as_str(), "ch" | "channel" | "-") {
+                if !current.is_empty() {
+                    out.push(current.join(" "));
+                    current.clear();
+                }
+            } else {
+                current.push(token);
+            }
+        }
+        if !current.is_empty() {
+            out.push(current.join(" "));
+        }
+    }
+    out
+}
+
+fn is_region_or_language_marker(word: &str) -> bool {
+    matches!(
+        word,
+        "EN" | "JP" | "ID" | "KR" | "CN" | "TW" | "US" | "UK" | "English" | "Japanese"
+    )
+}
+
+fn is_standalone_lowercase_term(word: &str) -> bool {
+    word.chars().count() >= 4
+        && !is_stop_word(word)
+        && !is_role_word(word)
+        && !is_common_headline_word(word)
+}
+
+fn is_lowercase_brand_word(word: &str) -> bool {
+    word.chars().all(|ch| ch.is_ascii_lowercase()) && is_standalone_lowercase_term(word)
+}
+
+fn looks_all_caps_clause(tokens: &[ClauseToken<'_>]) -> bool {
+    let mut eligible = 0usize;
+    let mut all_caps = 0usize;
+    for token in tokens {
+        let alpha_count = token.core.chars().filter(|ch| ch.is_alphabetic()).count();
+        if alpha_count >= 2 {
+            eligible += 1;
+            if is_all_caps_word(token.core) {
+                all_caps += 1;
+            }
+        }
+    }
+    eligible >= 2 && all_caps * 4 >= eligible * 3
+}
+
+fn is_all_caps_word(word: &str) -> bool {
+    let mut count = 0usize;
+    for ch in word.chars().filter(|ch| ch.is_alphabetic()) {
+        if !ch.is_uppercase() {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 fn looks_title_cased(tokens: &[ClauseToken<'_>]) -> bool {
     if tokens.len() < 4 {
         return false;
@@ -829,6 +993,9 @@ fn is_acronym(word: &str) -> bool {
 }
 
 fn is_camel_case(word: &str) -> bool {
+    if contains_cjk(word) {
+        return false;
+    }
     let mut saw_lower = false;
     let mut leading_upper = 0usize;
     let mut saw_non_upper = false;
@@ -1049,8 +1216,14 @@ fn is_role_word(word: &str) -> bool {
 }
 
 fn is_stop_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let normalized = if lower.contains('\u{2019}') {
+        std::borrow::Cow::Owned(lower.replace('\u{2019}', "'"))
+    } else {
+        std::borrow::Cow::Borrowed(lower.as_str())
+    };
     matches!(
-        word.to_ascii_lowercase().as_str(),
+        normalized.as_ref(),
         "a" | "an"
             | "the"
             | "and"
@@ -1104,6 +1277,37 @@ fn is_stop_word(word: &str) -> bool {
             | "we"
             | "you"
             | "i"
+            | "i'm"
+            | "i've"
+            | "i'll"
+            | "i'd"
+            | "it's"
+            | "he's"
+            | "she's"
+            | "we're"
+            | "you're"
+            | "they're"
+            | "that's"
+            | "there's"
+            | "here's"
+            | "what's"
+            | "who's"
+            | "let's"
+            | "don't"
+            | "doesn't"
+            | "didn't"
+            | "can't"
+            | "couldn't"
+            | "won't"
+            | "wouldn't"
+            | "shouldn't"
+            | "isn't"
+            | "aren't"
+            | "wasn't"
+            | "weren't"
+            | "haven't"
+            | "hasn't"
+            | "hadn't"
             | "my"
             | "your"
             | "his"
@@ -1593,5 +1797,65 @@ mod tests {
             clean_description_lead(&over_limit).chars().count(),
             MAX_DESCRIPTION_CHARS
         );
+    }
+
+    #[test]
+    fn extracts_channel_brand_and_strips_fullwidth_brackets_and_all_caps_shouting() {
+        let tags = vec![
+            "hololive".into(),
+            "hololive production".into(),
+            "COVER Corp".into(),
+            "hololive English".into(),
+            "hololive EN".into(),
+            "holoEN".into(),
+            "teaser".into(),
+            "trailer".into(),
+        ];
+        let desc = "Sparkly and Sweet :D I'm ready to BALL!!! IRｙSのおめかしパーティーにご招待！！\n\n\
+            STREAM MY NEW ORIGINAL MV My CAR IS IN DANGER ▼\n\
+            https://youtu.be/example";
+
+        let hints = TranscriptionHints::from_metadata(&MediaMetadata {
+            title: Some("【NEW OUTFIT REVEAL】Dressing Up Real #FancyRyS 👗 おめかしタイムだ！"),
+            channel: Some("IRyS Ch. hololive"),
+            tags: &tags,
+            chapters: &[],
+            description: Some(desc),
+            filename: None,
+        });
+
+        assert!(hints.terms.contains(&"FancyRyS".to_owned()), "terms={:?}", hints.terms);
+        assert!(hints.terms.contains(&"IRyS".to_owned()), "terms={:?}", hints.terms);
+        assert!(hints.terms.contains(&"hololive".to_owned()), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.contains('【') || t.contains('】')), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("outfit")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("stream")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("original")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("danger")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("i'm")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.eq_ignore_ascii_case("teaser")), "terms={:?}", hints.terms);
+        assert!(!hints.terms.iter().any(|t| t.contains("パーティー")), "terms={:?}", hints.terms);
+    }
+
+    #[test]
+    fn extracts_lowercase_brand_from_hyphenated_channel_and_user_glossary() {
+        let from_channel = TranscriptionHints::from_metadata(&MediaMetadata {
+            channel: Some("Mori Calliope Ch. hololive-EN"),
+            ..Default::default()
+        });
+        assert!(from_channel.terms.contains(&"Mori Calliope".to_owned()));
+        assert!(from_channel.terms.contains(&"hololive".to_owned()));
+
+        let from_tags = TranscriptionHints::from_metadata(&MediaMetadata {
+            tags: &["hololive English".into(), "hololive EN".into(), "news".into()],
+            ..Default::default()
+        });
+        assert!(from_tags.terms.contains(&"hololive".to_owned()));
+        assert!(!from_tags.terms.iter().any(|t| t.eq_ignore_ascii_case("news")));
+
+        let mut manual = TranscriptionHints::default();
+        let added = manual.merge_user_context("hololive, irys");
+        assert!(added.iter().any(|t| t == "hololive"), "added={added:?}");
+        assert!(added.iter().any(|t| t == "irys"), "added={added:?}");
     }
 }
