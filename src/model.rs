@@ -4,9 +4,11 @@ use crate::{
     mirror::{self, MirrorCandidate, VerifiedDownload},
 };
 use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
+use listenfolio_transcription::transcript::ngram::{self, NgramScorer};
 use std::{
     fs,
-    io,
+    io::{self, BufReader, Seek},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -15,6 +17,13 @@ const HF_BASES: &[(&str, &str)] = &[
     ("Hugging Face", "https://huggingface.co"),
     ("HF Mirror", "https://hf-mirror.com"),
 ];
+
+const ENGLISH_NGRAM_FILE_NAME: &str = "en-3gram.bin";
+const ENGLISH_NGRAM_ARPA_URL: &str =
+    "https://github.com/synesthesiam/rhasspy-profiles/releases/download/v1.0-en/en-70k-0.2-pruned.lm.gz";
+const ENGLISH_NGRAM_ARPA_BYTES: u64 = 33_610_324;
+const ENGLISH_NGRAM_ARPA_SHA256: &str =
+    "f51cb08c0adb9d095ad8b1368b0353c7d25be2a56e579462463cbb8ec6bc8417";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelKind {
@@ -277,6 +286,72 @@ fn download_model_from_mirrors(
     }
 }
 
+fn english_ngram_path() -> Result<PathBuf> {
+    Ok(app_dirs::data_dir()?
+        .join("models")
+        .join(ENGLISH_NGRAM_FILE_NAME))
+}
+
+pub fn ensure_english_ngram() -> Option<NgramScorer> {
+    let path = match english_ngram_path() {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!(target: "N-gram", "Failed to resolve English 3-gram index path: {error:#}");
+            return None;
+        }
+    };
+    if let Ok(scorer) = NgramScorer::open(&path) {
+        return Some(scorer);
+    }
+    match download_and_compile_english_ngram(&path) {
+        Ok(()) => match NgramScorer::open(&path) {
+            Ok(scorer) => {
+                log::info!(target: "N-gram", "English 3-gram index ready.");
+                Some(scorer)
+            }
+            Err(error) => {
+                log::warn!(target: "N-gram", "Failed to load English 3-gram index: {error:#}");
+                None
+            }
+        },
+        Err(error) => {
+            log::warn!(target: "N-gram", "Skipping English 3-gram index download: {error:#}");
+            None
+        }
+    }
+}
+
+fn download_and_compile_english_ngram(index_path: &Path) -> Result<()> {
+    let parent = index_path.parent().context("Model directory not found")?;
+    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut archive =
+        NamedTempFile::new_in(parent).context("Failed to create temporary N-gram download file")?;
+    let spec = VerifiedDownload {
+        url: ENGLISH_NGRAM_ARPA_URL,
+        expected_len: ENGLISH_NGRAM_ARPA_BYTES,
+        expected_sha256: ENGLISH_NGRAM_ARPA_SHA256,
+        log_target: "N-gram",
+    };
+    log::info!(target: "N-gram", "Downloading English 3-gram corpus and building offline index...");
+    let mut ignored_progress = |_| {};
+    mirror::download_verified_file(spec, archive.as_file_mut(), &mut ignored_progress)?;
+    archive.as_file_mut().rewind()?;
+
+    let compiled =
+        NamedTempFile::new_in(parent).context("Failed to create temporary N-gram index file")?;
+    let decoder = GzDecoder::new(archive.as_file());
+    ngram::compile_arpa(BufReader::new(decoder), compiled.path())?;
+    compiled
+        .as_file()
+        .sync_all()
+        .context("Failed to save N-gram index")?;
+    compiled
+        .persist(index_path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Failed to save {}", index_path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +365,15 @@ mod tests {
         }
         assert_eq!(ModelKind::from_id("large-v3"), None);
         assert_eq!(ModelKind::from_id("parakeet-tdt-v2"), None);
+    }
+
+    #[test]
+    fn english_ngram_checksum_is_valid_sha256_hex() {
+        assert_eq!(ENGLISH_NGRAM_ARPA_SHA256.len(), 64);
+        assert!(
+            ENGLISH_NGRAM_ARPA_SHA256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
     }
 }

@@ -255,11 +255,23 @@ impl TranscriptionRequest {
         mut transcript: Transcript,
         hints: &transcript::TranscriptionHints,
     ) -> Transcript {
+        if self.control.cancelled() {
+            return transcript.into_readable_paragraphs();
+        }
+        let ngram = transcript::is_likely_english(&transcript)
+            .then(crate::model::ensure_english_ngram)
+            .flatten();
+        if self.control.cancelled() {
+            return transcript.into_readable_paragraphs();
+        }
+
         if let Some(context) = self.user_context.as_deref().filter(|s| !s.trim().is_empty()) {
-            if self.control.cancelled() {
-                return transcript.into_readable_paragraphs();
-            }
-            let report = transcript::apply_user_context(&mut transcript, context, hints);
+            let report = transcript::apply_user_context_with_ngram(
+                &mut transcript,
+                context,
+                hints,
+                ngram.as_ref(),
+            );
             let pct = (report.coverage() * 100.0).round() as u32;
             match report.mode {
                 Some(transcript::UserContextMode::ReferenceTranscript) => {
@@ -294,7 +306,7 @@ impl TranscriptionRequest {
             return transcript;
         }
 
-        let report = transcript::refine(&mut transcript, hints);
+        let report = transcript::refine_with_ngram(&mut transcript, hints, ngram.as_ref());
         log_refine_changes(&report);
         transcript
     }
@@ -394,7 +406,7 @@ fn log_refine_changes(report: &transcript::RefineReport) {
             .collect();
         log::info!(
             target: "Transcription",
-            "Auto-corrected {} proper nouns or phrases ({}).",
+            "Auto-corrected {} words or phrases ({}).",
             report.changes.len(),
             preview.join(", ")
         );
