@@ -6,13 +6,17 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 mod hints;
+pub mod ngram;
 mod paragraphs;
 mod reference;
 mod refine;
 pub use hints::{MediaMetadata, TranscriptionHints};
+pub use ngram::NgramScorer;
 pub use paragraphs::{SegmentSplitMap, needs_joining_space};
-pub use reference::{UserContextMode, UserContextReport, apply_user_context};
-pub use refine::{RefineChange, RefineReport, refine};
+pub use reference::{
+    UserContextMode, UserContextReport, apply_user_context, apply_user_context_with_ngram,
+};
+pub use refine::{RefineChange, RefineReport, refine, refine_with_ngram};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Transcript {
@@ -131,6 +135,24 @@ pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
     words
 }
 
+pub fn is_likely_english(transcript: &Transcript) -> bool {
+    let mut alpha = 0usize;
+    let mut ascii_latin = 0usize;
+    for segment in &transcript.segments {
+        for word in &segment.words {
+            for ch in word.text.chars() {
+                if ch.is_alphabetic() {
+                    alpha += 1;
+                    if ch.is_ascii_alphabetic() {
+                        ascii_latin += 1;
+                    }
+                }
+            }
+        }
+    }
+    alpha >= 8 && ascii_latin * 100 >= alpha * 85
+}
+
 pub fn normalize_word(text: &str) -> String {
     text.chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -200,5 +222,49 @@ mod tests {
         });
         let word: Word = serde_json::from_value(legacy).unwrap();
         assert!(!word.needs_review());
+    }
+
+    #[test]
+    fn is_likely_english_distinguishes_english_from_cjk_japanese_and_empty() {
+        let mk_transcript = |texts: &[&str]| Transcript {
+            duration: Duration::from_secs(2),
+            segments: if texts.is_empty() {
+                Vec::new()
+            } else {
+                vec![Segment {
+                    start: Duration::ZERO,
+                    end: Duration::from_secs(2),
+                    words: texts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| Word {
+                            text: (*text).to_owned(),
+                            space_before: i > 0,
+                            start: Duration::ZERO,
+                            end: Duration::from_millis(200),
+                            confidence: Some(0.95),
+                            alternative: None,
+                        })
+                        .collect(),
+                }]
+            },
+        };
+
+        assert!(is_likely_english(&mk_transcript(&[
+            "You",
+            "said",
+            "that",
+            "was",
+            "a",
+            "biking",
+            "accident."
+        ])));
+        assert!(!is_likely_english(&mk_transcript(&[
+            "今天", "我們", "測試", "語音"
+        ])));
+        assert!(!is_likely_english(&mk_transcript(&[
+            "今日は", "いい", "天気", "ですね"
+        ])));
+        assert!(!is_likely_english(&mk_transcript(&[])));
     }
 }

@@ -1,4 +1,8 @@
-use super::{Segment, Transcript, TranscriptionHints, Word, levenshtein_slice, strip_possessive};
+use super::{
+    Segment, Transcript, TranscriptionHints, Word, levenshtein_slice,
+    ngram::{self, NgramScorer},
+    strip_possessive,
+};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -21,6 +25,16 @@ pub struct RefineReport {
 /// Refines a transcript offline using metadata hints, document-level self-consistency,
 /// phonetic similarity, and honorific surname rules.
 pub fn refine(transcript: &mut Transcript, hints: &TranscriptionHints) -> RefineReport {
+    refine_with_ngram(transcript, hints, None)
+}
+
+/// Refines a transcript offline, optionally using a disk-backed English 3-gram scorer
+/// to guard fused compound splits and repair phonetic minimal pairs.
+pub fn refine_with_ngram(
+    transcript: &mut Transcript,
+    hints: &TranscriptionHints,
+    ngram: Option<&NgramScorer>,
+) -> RefineReport {
     let mut report = RefineReport::default();
     let pool = CandidatePool::build(transcript, hints);
     if !pool.is_empty() {
@@ -29,11 +43,17 @@ pub fn refine(transcript: &mut Transcript, hints: &TranscriptionHints) -> Refine
             refine_multi_word_entities(segment, &pool, &mut report);
             refine_single_and_split_entities(segment, &pool, &mut report);
             refine_honorific_surnames(segment, &pool, &mut report);
+            refine_person_given_names(segment, &pool, &mut report);
             refine_exact_casing(segment, &pool, &mut report);
         }
     }
 
-    refine_repeated_phrases(transcript, &mut report);
+    refine_repeated_phrases(transcript, ngram, &mut report);
+    if let Some(scorer) = ngram {
+        report
+            .changes
+            .extend(ngram::refine_minimal_pairs(transcript, hints, scorer));
+    }
     report
 }
 
@@ -144,16 +164,28 @@ struct SurnameCandidate {
     source: CandidateSource,
 }
 
+#[derive(Clone, Debug)]
+struct GivenNameCandidate {
+    display: String,
+    norm: String,
+    phonetic: String,
+    surname_norm: String,
+}
+
 #[derive(Default)]
 struct CandidatePool {
     entities: Vec<EntityCandidate>,
     phrases: Vec<PhraseCandidate>,
     surnames: Vec<SurnameCandidate>,
+    given_names: Vec<GivenNameCandidate>,
 }
 
 impl CandidatePool {
     fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.phrases.is_empty() && self.surnames.is_empty()
+        self.entities.is_empty()
+            && self.phrases.is_empty()
+            && self.surnames.is_empty()
+            && self.given_names.is_empty()
     }
 
     fn build(transcript: &Transcript, hints: &TranscriptionHints) -> Self {
@@ -183,6 +215,8 @@ impl CandidatePool {
         });
 
         let mut seen_surnames = HashSet::new();
+        let mut raw_given_names = Vec::new();
+        let mut given_phonetic_counts: HashMap<String, usize> = HashMap::new();
         for entity in &pool.entities {
             if entity.is_likely_person_name() {
                 let norm = entity.norm_words[1].clone();
@@ -194,8 +228,30 @@ impl CandidatePool {
                         source: entity.source,
                     });
                 }
+                if entity.source.is_metadata() {
+                    let given_norm = entity.norm_words[0].clone();
+                    let given_phonetic = entity.phonetic_words[0].clone();
+                    if given_norm.len() >= 4
+                        && given_phonetic.len() >= 3
+                        && !is_common_english_word(&given_norm)
+                    {
+                        *given_phonetic_counts
+                            .entry(given_phonetic.clone())
+                            .or_default() += 1;
+                        raw_given_names.push(GivenNameCandidate {
+                            display: entity.words[0].clone(),
+                            norm: given_norm,
+                            phonetic: given_phonetic,
+                            surname_norm: entity.norm_words[1].clone(),
+                        });
+                    }
+                }
             }
         }
+        pool.given_names = raw_given_names
+            .into_iter()
+            .filter(|cand| given_phonetic_counts.get(&cand.phonetic) == Some(&1))
+            .collect();
 
         pool
     }
@@ -642,6 +698,77 @@ fn refine_honorific_surnames(
     }
 }
 
+const MIN_GIVEN_NAME_SIMILARITY: f32 = 0.42;
+
+fn refine_person_given_names(
+    segment: &mut Segment,
+    pool: &CandidatePool,
+    report: &mut RefineReport,
+) {
+    if pool.given_names.is_empty() {
+        return;
+    }
+    for idx in 0..segment.words.len() {
+        if idx > 0 {
+            let (prev_core, _) = split_core_and_edges(&segment.words[idx - 1].text);
+            if is_honorific(prev_core) {
+                continue;
+            }
+        }
+        let (core, (_, trailing)) = split_core_and_edges(&segment.words[idx].text);
+        let base = strip_possessive(core);
+        if !base.chars().next().is_some_and(char::is_uppercase)
+            || !base.chars().any(char::is_lowercase)
+        {
+            continue;
+        }
+        let norm = normalized_letters(base);
+        if norm.len() < 4 || is_common_english_word(&norm) {
+            continue;
+        }
+        let code = phonetic_code(&norm);
+        let Some(candidate) = pool.given_names.iter().find(|cand| {
+            cand.norm != norm
+                && cand.phonetic == code
+                && normalized_similarity(&norm, &cand.norm) >= MIN_GIVEN_NAME_SIMILARITY
+        }) else {
+            continue;
+        };
+        let followed_by_other_surname = !has_clause_break(trailing)
+            && segment.words.get(idx + 1).is_some_and(|next| {
+                let (next_core, _) = split_core_and_edges(&next.text);
+                let next_base = strip_possessive(next_core);
+                next_base.chars().next().is_some_and(char::is_uppercase)
+                    && !matches!(
+                        next_base.to_ascii_lowercase().as_str(),
+                        "i" | "i'm" | "i'll" | "i've" | "i'd"
+                    )
+                    && normalized_letters(next_base) != candidate.surname_norm
+            });
+        if followed_by_other_surname {
+            continue;
+        }
+        if let Some(change) = apply_span_replacement(
+            segment,
+            SpanReplacement {
+                start: idx,
+                end: idx + 1,
+                words: std::slice::from_ref(&candidate.display),
+                possessive: Possessive::PreserveExisting,
+            },
+            "metadata_given_name",
+        ) {
+            report.changes.push(change);
+        }
+    }
+}
+
+fn has_clause_break(trailing: &str) -> bool {
+    trailing
+        .chars()
+        .any(|ch| matches!(ch, '.' | '!' | '?' | ',' | ';' | ':'))
+}
+
 fn refine_exact_casing(segment: &mut Segment, pool: &CandidatePool, report: &mut RefineReport) {
     for entity in &pool.entities {
         if !entity.source.is_metadata() || !entity.has_uppercase {
@@ -712,22 +839,94 @@ struct RepeatedPhraseIndex {
     high_conf_pairs: HashSet<(String, String)>,
 }
 
-/// Repairs low-confidence second words of repeated in-document 2-word content
-/// phrases (e.g. `fuck brothers` repeated clearly earlier -> later fast-slurred
-/// `fuck birds.` / `fuck bars,` repaired to `fuck brothers.`).
-fn refine_repeated_phrases(transcript: &mut Transcript, report: &mut RefineReport) {
+fn refine_repeated_phrases(
+    transcript: &mut Transcript,
+    ngram: Option<&NgramScorer>,
+    report: &mut RefineReport,
+) {
     let index = collect_repeated_content_phrases(transcript);
     if index.by_anchor.is_empty() {
         return;
     }
 
     for segment in &mut transcript.segments {
-        for idx in 0..segment.words.len().saturating_sub(1) {
-            if let Some(change) = repair_repeated_phrase_at(segment, idx, &index) {
+        let mut idx = 0;
+        while idx < segment.words.len() {
+            if idx + 1 < segment.words.len()
+                && let Some(change) = repair_repeated_phrase_at(segment, idx, &index)
+            {
                 report.changes.push(change);
+                idx += 1;
+                continue;
             }
+            if let Some(change) = repair_fused_repeated_phrase_at(segment, idx, &index, ngram) {
+                report.changes.push(change);
+                idx += 2;
+                continue;
+            }
+            idx += 1;
         }
     }
+}
+
+fn repair_fused_repeated_phrase_at(
+    segment: &mut Segment,
+    idx: usize,
+    index: &RepeatedPhraseIndex,
+    ngram: Option<&NgramScorer>,
+) -> Option<RefineChange> {
+    let conf = segment.words[idx].confidence?;
+    if conf >= MAX_REPAIR_TARGET_CONFIDENCE {
+        return None;
+    }
+    let (core, _) = split_core_and_edges(&segment.words[idx].text);
+    if core.is_empty() || core.chars().next().is_some_and(char::is_uppercase) {
+        return None;
+    }
+    let norm = normalized_letters(core);
+    if norm.len() < 7
+        || is_common_english_word(&norm)
+        || ngram.is_some_and(|scorer| scorer.contains_word(&norm))
+    {
+        return None;
+    }
+
+    let mut matched: Option<(&str, &RepeatedPhraseTarget)> = None;
+    for (anchor, targets) in &index.by_anchor {
+        if norm.len() < anchor.len() + 3 {
+            continue;
+        }
+        let Some(tail) = norm.strip_prefix(anchor.as_str()) else {
+            continue;
+        };
+        if targets.iter().any(|target| target.norm == tail)
+            || index
+                .high_conf_pairs
+                .contains(&(anchor.clone(), tail.to_owned()))
+        {
+            continue;
+        }
+        let Some(winner) = unique_compressed_phonetic_match(tail, targets) else {
+            continue;
+        };
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some((anchor.as_str(), winner));
+    }
+
+    let (anchor, winner) = matched?;
+    let replacement_words = [anchor.to_owned(), winner.display.clone()];
+    apply_span_replacement(
+        segment,
+        SpanReplacement {
+            start: idx,
+            end: idx + 1,
+            words: &replacement_words,
+            possessive: Possessive::PreserveExisting,
+        },
+        "repeated_phrase_split",
+    )
 }
 
 fn repair_repeated_phrase_at(
@@ -1815,5 +2014,153 @@ mod tests {
 
         let _ = refine(&mut transcript, &hints);
         assert_eq!(join_words(&transcript.segments[0].words), "Jensen's huang");
+    }
+
+    #[test]
+    fn splits_fused_single_word_repeated_phrase_and_preserves_punctuation_and_timing() {
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(90),
+            segments: vec![
+                segment_from(vec![
+                    make_word("We", 0, 100, Some(0.99)),
+                    make_word("were", 100, 200, Some(0.99)),
+                    make_word("fuck", 200, 480, Some(0.83)),
+                    make_word("brothers", 480, 740, Some(0.97)),
+                ]),
+                segment_from(vec![
+                    make_word("What's", 1000, 1300, Some(0.95)),
+                    make_word("fuck,", 1300, 1800, Some(0.55)),
+                    make_word("brothers?", 1800, 2000, Some(0.97)),
+                ]),
+                segment_from(vec![
+                    make_word("You", 8000, 8100, Some(0.95)),
+                    make_word("don't", 8100, 8300, Some(0.97)),
+                    make_word("kill", 8300, 8500, Some(0.99)),
+                    make_word("fuckbirds.", 8500, 8900, Some(0.48)),
+                ]),
+            ],
+        };
+
+        let report = refine(&mut transcript, &TranscriptionHints::default());
+        assert_eq!(
+            report.changes,
+            vec![RefineChange {
+                original: "fuckbirds.".into(),
+                replacement: "fuck brothers.".into(),
+                reason: "repeated_phrase_split",
+            }]
+        );
+        assert_eq!(
+            join_words(&transcript.segments[2].words),
+            "You don't kill fuck brothers."
+        );
+        let split = &transcript.segments[2].words[3..5];
+        assert_eq!(split[0].start, Duration::from_millis(8500));
+        assert_eq!(split[0].end, Duration::from_millis(8700));
+        assert_eq!(split[1].start, Duration::from_millis(8700));
+        assert_eq!(split[1].end, Duration::from_millis(8900));
+    }
+
+    #[test]
+    fn fused_repeated_phrase_oov_guard_does_not_split_valid_dictionary_word() {
+        let arpa = "\
+\\data\\
+ngram 1=5
+
+\\1-grams:
+-99\t<s>\t-0.5
+-1.1\t</s>
+-3.5\tblack\t-0.2
+-3.8\tbird\t-0.2
+-4.5\tblackboard\t-0.2
+
+\\end\\
+";
+        let dir = std::env::temp_dir().join(format!(
+            "listenfolio-refine-oov-guard-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("oov-3gram.bin");
+        ngram::compile_arpa(std::io::Cursor::new(arpa.as_bytes()), &index).unwrap();
+        let scorer = NgramScorer::open(&index).unwrap();
+
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(20),
+            segments: vec![
+                segment_from(vec![
+                    make_word("A", 0, 100, Some(0.99)),
+                    make_word("black", 100, 300, Some(0.92)),
+                    make_word("bird", 300, 500, Some(0.95)),
+                    make_word("and", 500, 600, Some(0.99)),
+                    make_word("black", 600, 800, Some(0.91)),
+                    make_word("bird", 800, 1000, Some(0.96)),
+                ]),
+                segment_from(vec![
+                    make_word("the", 2000, 2100, Some(0.99)),
+                    make_word("blackboard.", 2100, 2500, Some(0.45)),
+                ]),
+            ],
+        };
+
+        let report = refine_with_ngram(
+            &mut transcript,
+            &TranscriptionHints::default(),
+            Some(&scorer),
+        );
+        assert!(report.changes.is_empty());
+        assert_eq!(
+            join_words(&transcript.segments[1].words),
+            "the blackboard."
+        );
+
+        drop(scorer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_given_name_fixes_standalone_caitlin_but_skips_different_surname() {
+        let hints = TranscriptionHints {
+            terms: vec!["Katelyn Lesse".into()],
+            phrases: Vec::new(),
+        };
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(10),
+            segments: vec![segment_from(vec![
+                make_word("Caitlin", 0, 300, Some(0.92)),
+                make_word("called,", 300, 600, Some(0.95)),
+                make_word("then", 600, 800, Some(0.95)),
+                make_word("Caitlin,", 800, 1100, Some(0.90)),
+                make_word("I", 1100, 1200, Some(0.99)),
+                make_word("think,", 1200, 1400, Some(0.95)),
+                make_word("met", 1400, 1600, Some(0.95)),
+                make_word("Caitlin", 1600, 1900, Some(0.95)),
+                make_word("Clark", 1900, 2200, Some(0.95)),
+                make_word("and", 2200, 2400, Some(0.95)),
+                make_word("Dr.", 2400, 2600, Some(0.95)),
+                make_word("Caitlin.", 2600, 2900, Some(0.95)),
+            ])],
+        };
+
+        let report = refine(&mut transcript, &hints);
+        assert_eq!(
+            report.changes,
+            vec![
+                RefineChange {
+                    original: "Caitlin".into(),
+                    replacement: "Katelyn".into(),
+                    reason: "metadata_given_name",
+                },
+                RefineChange {
+                    original: "Caitlin,".into(),
+                    replacement: "Katelyn,".into(),
+                    reason: "metadata_given_name",
+                },
+            ]
+        );
+        assert_eq!(
+            join_words(&transcript.segments[0].words),
+            "Katelyn called, then Katelyn, I think, met Caitlin Clark and Dr. Caitlin."
+        );
     }
 }

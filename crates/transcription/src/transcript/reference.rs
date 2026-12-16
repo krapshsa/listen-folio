@@ -1,6 +1,6 @@
 use super::{
-    RefineReport, Segment, Transcript, TranscriptionHints, Word, joined_equals, levenshtein_slice,
-    needs_joining_space, normalize_word, refine, split_word_pieces,
+    NgramScorer, RefineReport, Segment, Transcript, TranscriptionHints, Word, joined_equals,
+    levenshtein_slice, needs_joining_space, normalize_word, refine_with_ngram, split_word_pieces,
 };
 use std::{
     borrow::Cow,
@@ -61,9 +61,21 @@ pub fn apply_user_context(
     raw_context: &str,
     hints: &TranscriptionHints,
 ) -> UserContextReport {
+    apply_user_context_with_ngram(transcript, raw_context, hints, None)
+}
+
+/// Applies arbitrary user-supplied pre-transcription text, passing an optional English
+/// 3-gram scorer to `refine_with_ngram` for `NotesOnly` and unaligned `AsrFallback` spans.
+pub fn apply_user_context_with_ngram(
+    transcript: &mut Transcript,
+    raw_context: &str,
+    hints: &TranscriptionHints,
+    ngram: Option<&NgramScorer>,
+) -> UserContextReport {
     let trimmed = raw_context.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        let (total_asr_words, refine_report) = finish_without_alignment(transcript, hints);
+        let (total_asr_words, refine_report) =
+            finish_without_alignment(transcript, hints, ngram);
         return UserContextReport {
             mode: None,
             matched_asr_words: 0,
@@ -85,7 +97,7 @@ pub fn apply_user_context(
 
     let ref_tokens = tokenize_reference_text(trimmed);
     if ref_tokens.len() < MIN_MATCHED_WORDS_FOR_ALIGN {
-        let (_, refine_report) = finish_without_alignment(transcript, hints);
+        let (_, refine_report) = finish_without_alignment(transcript, hints, ngram);
         return UserContextReport {
             mode: Some(UserContextMode::NotesOnly),
             matched_asr_words: 0,
@@ -112,7 +124,7 @@ pub fn apply_user_context(
     };
 
     if mode == UserContextMode::NotesOnly {
-        let (_, refine_report) = finish_without_alignment(transcript, hints);
+        let (_, refine_report) = finish_without_alignment(transcript, hints, ngram);
         return UserContextReport {
             mode: Some(mode),
             matched_asr_words: plan.matched_asr_words,
@@ -121,7 +133,8 @@ pub fn apply_user_context(
         };
     }
 
-    let (aligned, refine_report) = materialize_aligned_transcript(plan.blocks, transcript.duration, hints);
+    let (aligned, refine_report) =
+        materialize_aligned_transcript(plan.blocks, transcript.duration, hints, ngram);
     *transcript = aligned;
     UserContextReport {
         mode: Some(mode),
@@ -134,13 +147,14 @@ pub fn apply_user_context(
 fn finish_without_alignment(
     transcript: &mut Transcript,
     hints: &TranscriptionHints,
+    ngram: Option<&NgramScorer>,
 ) -> (usize, RefineReport) {
     let owned = Transcript {
         duration: transcript.duration,
         segments: std::mem::take(&mut transcript.segments),
     };
     let mut readable = owned.into_readable_paragraphs();
-    let refine_report = refine(&mut readable, hints);
+    let refine_report = refine_with_ngram(&mut readable, hints, ngram);
     let total_asr_words = count_words(&readable);
     *transcript = readable;
     (total_asr_words, refine_report)
@@ -1135,6 +1149,7 @@ fn materialize_aligned_transcript(
     blocks: Vec<OutputBlock>,
     duration: Duration,
     hints: &TranscriptionHints,
+    ngram: Option<&NgramScorer>,
 ) -> (Transcript, RefineReport) {
     let mut segments: Vec<Segment> = Vec::new();
     let mut refine_report = RefineReport::default();
@@ -1171,7 +1186,7 @@ fn materialize_aligned_transcript(
                     segments: vec![Segment { start, end, words }],
                 }
                 .into_readable_paragraphs();
-                let sub_report = refine(&mut sub, hints);
+                let sub_report = refine_with_ngram(&mut sub, hints, ngram);
                 refine_report.changes.extend(sub_report.changes);
                 segments.extend(sub.segments);
             }
@@ -1431,5 +1446,67 @@ Now let us examine how Paxos handles network partitions and message delays clean
         assert!(text.contains("歡迎收聽今天的科技新聞節目，"), "punctuation preserved: {text}");
         assert!(!text.contains("筆記"), "leading notes excluded: {text}");
         assert!(!text.contains("備註"), "trailing notes excluded: {text}");
+    }
+
+    #[test]
+    fn apply_user_context_with_ngram_refines_minimal_pairs_in_notes_only_mode() {
+        let arpa = "\
+\\data\\
+ngram 1=9
+ngram 2=3
+ngram 3=1
+
+\\1-grams:
+-99\t<s>\t-0.5
+-1.1\t</s>
+-1.6\ta\t-0.4
+-4.2\taccident\t-0.1
+-5.3\tbiking\t-0.3
+-2.8\tsaid\t-0.2
+-2.1\tthat\t-0.2
+-5.8\tviking\t-0.15
+-2.0\twas\t-0.25
+
+\\2-grams:
+-1.2\twas a\t-0.1
+-2.75\tbiking accident
+-1.8\tthat was
+
+\\3-grams:
+-2.0\twas a biking
+
+\\end\\
+";
+        let dir = std::env::temp_dir().join(format!(
+            "listenfolio-reference-ngram-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("mini-3gram.bin");
+        super::super::ngram::compile_arpa(std::io::Cursor::new(arpa.as_bytes()), &index).unwrap();
+        let scorer = NgramScorer::open(&index).unwrap();
+
+        let mut transcript = make_asr_transcript(&[
+            "You", "said", "that", "was", "a", "Viking", "accident.",
+        ]);
+        transcript.segments[0].words[5].confidence = Some(0.95);
+        transcript.segments[0].words[6].confidence = Some(0.45);
+
+        let report = apply_user_context_with_ngram(
+            &mut transcript,
+            "Episode notes: cycling safety discussion.",
+            &TranscriptionHints::default(),
+            Some(&scorer),
+        );
+        assert_eq!(report.mode, Some(UserContextMode::NotesOnly));
+        assert_eq!(
+            joined_text(&transcript),
+            "You said that was a biking accident."
+        );
+        assert_eq!(report.refine_report.changes.len(), 1);
+        assert_eq!(report.refine_report.changes[0].reason, "ngram_minimal_pair");
+
+        drop(scorer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
