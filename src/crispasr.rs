@@ -379,13 +379,17 @@ fn align_token_confidence(words: &[CrispWord], tokens: &[CrispToken]) -> Vec<Opt
             continue;
         }
         acc.clear();
-        let mut min_p: Option<f32> = None;
+        let mut lexical_min_p: Option<f32> = None;
+        let mut fallback_min_p: Option<f32> = None;
         let saved_idx = tok_idx;
         while tok_idx < tokens.len() && acc.len() < target.len() {
             let token = &tokens[tok_idx];
             if let Some(p) = token.p.filter(|score| score.is_finite()) {
                 let clamped = p.clamp(0.0, 1.0);
-                min_p = Some(min_p.map_or(clamped, |cur| cur.min(clamped)));
+                fallback_min_p = Some(fallback_min_p.map_or(clamped, |cur| cur.min(clamped)));
+                if token.text.chars().any(char::is_alphanumeric) {
+                    lexical_min_p = Some(lexical_min_p.map_or(clamped, |cur| cur.min(clamped)));
+                }
             }
             acc.extend(
                 token
@@ -399,7 +403,7 @@ fn align_token_confidence(words: &[CrispWord], tokens: &[CrispToken]) -> Vec<Opt
             }
         }
         if acc == target {
-            confidences.push(min_p);
+            confidences.push(lexical_min_p.or(fallback_min_p));
         } else {
             tok_idx = saved_idx;
             confidences.push(None);
@@ -580,7 +584,37 @@ mod tests {
         assert_eq!(words[1].start, Duration::from_millis(1520));
         assert_eq!(words[1].confidence, Some(0.72));
         assert_eq!(words[2].text, "formed.");
-        assert_eq!(words[2].confidence, Some(0.88));
+        assert_eq!(words[2].confidence, Some(0.98));
+    }
+
+    #[test]
+    fn ignores_punctuation_token_confidence_when_word_has_lexical_tokens() {
+        let raw = r#"{
+            "transcription": [{
+                "words": [
+                    {"text": "foursome,", "offsets": {"from": 100, "to": 500}},
+                    {"text": "isn't", "offsets": {"from": 500, "to": 900}},
+                    {"text": "...", "offsets": {"from": 900, "to": 1000}}
+                ],
+                "tokens": [
+                    {"text": "\u2581foursome", "p": 0.99},
+                    {"text": ",", "p": 0.48},
+                    {"text": "\u2581isn", "p": 0.72},
+                    {"text": "'t", "p": 0.95},
+                    {"text": "\u2581...", "p": 0.54}
+                ]
+            }]
+        }"#;
+        let parsed: CrispOutput = serde_json::from_str(raw).unwrap();
+        let transcript = build_transcript(parsed, Some(Duration::from_secs(5)));
+        let words = &transcript.segments[0].words;
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0].text, "foursome,");
+        assert_eq!(words[0].confidence, Some(0.99));
+        assert_eq!(words[1].text, "isn't");
+        assert_eq!(words[1].confidence, Some(0.72));
+        assert_eq!(words[2].text, "...");
+        assert_eq!(words[2].confidence, Some(0.54));
     }
 
     #[test]
