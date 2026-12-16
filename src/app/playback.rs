@@ -147,6 +147,17 @@ pub(super) fn release_media_before_audio_swap<P, V>(
 }
 
 impl Workspace {
+    pub(super) fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        if self.player.is_some() {
+            self.refresh_playhead();
+            if let Some(player) = &self.player {
+                player.pause();
+            }
+        }
+        self.playing = false;
+        self.sync_activity_timer(cx);
+    }
+
     pub(super) fn play(&mut self, target: Option<Duration>, cx: &mut Context<Self>) {
         if self.history_media_in_use() {
             return;
@@ -350,6 +361,7 @@ impl Workspace {
         if size == VideoSize::Large {
             self.video_size_before_fullscreen = previous;
             self.export_menu_open = false;
+            self.document_menu_open = false;
             self.history_menu = None;
         } else {
             self.video_size_before_fullscreen = size;

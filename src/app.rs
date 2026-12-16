@@ -26,7 +26,10 @@ use playback::{
     VIDEO_FEEDBACK_DURATION, VideoPlaybackFeedback, VideoSize, load_video_size,
     release_media_before_audio_swap, snap_playback_speed,
 };
-use preview::{LoadedPreview, LocalPreview, Mp3Preview, UrlPreview};
+use preview::{
+    EditableHints, LoadedPreview, LocalPreview, Mp3Preview, RetranscribeConfirmFocus,
+    RetranscribePreview, UrlPreview,
+};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -115,6 +118,7 @@ enum Message {
     Transcribed(anyhow::Result<CompletedTranscription>),
     HistoryLoaded(anyhow::Result<Vec<Entry>>),
     HistoryStored(anyhow::Result<Entry>),
+    RetranscriptionStored(anyhow::Result<StoredRetranscription>),
     EditStored(anyhow::Result<StoredEdit>),
     Exported(anyhow::Result<Option<SavedExport>>),
     AnkiBatchScanned(u64, Vec<anki::BatchTranscriptSummary>),
@@ -131,12 +135,21 @@ enum Message {
     ),
 }
 
+enum TranscriptionTarget {
+    New,
+    Overwrite {
+        preview: Box<RetranscribePreview>,
+        user_context: Option<String>,
+    },
+}
+
 struct Transcription {
     control: Arc<TranscriptionControl>,
     phase: TranscriptionPhase,
     progress: u8,
     using_gpu: bool,
     eta: Option<EtaEstimator>,
+    target: TranscriptionTarget,
 }
 
 impl Transcription {
@@ -197,6 +210,11 @@ struct StoredEdit {
     document: Document,
     span: document::WordSpan,
     saved_vocabulary: Option<Vec<vocabulary::Lookup>>,
+}
+
+struct StoredRetranscription {
+    entry: Entry,
+    document: Document,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -361,11 +379,17 @@ pub struct Workspace {
     history_deletion: Option<HistoryDeletion>,
     history_delete_focus: HistoryDeleteFocus,
     saving_document: bool,
+    saving_retranscription: Option<Box<RetranscribePreview>>,
+    retranscribe_confirm: bool,
+    retranscribe_confirm_focus: RetranscribeConfirmFocus,
     storage_error: Option<Text>,
     url_error: Option<Text>,
     export_menu_open: bool,
     export_button_focus: FocusHandle,
     export_menu_focus: FocusHandle,
+    document_menu_open: bool,
+    document_more_button_focus: FocusHandle,
+    document_more_menu_focus: FocusHandle,
     exporting: bool,
     export_notice: Option<PathBuf>,
     audio: Option<Arc<import::Audio>>,
@@ -709,11 +733,17 @@ impl Workspace {
             history_deletion: None,
             history_delete_focus: HistoryDeleteFocus::new(cx),
             saving_document: false,
+            saving_retranscription: None,
+            retranscribe_confirm: false,
+            retranscribe_confirm_focus: RetranscribeConfirmFocus::new(cx),
             storage_error: None,
             url_error: None,
             export_menu_open: false,
             export_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             export_menu_focus: cx.focus_handle(),
+            document_menu_open: false,
+            document_more_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            document_more_menu_focus: cx.focus_handle(),
             exporting: false,
             export_notice: None,
             audio: None,
@@ -872,6 +902,8 @@ impl Workspace {
         self.transcribing.is_none()
             && self.history_rename.is_none()
             && self.history_deletion.is_none()
+            && !self.retranscribe_confirm
+            && self.saving_retranscription.is_none()
             && !self.picker_open
             && !self.exporting
             && !self.saving_document
@@ -947,8 +979,33 @@ impl Workspace {
         cx.notify();
     }
 
+    fn is_retranscribing(&self) -> bool {
+        self.transcribing
+            .as_ref()
+            .is_some_and(|job| matches!(job.target, TranscriptionTarget::Overwrite { .. }))
+            || self.saving_retranscription.is_some()
+    }
+
+    fn is_retranscribe_mode(&self) -> bool {
+        self.is_retranscribe_preview_open() || self.is_retranscribing()
+    }
+
+    fn retranscribe_entry_folder(&self) -> Option<&std::path::Path> {
+        if let Some(UrlPreview::Retranscribe(preview)) = &self.url_preview {
+            return Some(preview.entry.folder.as_path());
+        }
+        if let Some(job) = &self.transcribing
+            && let TranscriptionTarget::Overwrite { preview, .. } = &job.target
+        {
+            return Some(preview.entry.folder.as_path());
+        }
+        self.saving_retranscription
+            .as_ref()
+            .map(|preview| preview.entry.folder.as_path())
+    }
+
     fn shows_import_page(&self) -> bool {
-        self.transcript.is_none()
+        self.transcript.is_none() || self.is_retranscribe_mode()
     }
 
     fn can_edit_document(&self) -> bool {
@@ -960,7 +1017,7 @@ impl Workspace {
             return;
         }
         let cancelled = self.cancel_opening_history();
-        if !self.shows_import_page() {
+        if !self.shows_import_page() || self.is_retranscribe_preview_open() {
             self.reset_document(cx);
             cx.notify();
         } else if cancelled {
@@ -997,6 +1054,8 @@ impl Workspace {
         self.preview_context_error = None;
         self.pending_user_context = None;
         self.export_menu_open = false;
+        self.document_menu_open = false;
+        self.retranscribe_confirm = false;
         self.speed_menu_open = false;
         self.speed_slider_dragging = false;
         self.export_notice = None;
@@ -1201,6 +1260,7 @@ impl Workspace {
             progress: 0,
             using_gpu: use_gpu,
             eta: None,
+            target: TranscriptionTarget::New,
         });
         self.log(if use_gpu {
             format!("Preparing {} transcription with Vulkan GPU.", model_kind.label())
@@ -1250,6 +1310,7 @@ impl Workspace {
             progress: 0,
             using_gpu: matches!(self.gpu, GpuState::Ready),
             eta: None,
+            target: TranscriptionTarget::New,
         });
         let sender = self.sender.clone();
         cx.background_executor()
@@ -1262,6 +1323,71 @@ impl Workspace {
                     Ok((audio, duration))
                 });
                 let _ = sender.try_send(Message::MediaPrepared(prepared));
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn begin_retranscription(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_history() {
+            return;
+        }
+        let Some(model_kind) = self.effective_selected_model() else {
+            return;
+        };
+        let Model::Ready(model) = &self.models[model_kind as usize] else {
+            return;
+        };
+        let Some(UrlPreview::Retranscribe(preview)) = self.url_preview.take() else {
+            return;
+        };
+        let raw_context = self.preview_context_input.read(cx).text().trim().to_owned();
+        let user_context = (!raw_context.is_empty()).then_some(raw_context);
+        let audio = Arc::new(preview.entry.media_with_hints(preview.hints.current.clone()));
+        let duration = Some(preview.entry.duration()).filter(|d| !d.is_zero());
+
+        self.selected_model = model_kind;
+        self.error = None;
+        self.url_error = None;
+        self.stopped = false;
+        let control = Arc::new(TranscriptionControl::default());
+        let use_gpu = matches!(self.gpu, GpuState::Ready);
+        let engine_flavor = EngineFlavor::preferred(self.hardware.vulkan_supported());
+        self.log(if use_gpu {
+            format!(
+                "Preparing {} re-transcription with Vulkan GPU.",
+                model_kind.label()
+            )
+        } else {
+            format!("Preparing {} re-transcription with CPU.", model_kind.label())
+        });
+        let request = TranscriptionRequest {
+            audio,
+            model_path: model.clone(),
+            duration,
+            use_gpu,
+            engine_flavor,
+            cpu_threads: self.hardware.cpu_threads,
+            video_ocr: self.video_ocr_enabled,
+            user_context: user_context.clone(),
+            control: Arc::clone(&control),
+        };
+        self.transcribing = Some(Transcription {
+            control,
+            phase: TranscriptionPhase::LoadingModel,
+            progress: 0,
+            using_gpu: use_gpu,
+            eta: None,
+            target: TranscriptionTarget::Overwrite {
+                preview,
+                user_context,
+            },
+        });
+        let sender = self.sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let completed = request.run(&sender);
+                let _ = sender.try_send(Message::Transcribed(completed));
             })
             .detach();
         cx.notify();
@@ -1743,6 +1869,7 @@ impl Workspace {
                                 })
                                 .detach();
                         }
+                        self.pending_user_context = None;
                         self.active_entry = Some(entry.clone());
                         if let Some(position) = resume_at {
                             self.play(Some(position), cx);
@@ -1761,6 +1888,50 @@ impl Workspace {
                     Err(error) => {
                         log::error!(target: "History", "Failed to save transcript: {error:#}");
                         self.storage_error = Some(Text::HistorySaveFailed);
+                    }
+                }
+            }
+            Message::RetranscriptionStored(result) => {
+                self.saving_document = false;
+                let preview = self.saving_retranscription.take();
+                match result {
+                    Ok(StoredRetranscription { entry, document }) => {
+                        let (previous_audio, _, _) = release_media_before_audio_swap(
+                            &mut self.player,
+                            &mut self.video_decoder,
+                            &mut self.playing,
+                            Duration::ZERO,
+                            &mut self.audio,
+                            entry.media(),
+                        );
+                        if let Some(previous_audio) = previous_audio {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    drop(previous_audio);
+                                })
+                                .detach();
+                        }
+                        self.reset_document(cx);
+                        self.audio = Some(Arc::new(entry.media()));
+                        self.active_entry = Some(entry.clone());
+                        self.list.reset(document.paragraphs.len());
+                        self.transcript = Some(Arc::new(document));
+                        self.replace_history_entry(entry);
+                        self.start_video(Duration::ZERO, cx);
+                        self.refresh_playhead();
+                        self.ensure_dictionaries_loaded(cx);
+                        self.sync_activity_timer(cx);
+                        self.log("Re-transcription saved.");
+                    }
+                    Err(error) => {
+                        log::error!(
+                            target: "History",
+                            "Failed to save re-transcribed transcript: {error:#}"
+                        );
+                        if let Some(preview) = preview {
+                            self.url_preview = Some(UrlPreview::Retranscribe(preview));
+                        }
+                        self.error = Some(Text::HistorySaveFailed);
                     }
                 }
             }
@@ -1850,33 +2021,81 @@ impl Workspace {
                 }
             }
             Message::Transcribed(result) => {
-                if self
-                    .transcribing
-                    .take()
-                    .is_some_and(|job| job.control.cancelled())
-                {
-                    self.stopped = true;
-                    self.log("Transcription stopped; ready to restart.");
+                let Some(job) = self.transcribing.take() else {
                     return;
-                }
-                match result {
-                    Ok(CompletedTranscription { transcript, gpu }) => {
-                        let document = Document::new(transcript);
-                        self.list.reset(document.paragraphs.len());
-                        self.transcript = Some(Arc::new(document));
-                        self.start_video(self.position, cx);
-                        self.refresh_playhead();
-                        self.ensure_dictionaries_loaded(cx);
-                        self.store_transcription(cx);
-                        self.log(if gpu {
-                            "Vulkan transcription completed (GPU)."
-                        } else {
-                            "CPU transcription completed."
-                        });
+                };
+                match job.target {
+                    TranscriptionTarget::New => {
+                        if job.control.cancelled() {
+                            self.stopped = true;
+                            self.log("Transcription stopped; ready to restart.");
+                            return;
+                        }
+                        match result {
+                            Ok(CompletedTranscription { transcript, gpu }) => {
+                                let document = Document::new(transcript);
+                                self.list.reset(document.paragraphs.len());
+                                self.transcript = Some(Arc::new(document));
+                                self.start_video(self.position, cx);
+                                self.refresh_playhead();
+                                self.ensure_dictionaries_loaded(cx);
+                                self.store_transcription(cx);
+                                self.log(if gpu {
+                                    "Vulkan transcription completed (GPU)."
+                                } else {
+                                    "CPU transcription completed."
+                                });
+                            }
+                            Err(error) => {
+                                log::error!(target: "Transcription", "{error:#}");
+                                self.error = Some(Text::TranscriptionFailed);
+                            }
+                        }
                     }
-                    Err(error) => {
-                        log::error!(target: "Transcription", "{error:#}");
-                        self.error = Some(Text::TranscriptionFailed);
+                    TranscriptionTarget::Overwrite {
+                        preview,
+                        user_context,
+                    } => {
+                        if job.control.cancelled() {
+                            self.url_preview = Some(UrlPreview::Retranscribe(preview));
+                            self.stopped = true;
+                            self.log("Re-transcription stopped; original transcript preserved.");
+                            return;
+                        }
+                        match result {
+                            Ok(CompletedTranscription { transcript, gpu }) => {
+                                self.log(if gpu {
+                                    "Vulkan re-transcription completed (GPU)."
+                                } else {
+                                    "CPU re-transcription completed."
+                                });
+                                let document = Document::new(transcript);
+                                let entry = preview.entry.clone();
+                                let hints = preview.hints.current.clone();
+                                let sender = self.sender.clone();
+                                self.saving_document = true;
+                                self.saving_retranscription = Some(preview);
+                                self.storage_error = None;
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let stored = entry
+                                            .overwrite_transcription(
+                                                &document.transcript,
+                                                &hints,
+                                                user_context.as_deref(),
+                                            )
+                                            .map(|entry| StoredRetranscription { entry, document });
+                                        let _ = sender
+                                            .try_send(Message::RetranscriptionStored(stored));
+                                    })
+                                    .detach();
+                            }
+                            Err(error) => {
+                                log::error!(target: "Transcription", "{error:#}");
+                                self.url_preview = Some(UrlPreview::Retranscribe(preview));
+                                self.error = Some(Text::TranscriptionFailed);
+                            }
+                        }
                     }
                 }
             }
@@ -1884,6 +2103,14 @@ impl Workspace {
     }
 
     fn file_name(&self) -> Option<String> {
+        if let Some(job) = &self.transcribing
+            && let TranscriptionTarget::Overwrite { preview, .. } = &job.target
+        {
+            return Some(preview.entry.title().to_owned());
+        }
+        if let Some(preview) = &self.saving_retranscription {
+            return Some(preview.entry.title().to_owned());
+        }
         self.source.as_ref().map(|source| source.name(self.locale))
     }
 
@@ -2373,6 +2600,7 @@ mod tests {
             progress: 0,
             using_gpu: true,
             eta: None,
+            target: TranscriptionTarget::New,
         };
 
         job.begin_recognizing(start);

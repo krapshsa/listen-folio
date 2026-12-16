@@ -82,7 +82,8 @@ impl Workspace {
     fn new_transcript_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
         let enabled = self.can_switch_history();
-        let active = self.shows_import_page() && self.opening_history.is_none();
+        let active =
+            self.shows_import_page() && self.opening_history.is_none() && !self.is_retranscribe_mode();
         button(
             palette,
             "new-task",
@@ -266,6 +267,24 @@ impl Workspace {
                         .child(
                             history_menu_button(
                                 palette,
+                                "retranscribe",
+                                self.locale.text(Text::RetranscribeMenu),
+                                palette.ink,
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(HistoryMenu { target, .. }) = view.history_menu.take() {
+                                    view.open_retranscribe(
+                                        target.entry,
+                                        target.return_focus,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                        )
+                        .child(
+                            history_menu_button(
+                                palette,
                                 "rename",
                                 self.locale.text(Text::Rename),
                                 palette.ink,
@@ -285,6 +304,7 @@ impl Workspace {
                                 |view, _, window, cx| view.reveal_history_folder(window, cx),
                             )),
                         )
+                        .child(div().my_1().h(px(1.)).bg(rgb(palette.line)))
                         .child(
                             history_menu_button(
                                 palette,

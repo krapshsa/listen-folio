@@ -59,6 +59,10 @@ impl Player {
         Ok(())
     }
 
+    pub fn pause(&self) {
+        self.sink.pause();
+    }
+
     pub fn position(&self) -> Duration {
         self.offset + self.stretch.position()
     }

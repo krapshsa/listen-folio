@@ -101,6 +101,8 @@ struct Metadata {
     created_at: Duration,
     #[serde(default, skip_serializing_if = "TranscriptionHints::is_empty")]
     hints: TranscriptionHints,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_context: Option<String>,
 }
 
 #[derive(Clone)]
@@ -147,16 +149,89 @@ impl Entry {
         self.metadata.created_at
     }
 
+    pub(super) fn hints(&self) -> &TranscriptionHints {
+        &self.metadata.hints
+    }
+
+    pub(super) fn user_context(&self) -> Option<&str> {
+        self.metadata.user_context.as_deref()
+    }
+
     fn audio_path(&self) -> PathBuf {
         self.folder.join(AUDIO)
     }
 
-    pub(super) fn media(&self) -> Audio {
-        let video = ["source.mp4", "source.mkv", "source.webm"]
+    fn archived_video(&self) -> Option<PathBuf> {
+        ["source.mp4", "source.mkv", "source.webm"]
             .into_iter()
             .map(|name| self.folder.join(name))
-            .find(|path| path.is_file());
-        Audio::from_archive(self.audio_path(), video, self.metadata.hints.clone())
+            .find(|path| path.is_file())
+    }
+
+    pub(super) fn has_video(&self) -> bool {
+        self.archived_video().is_some()
+    }
+
+    pub(super) fn media_with_hints(&self, hints: TranscriptionHints) -> Audio {
+        Audio::from_archive(self.audio_path(), self.archived_video(), hints)
+    }
+
+    pub(super) fn media(&self) -> Audio {
+        self.media_with_hints(self.metadata.hints.clone())
+    }
+
+    pub(super) fn overwrite_transcription(
+        &self,
+        transcript: &Transcript,
+        hints: &TranscriptionHints,
+        user_context: Option<&str>,
+    ) -> Result<Self> {
+        let (_lock, mut metadata) = self.lock_history_verified(
+            "Transcript changed on disk; reopen ListenFolio and try again.",
+        )?;
+        let transcript_path = self.folder.join(TRANSCRIPT);
+        let vocab_path = self.folder.join(VOCABULARY);
+        let previous_transcript = fs::read(&transcript_path).with_context(|| {
+            format!(
+                "Failed to read original transcript \"{}\"",
+                transcript_path.display()
+            )
+        })?;
+        let previous_vocabulary = match fs::read(&vocab_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to read original vocabulary \"{}\"", vocab_path.display())
+                });
+            }
+        };
+
+        write_json(&transcript_path, transcript)?;
+        if let Err(error) = fs::remove_file(&vocab_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            let _ = crate::app_dirs::write_atomic(&transcript_path, &previous_transcript);
+            return Err(error).with_context(|| {
+                format!("Failed to clear vocabulary \"{}\"", vocab_path.display())
+            });
+        }
+
+        metadata.duration = transcript.duration;
+        metadata.hints = hints.clone();
+        metadata.user_context = normalize_user_context(user_context);
+        if let Err(error) = write_json(&self.folder.join(METADATA), &metadata) {
+            let _ = crate::app_dirs::write_atomic(&transcript_path, &previous_transcript);
+            if let Some(previous_vocab) = previous_vocabulary {
+                let _ = crate::app_dirs::write_atomic(&vocab_path, &previous_vocab);
+            }
+            return Err(error);
+        }
+
+        Ok(Self {
+            folder: self.folder.clone(),
+            metadata,
+        })
     }
 
     #[cfg(test)]
@@ -541,6 +616,7 @@ pub(in crate::app) fn store(
     source: &Source,
     audio: &Audio,
     transcript: &Transcript,
+    user_context: Option<&str>,
 ) -> Result<Entry> {
     fs::create_dir_all(root).context("Failed to create transcript history directory")?;
     let folder = tempfile::Builder::new()
@@ -550,7 +626,7 @@ pub(in crate::app) fn store(
     copy_media(&audio.path, &folder.path().join(AUDIO))?;
     copy_original(source, audio.video.as_deref(), folder.path())?;
     write_json(&folder.path().join(TRANSCRIPT), transcript)?;
-    let metadata = Metadata::new(source, transcript.duration, audio.hints.clone());
+    let metadata = Metadata::new(source, transcript.duration, audio.hints.clone(), user_context);
     // A concurrent scan can discover the entry only after all of its files are ready.
     write_json(&folder.path().join(METADATA), &metadata)?;
     Ok(Entry {
@@ -584,7 +660,12 @@ impl Metadata {
             .unwrap_or(&self.title)
     }
 
-    fn new(source: &Source, duration: Duration, hints: TranscriptionHints) -> Self {
+    fn new(
+        source: &Source,
+        duration: Duration,
+        hints: TranscriptionHints,
+        user_context: Option<&str>,
+    ) -> Self {
         Self {
             title: source.stem(Locale::default()).to_owned(),
             pending_title: None,
@@ -596,8 +677,15 @@ impl Metadata {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
             hints,
+            user_context: normalize_user_context(user_context),
         }
     }
+}
+
+fn normalize_user_context(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 fn copy_media(from: &Path, to: &Path) -> Result<()> {
@@ -657,6 +745,7 @@ impl Workspace {
             .or_else(|| window.focused(cx))
             .unwrap_or_else(|| self.focus.clone());
         self.export_menu_open = false;
+        self.document_menu_open = false;
         self.word_menu = None;
         self.word_gesture = None;
         self.history_menu = Some(HistoryMenu {
@@ -689,6 +778,33 @@ impl Workspace {
             return;
         };
         self.history_deletion = Some(HistoryDeletion::Confirming(Box::new(target)));
+        self.history_open_error = None;
+        window.focus(&self.history_delete_focus.cancel, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_active_document_delete(
+        &mut self,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_manage_history() {
+            return;
+        }
+        let Some(entry) = self.active_entry.clone() else {
+            return;
+        };
+        self.document_menu_open = false;
+        self.export_menu_open = false;
+        self.history_menu = None;
+        self.word_menu = None;
+        self.word_gesture = None;
+        self.phrase_popover = None;
+        self.history_deletion = Some(HistoryDeletion::Confirming(Box::new(HistoryTarget {
+            entry,
+            return_focus,
+        })));
         self.history_open_error = None;
         window.focus(&self.history_delete_focus.cancel, cx);
         cx.notify();
@@ -835,6 +951,7 @@ impl Workspace {
             return;
         };
         self.export_menu_open = false;
+        self.document_menu_open = false;
         self.history_menu = None;
         self.word_menu = None;
         self.word_gesture = None;
@@ -986,7 +1103,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn is_active_history(&self, folder: &Path) -> bool {
+    pub(super) fn is_active_history(&self, folder: &Path) -> bool {
         self.active_entry
             .as_ref()
             .is_some_and(|entry| entry.folder == folder)
@@ -996,6 +1113,7 @@ impl Workspace {
         self.opening_history
             .as_ref()
             .map(|opening| opening.folder.as_path())
+            .or_else(|| self.retranscribe_entry_folder())
             .or_else(|| self.active_entry.as_ref().map(|entry| entry.folder.as_path()))
             .is_some_and(|current| current == folder)
     }
@@ -1065,12 +1183,19 @@ impl Workspace {
         merge_history(&mut self.history, entries);
     }
 
+    pub(super) fn replace_history_entry(&mut self, updated: Entry) {
+        replace_entry_in_history(&mut self.history, updated);
+    }
+
     pub(super) fn open_history(&mut self, entry: Entry, cx: &mut Context<Self>) {
         if !self.can_switch_history() {
             return;
         }
         if self.is_active_history(&entry.folder) {
-            if self.cancel_opening_history() {
+            let cancelled = self.cancel_opening_history();
+            if self.is_retranscribe_preview_open() {
+                self.cancel_retranscribe(None, cx);
+            } else if cancelled {
                 cx.notify();
             }
             return;
@@ -1188,11 +1313,19 @@ impl Workspace {
         let source = source.clone();
         let audio = Arc::clone(audio);
         let document = Arc::clone(document);
+        let user_context = self.pending_user_context.clone();
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let stored =
-                    root().and_then(|root| store(&root, &source, &audio, &document.transcript));
+                let stored = root().and_then(|root| {
+                    store(
+                        &root,
+                        &source,
+                        &audio,
+                        &document.transcript,
+                        user_context.as_deref(),
+                    )
+                });
                 let _ = sender.try_send(Message::HistoryStored(stored));
             })
             .detach();
@@ -1209,6 +1342,11 @@ fn merge_history(history: &mut Vec<Entry>, entries: Vec<Entry>) {
             .then_with(|| left.folder.cmp(&right.folder))
     });
     history.dedup_by(|left, right| left.folder == right.folder);
+}
+
+fn replace_entry_in_history(history: &mut Vec<Entry>, updated: Entry) {
+    history.retain(|entry| entry.folder != updated.folder);
+    merge_history(history, vec![updated]);
 }
 
 fn take_confirming_delete<T>(
@@ -1243,6 +1381,7 @@ mod tests {
         let source = Source::Local {
             path: original.clone(),
             title: None,
+            hints: None,
         };
         let duration = Duration::from_secs(3);
         let word_start = Duration::from_millis(480);
@@ -1262,8 +1401,8 @@ mod tests {
             }],
         };
         let playback = Audio::from_path(audio.clone());
-        let first = store(&root, &source, &playback, &transcript)?;
-        let second = store(&root, &source, &playback, &transcript)?;
+        let first = store(&root, &source, &playback, &transcript, None)?;
+        let second = store(&root, &source, &playback, &transcript, None)?;
         fs::remove_file(original)?;
         fs::remove_file(audio)?;
         let mut document = first.load_document()?;
@@ -1308,6 +1447,7 @@ mod tests {
                 duration: Duration::ZERO,
                 segments: Vec::new(),
             },
+            None,
         )?;
         download.close()?;
         let entry = scan(history.path())?
@@ -1325,6 +1465,7 @@ mod tests {
         let source = Source::Local {
             path: sandbox.path().join("missing.m4a"),
             title: None,
+            hints: None,
         };
         let audio = sandbox.path().join("extracted.mp3");
         fs::write(&audio, b"playback audio")?;
@@ -1333,7 +1474,7 @@ mod tests {
             segments: Vec::new(),
         };
 
-        assert!(store(&root, &source, &Audio::from_path(audio), &transcript).is_err());
+        assert!(store(&root, &source, &Audio::from_path(audio), &transcript, None).is_err());
         assert!(scan(&root)?.is_empty());
         assert!(root.read_dir()?.next().is_none());
         Ok(())
@@ -1453,9 +1594,11 @@ mod tests {
             &Source::Local {
                 path: source,
                 title: None,
+                hints: None,
             },
             &Audio::from_path(audio),
             &transcript,
+            None,
         )?;
         fs::write(entry.folder.join("captions.srt"), b"exported subtitles")?;
         Ok(entry)
@@ -1502,6 +1645,7 @@ mod tests {
                 duration: Duration::from_secs(10),
                 created_at: Duration::from_secs(created_secs),
                 hints: TranscriptionHints::default(),
+                user_context: None,
             },
         };
         let mut history = vec![entry("oldest", 10), entry("same-b", 20)];
@@ -1536,6 +1680,7 @@ mod tests {
             },
             &Audio::from_path(audio.clone()),
             &transcript,
+            None,
         )?;
         let x = store(
             sandbox.path(),
@@ -1546,12 +1691,14 @@ mod tests {
             },
             &Audio::from_path(audio.clone()),
             &transcript,
+            None,
         )?;
         let mp3 = store(
             sandbox.path(),
             &Source::from_url("https://example.com/podcast/clip.mp3").unwrap(),
             &Audio::from_path(audio),
             &transcript,
+            None,
         )?;
 
         let renamed_youtube = youtube.rename(RenameTitle::normalize("YouTube 測試")?)?;
@@ -1633,9 +1780,11 @@ mod tests {
             &Source::Local {
                 path: original,
                 title: None,
+                hints: None,
             },
             &Audio::from_path(audio),
             &transcript,
+            None,
         )?;
         let initial_vocab = [
             serde_json::from_value::<Lookup>(serde_json::json!({
@@ -1704,9 +1853,11 @@ mod tests {
             &Source::Local {
                 path: original,
                 title: None,
+                hints: None,
             },
             &Audio::from_path(audio),
             &transcript,
+            None,
         )?;
         fs::write(entry.folder.join(VOCABULARY), "{not valid json")?;
 
@@ -1744,16 +1895,22 @@ mod tests {
             &Source::Local {
                 path: PathBuf::from("clip.mp3"),
                 title: None,
+                hints: None,
             },
             &audio,
             &transcript,
+            Some("  Speaker: Jensen Huang\nTopic: Blackwell GPU  "),
         )?;
         let reloaded = scan(sandbox.path())?;
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].folder, entry.folder);
         assert_eq!(reloaded[0].media().hints, hints);
+        assert_eq!(reloaded[0].hints(), &hints);
+        assert_eq!(
+            reloaded[0].user_context(),
+            Some("Speaker: Jensen Huang\nTopic: Blackwell GPU")
+        );
 
-        // Legacy metadata JSON without `hints` still loads cleanly.
         let legacy: Metadata = serde_json::from_value(serde_json::json!({
             "title": "Legacy",
             "source_name": "legacy.mp3",
@@ -1762,6 +1919,7 @@ mod tests {
             "created_at": {"secs": 1, "nanos": 0}
         }))?;
         assert!(legacy.hints.is_empty());
+        assert!(legacy.user_context.is_none());
         Ok(())
     }
 
@@ -1791,8 +1949,9 @@ mod tests {
 
         let source = Source::from_url("https://x.com/user/status/1234567890")
             .map_err(|_| anyhow!("invalid X url"))?;
-        let entry = store(sandbox.path(), &source, &audio, &transcript)?;
+        let entry = store(sandbox.path(), &source, &audio, &transcript, None)?;
         assert_eq!(entry.media().video, Some(entry.folder.join("source.webm")));
+        assert!(entry.has_video());
         Ok(())
     }
 
@@ -1830,9 +1989,11 @@ mod tests {
             &Source::Local {
                 path: audio.clone(),
                 title: None,
+                hints: None,
             },
             &Audio::from_path(audio),
             &transcript,
+            None,
         )?;
         let saved_vocab: Vec<Lookup> = serde_json::from_value(serde_json::json!([
             { "row": 0, "column": 110, "text": "targetword" }
@@ -1898,5 +2059,138 @@ mod tests {
         assert_eq!(collapsed, vec![word_zero, phrase, word_five]);
         assert_eq!(entry3.load_vocabulary()?, collapsed);
         Ok(())
+    }
+
+    #[test]
+    fn overwrite_transcription_replaces_transcript_clears_vocabulary_and_preserves_media()
+    -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("history");
+        let audio = sandbox.path().join("audio.mp3");
+        let video = sandbox.path().join("source.mkv");
+        fs::write(&audio, b"archived-audio")?;
+        fs::write(&video, b"archived-video")?;
+
+        let initial_hints = TranscriptionHints {
+            terms: vec!["OldTerm".into(), "Noise".into()],
+            phrases: vec!["Old phrase".into()],
+        };
+        let initial_transcript = Transcript {
+            duration: Duration::from_secs(4),
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(4),
+                words: vec![Word {
+                    text: "old".into(),
+                    space_before: false,
+                    start: Duration::ZERO,
+                    end: Duration::from_secs(1),
+                    confidence: Some(0.8),
+                    alternative: None,
+                }],
+            }],
+        };
+        let entry = store(
+            &root,
+            &Source::YouTube {
+                id: "jNQXAC9IVRw".into(),
+                options: crate::import::RemoteOptions {
+                    title: Some("Original Title".into()),
+                    subtitle_lang: None,
+                    hints: Some(Box::new(initial_hints)),
+                },
+            },
+            &Audio::from_archive(audio, Some(video), TranscriptionHints::default()),
+            &initial_transcript,
+            Some("initial notes"),
+        )?;
+        let saved_vocab = Lookup::single(0, 0, "old".into());
+        entry.update_vocabulary(std::iter::once(&saved_vocab), None)?;
+        assert_eq!(entry.load_vocabulary()?.len(), 1);
+
+        let updated_hints = TranscriptionHints {
+            terms: vec!["OldTerm".into()],
+            phrases: Vec::new(),
+        };
+        let updated_transcript = Transcript {
+            duration: Duration::from_secs(6),
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(6),
+                words: vec![Word {
+                    text: "updated".into(),
+                    space_before: false,
+                    start: Duration::ZERO,
+                    end: Duration::from_secs(2),
+                    confidence: Some(0.95),
+                    alternative: None,
+                }],
+            }],
+        };
+
+        let updated = entry.overwrite_transcription(
+            &updated_transcript,
+            &updated_hints,
+            Some("  refined context  "),
+        )?;
+
+        assert_eq!(updated.folder, entry.folder);
+        assert_eq!(updated.title(), "Original Title");
+        assert_eq!(updated.created_at(), entry.created_at());
+        assert_eq!(updated.source_link(), entry.source_link());
+        assert_eq!(updated.duration(), Duration::from_secs(6));
+        assert_eq!(updated.hints(), &updated_hints);
+        assert_eq!(updated.user_context(), Some("refined context"));
+        assert!(updated.has_video());
+        assert_eq!(fs::read(updated.audio_path())?, b"archived-audio");
+        assert_eq!(
+            fs::read(updated.media().video.context("missing archived video")?)?,
+            b"archived-video"
+        );
+        assert_eq!(updated.load_document()?.plain_text(), "updated\n");
+        assert!(updated.load_vocabulary()?.is_empty());
+        assert!(!updated.folder.join(VOCABULARY).exists());
+
+        let reloaded = scan(&root)?;
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].duration(), Duration::from_secs(6));
+        assert_eq!(reloaded[0].hints(), &updated_hints);
+        assert_eq!(reloaded[0].user_context(), Some("refined context"));
+        Ok(())
+    }
+
+    #[test]
+    fn replace_entry_in_history_replaces_stale_metadata_for_same_folder_and_timestamp() {
+        let folder = PathBuf::from("same-folder");
+        let created_at = Duration::from_secs(42);
+        let original = Entry {
+            folder: folder.clone(),
+            metadata: Metadata {
+                title: "Clip".into(),
+                pending_title: None,
+                source_name: "clip.mp3".into(),
+                source_url: None,
+                media_type: "MP3".into(),
+                duration: Duration::from_secs(10),
+                created_at,
+                hints: TranscriptionHints {
+                    terms: vec!["Alpha".into()],
+                    phrases: Vec::new(),
+                },
+                user_context: Some("old".into()),
+            },
+        };
+        let mut updated = original.clone();
+        updated.metadata.duration = Duration::from_secs(15);
+        updated.metadata.hints.terms = vec!["Beta".into()];
+        updated.metadata.user_context = Some("new".into());
+
+        let mut history = vec![original];
+        replace_entry_in_history(&mut history, updated);
+
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].duration(), Duration::from_secs(15));
+        assert_eq!(history[0].hints().terms, ["Beta"]);
+        assert_eq!(history[0].user_context(), Some("new"));
     }
 }

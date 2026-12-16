@@ -882,12 +882,14 @@ mod tests {
             &Source::Local {
                 path: audio.clone(),
                 title: None,
+                hints: None,
             },
             &Audio::from_path(audio),
             &Transcript {
                 duration: Duration::from_secs(2),
                 segments: Vec::new(),
             },
+            None,
         )?;
 
         let mut summaries = Vec::new();

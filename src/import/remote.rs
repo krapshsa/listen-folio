@@ -105,11 +105,13 @@ pub enum Source {
     Local {
         path: PathBuf,
         title: Option<String>,
+        hints: Option<Box<TranscriptionHints>>,
     },
     Mp3 {
         url: Url,
         name: String,
         title: Option<String>,
+        hints: Option<Box<TranscriptionHints>>,
     },
     YouTube { id: String, options: RemoteOptions },
     X {
@@ -151,6 +153,7 @@ impl Source {
                 name: decode_url_filename(name),
                 url,
                 title: None,
+                hints: None,
             });
         }
         Ok(Self::Web(WebSource {
@@ -183,30 +186,44 @@ impl Source {
         }
     }
 
-    pub fn hints(&self) -> TranscriptionHints {
+    pub fn has_explicit_hints(&self) -> bool {
         match self {
-            Self::Local { path, title } => TranscriptionHints::from_metadata(&MediaMetadata {
-                title: title.as_deref(),
-                filename: path.file_name().and_then(|name| name.to_str()),
-                ..Default::default()
-            }),
-            Self::Mp3 { name, title, .. } => TranscriptionHints::from_metadata(&MediaMetadata {
-                title: title.as_deref(),
-                filename: Some(name),
-                ..Default::default()
-            }),
+            Self::Local { hints, .. } | Self::Mp3 { hints, .. } => hints.is_some(),
             Self::YouTube { options, .. }
             | Self::X { options, .. }
-            | Self::Web(WebSource { options, .. }) => {
-                if let Some(hints) = options.hints.as_deref().filter(|hints| !hints.is_empty()) {
-                    hints.clone()
-                } else {
-                    TranscriptionHints::from_metadata(&MediaMetadata {
-                        title: options.title.as_deref(),
-                        ..Default::default()
-                    })
-                }
-            }
+            | Self::Web(WebSource { options, .. }) => options.hints.is_some(),
+        }
+    }
+
+    pub fn hints(&self) -> TranscriptionHints {
+        match self {
+            Self::Local { path, title, hints } => match hints.as_deref() {
+                Some(custom) => custom.clone(),
+                None => TranscriptionHints::from_metadata(&MediaMetadata {
+                    title: title.as_deref(),
+                    filename: path.file_name().and_then(|name| name.to_str()),
+                    ..Default::default()
+                }),
+            },
+            Self::Mp3 {
+                name, title, hints, ..
+            } => match hints.as_deref() {
+                Some(custom) => custom.clone(),
+                None => TranscriptionHints::from_metadata(&MediaMetadata {
+                    title: title.as_deref(),
+                    filename: Some(name),
+                    ..Default::default()
+                }),
+            },
+            Self::YouTube { options, .. }
+            | Self::X { options, .. }
+            | Self::Web(WebSource { options, .. }) => match options.hints.as_deref() {
+                Some(custom) => custom.clone(),
+                None => TranscriptionHints::from_metadata(&MediaMetadata {
+                    title: options.title.as_deref(),
+                    ..Default::default()
+                }),
+            },
         }
     }
 
@@ -959,6 +976,19 @@ mod tests {
         assert!(
             !source.hints().is_empty(),
             "custom MP3 title should populate transcription hints"
+        );
+
+        let cleared_remote = Source::YouTube {
+            id: "jNQXAC9IVRw".into(),
+            options: RemoteOptions {
+                title: Some("Interview with Jensen Huang at Nvidia".into()),
+                subtitle_lang: None,
+                hints: Some(Box::default()),
+            },
+        };
+        assert!(
+            cleared_remote.hints().is_empty(),
+            "explicitly cleared preview hints should not be repopulated from title"
         );
     }
 

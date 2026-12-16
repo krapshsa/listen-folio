@@ -55,7 +55,9 @@ impl Render for Workspace {
             .id("workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &FocusNext, window, cx| {
-                if view.is_confirming_history_delete() {
+                if view.retranscribe_confirm {
+                    view.focus_next_retranscribe_confirm_action(window, cx);
+                } else if view.is_confirming_history_delete() {
                     view.focus_next_history_delete_action(window, cx);
                 } else if let Some(modal_focus) = view.active_modal_focus() {
                     window.focus_next(cx);
@@ -67,7 +69,9 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|view, _: &FocusPrevious, window, cx| {
-                if view.is_confirming_history_delete() {
+                if view.retranscribe_confirm {
+                    view.focus_previous_retranscribe_confirm_action(window, cx);
+                } else if view.is_confirming_history_delete() {
                     view.focus_previous_history_delete_action(window, cx);
                 } else if let Some(modal_focus) = view.active_modal_focus() {
                     window.focus_prev(cx);
@@ -89,7 +93,10 @@ impl Render for Workspace {
             })
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    if view.is_confirming_history_delete() {
+                    if view.retranscribe_confirm {
+                        view.cancel_retranscribe_confirm(window, cx);
+                        cx.stop_propagation();
+                    } else if view.is_confirming_history_delete() {
                         view.cancel_history_delete(window, cx);
                         cx.stop_propagation();
                     } else if view.anki_export_modal.is_some() {
@@ -101,6 +108,11 @@ impl Render for Workspace {
                     } else if view.history_menu.is_some() {
                         view.close_history_menu(window, cx);
                         cx.stop_propagation();
+                    } else if view.document_menu_open {
+                        view.document_menu_open = false;
+                        window.focus(&view.document_more_button_focus, cx);
+                        cx.stop_propagation();
+                        cx.notify();
                     } else if view.export_menu_open {
                         view.export_menu_open = false;
                         window.focus(&view.export_button_focus, cx);
@@ -123,6 +135,9 @@ impl Render for Workspace {
                         cx.stop_propagation();
                     } else if view.is_fullscreen_video() {
                         view.exit_fullscreen_video(window, cx);
+                        cx.stop_propagation();
+                    } else if view.is_retranscribe_preview_open() {
+                        view.cancel_retranscribe(Some(window), cx);
                         cx.stop_propagation();
                     }
                 }
@@ -206,6 +221,9 @@ impl Render for Workspace {
                 workspace.child(modal)
             })
             .when_some(self.history_delete_modal(cx), |workspace, modal| {
+                workspace.child(modal)
+            })
+            .when_some(self.retranscribe_confirm_modal(cx), |workspace, modal| {
                 workspace.child(modal)
             })
     }

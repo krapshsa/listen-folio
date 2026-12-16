@@ -90,7 +90,17 @@ impl Workspace {
                             .items_center()
                             .gap_3()
                             .child(self.document_title_heading(cx))
-                            .child(self.export_menu(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(self.export_menu(cx))
+                                    .when(self.active_entry.is_some(), |actions| {
+                                        actions.child(self.document_more_menu(cx))
+                                    }),
+                            )
                             .into_any_element(),
                     })
                     .child(
@@ -470,6 +480,7 @@ impl Workspace {
                         }
                         view.export_menu_open = !view.export_menu_open;
                         if view.export_menu_open {
+                            view.document_menu_open = false;
                             view.speed_menu_open = false;
                             view.speed_slider_dragging = false;
                             view.phrase_popover = None;
@@ -572,6 +583,200 @@ impl Workspace {
                                             view.open_anki_export_modal(return_focus, window, cx);
                                         },
                                     )),
+                                ),
+                        ),
+                ))
+            })
+    }
+
+    fn document_more_menu(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette();
+        let can_manage = self.can_manage_history();
+        let open = self.document_menu_open && can_manage;
+        let tip: SharedString = self.locale.text(Text::DocumentMoreActions).into();
+        let ink = Hsla::from(rgb(palette.ink));
+        let dots = div().flex().items_center().gap(px(3.)).children((0..3usize).map(|index| {
+            div()
+                .id(("document-more-dot", index))
+                .size(px(3.))
+                .rounded_full()
+                .bg(ink)
+        }));
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                button(palette, "document-more-actions", dots, false)
+                    .w(px(33.))
+                    .px_0()
+                    .cursor_default()
+                    .border_1()
+                    .border_color(rgb(palette.line))
+                    .text_color(rgb(palette.ink))
+                    .track_focus(&self.document_more_button_focus)
+                    .tab_index(0)
+                    .tab_stop(can_manage)
+                    .focus(move |style| style.border_color(rgb(palette.muted)))
+                    .when(open, |trigger| trigger.bg(rgb(palette.hover)))
+                    .when(!open, |trigger| {
+                        trigger.tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
+                    })
+                    .when(!can_manage, |trigger| {
+                        trigger
+                            .opacity(0.5)
+                            .hover(|style| style.bg(transparent_black()))
+                    })
+                    .when(can_manage, |trigger| {
+                        trigger
+                            .active(move |style| style.bg(rgb(palette.highlight)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if !view.can_manage_history() {
+                                    return;
+                                }
+                                view.document_menu_open = !view.document_menu_open;
+                                if view.document_menu_open {
+                                    view.export_menu_open = false;
+                                    view.history_menu = None;
+                                    view.speed_menu_open = false;
+                                    view.speed_slider_dragging = false;
+                                    view.phrase_popover = None;
+                                    window.focus(&view.document_more_menu_focus, cx);
+                                } else {
+                                    window.focus(&view.document_more_button_focus, cx);
+                                }
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .when(open, |trigger| {
+                let entry = self.active_entry.clone();
+                trigger.child(deferred(
+                    div()
+                        .id("document-more-popover")
+                        .absolute()
+                        .top(px(37.))
+                        .right_0()
+                        .w(px(210.))
+                        .track_focus(&self.document_more_menu_focus)
+                        .tab_index(0)
+                        .tab_group()
+                        .tab_stop(false)
+                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                            view.document_menu_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                view.document_menu_open = false;
+                                window.focus(&view.document_more_button_focus, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .occlude()
+                                .p_1()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(palette.outline))
+                                .bg(rgb(palette.surface))
+                                .shadow_md()
+                                .child(
+                                    button(
+                                        palette,
+                                        "document-retranscribe",
+                                        self.locale.text(Text::RetranscribeMenu),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .cursor_default()
+                                    .text_color(rgb(palette.ink))
+                                    .tab_index(0)
+                                    .focus(move |style| style.bg(rgb(palette.hover)))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if let Some(entry) = entry.clone() {
+                                            let return_focus =
+                                                view.document_more_button_focus.clone();
+                                            view.open_retranscribe(
+                                                entry,
+                                                return_focus,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        palette,
+                                        "document-rename",
+                                        self.locale.text(Text::Rename),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .cursor_default()
+                                    .text_color(rgb(palette.ink))
+                                    .tab_index(0)
+                                    .focus(move |style| style.bg(rgb(palette.hover)))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        let return_focus = view.document_more_button_focus.clone();
+                                        view.start_active_document_rename(return_focus, window, cx);
+                                    })),
+                                )
+                                .child(
+                                    button(
+                                        palette,
+                                        "document-open-folder",
+                                        self.locale.text(Text::OpenFolder),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .cursor_default()
+                                    .text_color(rgb(palette.ink))
+                                    .tab_index(0)
+                                    .focus(move |style| style.bg(rgb(palette.hover)))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.document_menu_open = false;
+                                        if let Some(entry) = &view.active_entry {
+                                            cx.open_with_system(&entry.folder);
+                                        }
+                                        window.focus(&view.document_more_button_focus, cx);
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .my_1()
+                                        .h(px(1.))
+                                        .bg(rgb(palette.line)),
+                                )
+                                .child(
+                                    button(
+                                        palette,
+                                        "document-delete",
+                                        self.locale.text(Text::DeleteTranscript),
+                                        false,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .cursor_default()
+                                    .text_color(rgb(palette.danger))
+                                    .tab_index(0)
+                                    .focus(move |style| style.bg(rgb(palette.hover)))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        let return_focus = view.document_more_button_focus.clone();
+                                        view.confirm_active_document_delete(
+                                            return_focus,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
                                 ),
                         ),
                 ))

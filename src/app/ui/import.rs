@@ -1,13 +1,14 @@
 use super::{
-    DownloadProgress, button, checkbox_box, download_progress, error_banner, format_mb,
-    format_mb_pair, outline_button,
+    DownloadProgress, button, checkbox_box, danger_button, download_progress, error_banner,
+    format_mb, format_mb_pair, modal_backdrop, outline_button,
     sidebar::{SettingsTab, Tone},
-    timestamp,
+    text_tooltip, timestamp,
 };
 use crate::{
     app::{
-        GpuState, LoadedPreview, LocalPreview, Model, Mp3Preview, Transcription,
-        TranscriptionPhase, UrlPreview, Workspace, theme::Palette, transcription::FuzzyEta,
+        EditableHints, GpuState, LoadedPreview, LocalPreview, Model, Mp3Preview,
+        RetranscribePreview, Transcription, TranscriptionPhase, UrlPreview, Workspace,
+        theme::Palette, transcription::FuzzyEta,
     },
     i18n::{Locale, Text},
     import::{Preparation, RemoteStream, Tool},
@@ -18,7 +19,9 @@ use std::{sync::Arc, time::Duration};
 
 impl Workspace {
     pub(super) fn import_page(&self, cx: &Context<Self>) -> Div {
-        let title = if self.source.is_some() {
+        let title = if self.is_retranscribe_mode() {
+            self.locale.text(Text::RetranscribeHeading)
+        } else if self.source.is_some() {
             self.locale.text(Text::MediaTranscription)
         } else {
             self.locale.text(Text::NewTranscript)
@@ -63,7 +66,9 @@ impl Workspace {
                             )
                         })
                         .when(
-                            self.transcribing.is_none() && self.url_preview.is_none(),
+                            self.transcribing.is_none()
+                                && self.url_preview.is_none()
+                                && self.saving_retranscription.is_none(),
                             |page| {
                                 page.when_some(
                                     self.gpu_acceleration_notice(cx),
@@ -71,9 +76,12 @@ impl Workspace {
                                 )
                             },
                         )
-                        .when(self.transcribing.is_none() && self.url_preview.is_none(), |page| {
-                            page.child(self.url_bar(cx))
-                        })
+                        .when(
+                            self.transcribing.is_none()
+                                && self.url_preview.is_none()
+                                && self.saving_retranscription.is_none(),
+                            |page| page.child(self.url_bar(cx)),
+                        )
                         .when(self.url_preview.is_some(), |page| {
                             page.when_some(self.url_error, |page, error| {
                                 page.child(
@@ -117,6 +125,9 @@ impl Workspace {
             UrlPreview::Ready(loaded) => self.url_preview_card(loaded, cx),
             UrlPreview::LocalReady(local) => self.local_preview_card(local, cx),
             UrlPreview::Mp3Ready(mp3) => self.mp3_preview_card(mp3, cx),
+            UrlPreview::Retranscribe(retranscribe) => {
+                self.retranscribe_preview_card(retranscribe, cx)
+            }
         }
     }
 
@@ -205,6 +216,15 @@ impl Workspace {
             ))
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_subtitle_section(palette, loaded, item, cx))
+            .when(loaded.hints.has_original(), |card| {
+                card.child(div().h(px(1.)).bg(rgb(palette.line)))
+                    .child(self.preview_metadata_hints_section(
+                        palette,
+                        &loaded.hints,
+                        using_source_subtitles,
+                        cx,
+                    ))
+            })
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_context_section(palette, using_source_subtitles, cx))
             .when_some(
@@ -235,6 +255,7 @@ impl Workspace {
                 source_detail: file_name,
                 cancel_label: Text::ChangeFile,
                 has_video,
+                hints: &local.hints,
             },
             cx,
         )
@@ -253,12 +274,13 @@ impl Workspace {
                 source_detail,
                 cancel_label: Text::ChangeUrl,
                 has_video: false,
+                hints: &mp3.hints,
             },
             cx,
         )
     }
 
-    fn simple_preview_card(&self, card: SimplePreviewCard, cx: &Context<Self>) -> Div {
+    fn simple_preview_card(&self, card: SimplePreviewCard<'_>, cx: &Context<Self>) -> Div {
         let palette = self.palette();
         div()
             .mt_7()
@@ -358,6 +380,11 @@ impl Workspace {
                 },
                 cx,
             ))
+            .when(card.hints.has_original(), |section| {
+                section
+                    .child(div().h(px(1.)).bg(rgb(palette.line)))
+                    .child(self.preview_metadata_hints_section(palette, card.hints, false, cx))
+            })
             .child(div().h(px(1.)).bg(rgb(palette.line)))
             .child(self.preview_context_section(palette, false, cx))
             .when_some(
@@ -365,6 +392,423 @@ impl Workspace {
                 |card, notice| card.child(notice),
             )
             .child(self.preview_actions(palette, card.cancel_label, cx))
+    }
+
+    fn retranscribe_preview_card(
+        &self,
+        retranscribe: &RetranscribePreview,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = self.palette();
+        let entry = &retranscribe.entry;
+        let glyph = if retranscribe.has_video { "▶" } else { "♫" };
+        let media_type = entry.media_type(self.locale);
+        let meta_badge = if entry.duration().is_zero() {
+            media_type.to_owned()
+        } else {
+            format!("{media_type} · {}", timestamp(entry.duration()))
+        };
+        let can_start = self.can_manage_history() && self.effective_selected_model().is_some();
+        let cancel_label = if self.transcript.is_some() {
+            Text::BackToTranscript
+        } else {
+            Text::Cancel
+        };
+
+        div()
+            .mt_7()
+            .p_5()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(palette.outline))
+            .bg(rgb(palette.panel))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .h(px(84.))
+                            .flex_shrink_0()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(palette.line))
+                            .bg(rgb(palette.surface))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .text_color(rgb(palette.muted))
+                                    .child(glyph),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.muted))
+                                    .child(meta_badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(preview_tag(palette, media_type).flex_shrink_0())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.muted))
+                                            .truncate()
+                                            .child(entry.source_name().to_owned()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .whitespace_normal()
+                                    .child(entry.title().to_owned()),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_model_section(
+                palette,
+                PreviewModelContext {
+                    has_video: retranscribe.has_video,
+                    using_source_subtitles: false,
+                },
+                cx,
+            ))
+            .when(retranscribe.hints.has_original(), |card| {
+                card.child(div().h(px(1.)).bg(rgb(palette.line)))
+                    .child(self.preview_metadata_hints_section(
+                        palette,
+                        &retranscribe.hints,
+                        false,
+                        cx,
+                    ))
+            })
+            .child(div().h(px(1.)).bg(rgb(palette.line)))
+            .child(self.preview_context_section(palette, false, cx))
+            .when_some(
+                self.gpu_acceleration_notice(cx),
+                |card, notice| card.child(notice),
+            )
+            .when(self.stopped, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .whitespace_normal()
+                        .child(self.locale.text(Text::RetranscriptionStopped)),
+                )
+            })
+            .child(self.retranscribe_consequence_notice(palette, retranscribe.vocabulary_count))
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        outline_button(
+                            palette,
+                            "cancel-retranscribe",
+                            self.locale.text(cancel_label),
+                        )
+                        .tab_index(0)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.cancel_retranscribe(Some(window), cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            palette,
+                            "start-retranscription",
+                            self.locale.text(Text::StartRetranscription),
+                            true,
+                        )
+                        .track_focus(&self.retranscribe_confirm_focus.trigger)
+                        .tab_stop(can_start)
+                        .when(can_start, |btn| {
+                            btn.tab_index(0)
+                                .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.request_retranscription(window, cx);
+                                }))
+                        })
+                        .when(!can_start, |btn| btn.cursor_default().opacity(0.45)),
+                    ),
+            )
+    }
+
+    fn retranscribe_consequence_notice(&self, palette: Palette, vocabulary_count: usize) -> Div {
+        if vocabulary_count > 0 {
+            let message = self.retranscribe_vocab_warning(vocabulary_count);
+            div()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(Hsla::from(rgb(palette.danger)).opacity(0.08))
+                .border_1()
+                .border_color(Hsla::from(rgb(palette.danger)).opacity(0.35))
+                .text_size(px(12.5))
+                .text_color(rgb(palette.danger))
+                .whitespace_normal()
+                .child(message)
+        } else {
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.muted))
+                .whitespace_normal()
+                .child(self.locale.text(Text::RetranscribeReplaceHint))
+        }
+    }
+
+    fn retranscribe_vocab_warning(&self, vocabulary_count: usize) -> String {
+        if vocabulary_count == 1 {
+            self.locale
+                .text(Text::RetranscribeDiscardVocabSingleHint)
+                .to_owned()
+        } else {
+            self.locale
+                .with_value(Text::RetranscribeDiscardVocabHint, vocabulary_count)
+        }
+    }
+
+    pub(super) fn retranscribe_confirm_modal(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if !self.retranscribe_confirm {
+            return None;
+        }
+        let Some(UrlPreview::Retranscribe(preview)) = &self.url_preview else {
+            return None;
+        };
+        let palette = self.palette();
+        let title = self
+            .locale
+            .with_value(Text::RetranscribeConfirmTitle, preview.entry.title());
+        let body = self.retranscribe_vocab_warning(preview.vocabulary_count);
+        Some(
+            modal_backdrop("retranscribe-confirm-backdrop")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, window, cx| {
+                        view.cancel_retranscribe_confirm(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("retranscribe-confirm-modal")
+                        .w(px(420.))
+                        .max_w(relative(1.))
+                        .max_h(relative(1.))
+                        .bg(rgb(palette.surface))
+                        .border_1()
+                        .border_color(rgb(palette.outline))
+                        .rounded_xl()
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .tab_group()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                view.cancel_retranscribe_confirm(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.ink))
+                                        .whitespace_normal()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .line_height(px(20.))
+                                        .text_color(rgb(palette.muted))
+                                        .whitespace_normal()
+                                        .child(body),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    outline_button(
+                                        palette,
+                                        "cancel-retranscribe-confirm",
+                                        self.locale.text(Text::Cancel),
+                                    )
+                                    .px_4()
+                                    .min_w(px(76.))
+                                    .track_focus(&self.retranscribe_confirm_focus.cancel)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.cancel_retranscribe_confirm(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    danger_button(
+                                        palette,
+                                        "accept-retranscribe-confirm",
+                                        self.locale.text(Text::RetranscribeConfirmAction),
+                                    )
+                                    .px_4()
+                                    .min_w(px(76.))
+                                    .track_focus(&self.retranscribe_confirm_focus.confirm)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.accept_retranscribe_confirm(cx);
+                                    })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn preview_metadata_hints_section(
+        &self,
+        palette: Palette,
+        hints: &EditableHints,
+        using_source_subtitles: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let remove_tip: SharedString = self.locale.text(Text::RemoveHintTip).into();
+        let subtitle = if using_source_subtitles {
+            self.locale.text(Text::PreviewMetadataHintsSkippedWithSubtitles)
+        } else {
+            self.locale.text(Text::PreviewMetadataHintsHint)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.muted))
+                            .child(self.locale.text(Text::PreviewMetadataHintsLabel)),
+                    )
+                    .when(hints.is_modified() && !using_source_subtitles, |row| {
+                        row.child(
+                            button(
+                                palette,
+                                "preview-hints-reset",
+                                self.locale.text(Text::PreviewMetadataHintsReset),
+                                false,
+                            )
+                            .h(px(24.))
+                            .px_2()
+                            .text_size(px(11.5))
+                            .cursor_default()
+                            .tab_index(0)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(move |style| style.border_color(rgb(palette.muted)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.reset_preview_hints(cx);
+                            })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_normal()
+                    .child(subtitle),
+            )
+            .child(if hints.is_empty() && !using_source_subtitles {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .whitespace_normal()
+                    .child(self.locale.text(Text::PreviewMetadataHintsEmptyRemoved))
+            } else {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .children(hints.current.terms.iter().enumerate().map(|(idx, term)| {
+                        let tip = remove_tip.clone();
+                        metadata_hint_chip(
+                            palette,
+                            SharedString::from(format!("preview-hint-term-{idx}")),
+                            term.clone(),
+                            using_source_subtitles,
+                            tip,
+                        )
+                        .when(!using_source_subtitles, |chip| {
+                            chip.on_click(cx.listener(move |view, _, _, cx| {
+                                view.remove_preview_hint_term(idx, cx);
+                            }))
+                        })
+                    }))
+                    .children(hints.current.phrases.iter().enumerate().map(|(idx, phrase)| {
+                        let tip = remove_tip.clone();
+                        metadata_hint_chip(
+                            palette,
+                            SharedString::from(format!("preview-hint-phrase-{idx}")),
+                            format!("“{phrase}”"),
+                            using_source_subtitles,
+                            tip,
+                        )
+                        .when(!using_source_subtitles, |chip| {
+                            chip.on_click(cx.listener(move |view, _, _, cx| {
+                                view.remove_preview_hint_phrase(idx, cx);
+                            }))
+                        })
+                    }))
+            })
     }
 
     fn preview_context_section(
@@ -1084,10 +1528,46 @@ impl Workspace {
                 })
             });
 
-        match &self.transcribing {
-            Some(job) => zone.child(self.transcription_progress(job, cx)),
-            None => self.import_actions(zone, cx),
+        match (&self.transcribing, &self.saving_retranscription) {
+            (Some(job), _) => zone.child(self.transcription_progress(job, cx)),
+            (None, Some(preview)) => zone.child(self.retranscription_saving_progress(preview)),
+            (None, None) => self.import_actions(zone, cx),
         }
+    }
+
+    fn retranscription_saving_progress(&self, preview: &RetranscribePreview) -> Div {
+        let palette = self.palette();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.locale.text(Text::SavingRetranscription)),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .text_color(rgb(palette.muted))
+                    .child(preview.entry.title().to_owned()),
+            )
+            .child(
+                div()
+                    .mt_3()
+                    .w(px(320.))
+                    .max_w(relative(1.))
+                    .child(download_progress(palette, DownloadProgress::Indeterminate)),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child(self.locale.text(Text::SavingRetranscriptionDetail)),
+            )
     }
 
     fn transcription_progress(&self, job: &Transcription, cx: &Context<Self>) -> Div {
@@ -1437,13 +1917,57 @@ impl Workspace {
     }
 }
 
-struct SimplePreviewCard {
+struct SimplePreviewCard<'a> {
     glyph: &'static str,
     meta_badge: String,
     source_tag: &'static str,
     source_detail: String,
     cancel_label: Text,
     has_video: bool,
+    hints: &'a EditableHints,
+}
+
+fn metadata_hint_chip(
+    palette: Palette,
+    id: SharedString,
+    label: String,
+    disabled: bool,
+    tip: SharedString,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .max_w_full()
+        .px_2()
+        .py(px(3.))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(palette.outline))
+        .bg(rgb(palette.surface))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(12.))
+        .text_color(rgb(palette.ink))
+        .cursor_default()
+        .tab_index(0)
+        .tab_stop(!disabled)
+        .when(disabled, |chip| chip.opacity(0.55))
+        .when(!disabled, |chip| {
+            chip.hover(move |style| style.bg(rgb(palette.hover)))
+                .active(move |style| style.bg(rgb(palette.highlight)))
+                .focus(move |style| style.border_color(rgb(palette.ink)))
+                .tooltip(move |_, cx| text_tooltip(tip.clone(), palette, cx))
+        })
+        .child(div().min_w_0().whitespace_normal().child(label))
+        .when(!disabled, |chip| {
+            chip.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child("×"),
+            )
+        })
 }
 
 #[derive(Clone, Copy)]

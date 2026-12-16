@@ -452,6 +452,7 @@ impl Workspace {
         self.word_copy_bubble = None;
         self.phrase_popover = None;
         self.export_menu_open = false;
+        self.document_menu_open = false;
         cx.notify();
     }
 

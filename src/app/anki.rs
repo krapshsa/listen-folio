@@ -1497,9 +1497,11 @@ mod tests {
             &crate::import::Source::Local {
                 path: audio.clone(),
                 title: None,
+                hints: None,
             },
             &crate::import::Audio::from_path(audio),
             &transcript,
+            None,
         )?;
         let lookup: Lookup = serde_json::from_value(serde_json::json!({
             "row": 0,
