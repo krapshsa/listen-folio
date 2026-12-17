@@ -26,19 +26,18 @@ const UNIGRAM_SCALE: f32 = 1000.0;
 const DEFAULT_OOV_LOG10: f32 = -8.0;
 
 #[derive(Clone, Copy, Debug)]
-pub struct ContextScore {
-    pub log10_prob: f32,
+struct ContextScore {
+    log10_prob: f32,
     /// Number of scored terms that matched an explicit 2-gram or 3-gram entry.
-    pub context_hits: usize,
-    pub all_in_vocab: bool,
+    context_hits: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct CollocationQuery<'a> {
-    pub left: Option<&'a str>,
-    pub orig: &'a str,
-    pub cand: &'a str,
-    pub right: Option<&'a str>,
+struct CollocationQuery<'a> {
+    left: Option<&'a str>,
+    orig: &'a str,
+    cand: &'a str,
+    right: Option<&'a str>,
 }
 
 /// Compact disk-backed English 3-gram Kneser-Ney backoff scorer (`LFNG` v1).
@@ -375,7 +374,7 @@ impl NgramScorer {
         Ok(scorer)
     }
 
-    pub fn contains_word(&self, word: &str) -> bool {
+    pub(super) fn contains_word(&self, word: &str) -> bool {
         self.word_id(word).is_some()
     }
 
@@ -383,8 +382,7 @@ impl NgramScorer {
     ///
     /// Both `candidate` terms and the immediately following `right` context words
     /// (whose conditioning history depends on `candidate`) are included in the sum.
-    pub fn score_candidate(&self, left: &[&str], candidate: &[&str], right: &[&str]) -> ContextScore {
-        let mut all_in_vocab = !candidate.is_empty();
+    fn score_candidate(&self, left: &[&str], candidate: &[&str], right: &[&str]) -> ContextScore {
         let left_tail = &left[left.len().saturating_sub(2)..];
         let right_head = &right[..right.len().min(2)];
 
@@ -399,11 +397,7 @@ impl NgramScorer {
         }
         let cand_start = ids.len();
         for &word in candidate {
-            let id = self.word_id(word);
-            if id.is_none() {
-                all_in_vocab = false;
-            }
-            ids.push(id);
+            ids.push(self.word_id(word));
         }
         if right_head.is_empty() {
             ids.push(self.eos_id);
@@ -431,13 +425,12 @@ impl NgramScorer {
         ContextScore {
             log10_prob: total_log10,
             context_hits,
-            all_in_vocab,
         }
     }
 
     /// Returns the log10 gain from a direct content-word bigram collocation
     /// (e.g. `biking accident` where `viking accident` misses) over backoff.
-    pub fn content_collocation_gain(&self, query: CollocationQuery<'_>) -> f32 {
+    fn content_collocation_gain(&self, query: CollocationQuery<'_>) -> f32 {
         let (Some(orig_id), Some(cand_id)) = (self.word_id(query.orig), self.word_id(query.cand))
         else {
             return 0.0;
@@ -652,7 +645,7 @@ enum MinimalPairTrigger {
 /// Refines English words whose 1-consonant phonetic minimal pair (e.g. `b↔v` lenition
 /// in `Viking accident` -> `biking accident`) is overwhelmingly more probable in the
 /// surrounding 3-gram sentence context.
-pub fn refine_minimal_pairs(
+pub(super) fn refine_minimal_pairs(
     transcript: &mut Transcript,
     hints: &TranscriptionHints,
     scorer: &NgramScorer,
@@ -672,15 +665,15 @@ fn refine_segment_minimal_pairs(
     scorer: &NgramScorer,
     changes: &mut Vec<RefineChange>,
 ) {
-    let mut replacements: Vec<(usize, String, String)> = Vec::new();
+    let mut replacements: Vec<(usize, String)> = Vec::new();
     for idx in 0..segment.words.len() {
         if let Some(new_text) = find_best_minimal_pair(segment, idx, protected, scorer) {
-            replacements.push((idx, segment.words[idx].text.clone(), new_text));
+            replacements.push((idx, new_text));
         }
     }
 
-    for (idx, original, replacement) in replacements {
-        segment.words[idx].text = replacement.clone();
+    for (idx, replacement) in replacements {
+        let original = std::mem::replace(&mut segment.words[idx].text, replacement.clone());
         changes.push(RefineChange {
             original,
             replacement,
@@ -863,23 +856,11 @@ fn sentence_context_tokens(
     (left, right)
 }
 
+use super::split_word_affixes;
+
 fn ngram_token(text: &str) -> String {
     let (_, core, _) = split_word_affixes(text);
     core.to_ascii_lowercase()
-}
-
-fn split_word_affixes(text: &str) -> (&str, &str, &str) {
-    let start = text
-        .find(|ch: char| ch.is_alphanumeric())
-        .unwrap_or(text.len());
-    let rest = &text[start..];
-    let end_rel = rest
-        .rfind(|ch: char| ch.is_alphanumeric())
-        .map_or(0, |idx| {
-            idx + rest[idx..].chars().next().map_or(0, char::len_utf8)
-        });
-    let end = start + end_rel;
-    (&text[..start], &text[start..end], &text[end..])
 }
 
 fn match_word_casing(original_core: &str, replacement: &str) -> String {
@@ -1103,7 +1084,6 @@ ngram 3=2
 
         let biking = scorer.score_candidate(&["was", "a"], &["biking"], &["accident"]);
         let viking = scorer.score_candidate(&["was", "a"], &["viking"], &["accident"]);
-        assert!(biking.all_in_vocab && viking.all_in_vocab);
         assert!(biking.context_hits >= 1);
         assert!(
             biking.log10_prob - viking.log10_prob > 2.0,

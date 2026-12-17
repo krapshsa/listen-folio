@@ -1,7 +1,7 @@
 use super::{
     Segment, Transcript, TranscriptionHints, Word, levenshtein_slice,
     ngram::{self, NgramScorer},
-    strip_possessive,
+    split_word_affixes, strip_possessive,
 };
 use serde::Serialize;
 use std::{
@@ -23,9 +23,8 @@ pub struct RefineReport {
     pub changes: Vec<RefineChange>,
 }
 
-/// Refines a transcript offline using metadata hints, document-level self-consistency,
-/// phonetic similarity, and honorific surname rules.
-pub fn refine(transcript: &mut Transcript, hints: &TranscriptionHints) -> RefineReport {
+#[cfg(test)]
+fn refine(transcript: &mut Transcript, hints: &TranscriptionHints) -> RefineReport {
     refine_with_ngram(transcript, hints, None)
 }
 
@@ -292,17 +291,18 @@ fn extract_self_consistent_entities(transcript: &Transcript) -> Vec<String> {
             if word.confidence.unwrap_or(1.0) < 0.85 {
                 continue;
             }
-            let (core, _) = split_core_and_edges(&word.text);
+            let (_, core, _) = split_word_affixes(&word.text);
             let core = strip_possessive(core);
             let norm = normalized_letters(core);
             if norm.len() >= 3
                 && is_self_consistent_word_shape(core, idx == 0)
                 && !is_common_english_word(&norm)
             {
-                single_counts
-                    .entry(norm.clone())
-                    .and_modify(|(_, count)| *count += 1)
-                    .or_insert_with(|| (core.to_owned(), 1));
+                if let Some((_, count)) = single_counts.get_mut(&norm) {
+                    *count += 1;
+                } else {
+                    single_counts.insert(norm.clone(), (core.to_owned(), 1));
+                }
             }
             if let Some(next) = segment.words.get(idx + 1)
                 && !ends_sentence(&word.text)
@@ -330,7 +330,7 @@ fn record_self_consistent_pair(
     if next.confidence.unwrap_or(1.0) < 0.85 {
         return;
     }
-    let (next_core, _) = split_core_and_edges(&next.text);
+    let (_, next_core, _) = split_word_affixes(&next.text);
     let next_core = strip_possessive(next_core);
     let next_norm = normalized_letters(next_core);
     if core.chars().next().is_some_and(char::is_uppercase)
@@ -340,11 +340,10 @@ fn record_self_consistent_pair(
         && (!is_common_english_word(norm) || !is_common_english_word(&next_norm))
     {
         let key = format!("{norm} {next_norm}");
-        let display = format!("{core} {next_core}");
         pair_counts
             .entry(key)
             .and_modify(|(_, count)| *count += 1)
-            .or_insert((display, 1));
+            .or_insert_with(|| (format!("{core} {next_core}"), 1));
     }
 }
 
@@ -383,13 +382,11 @@ fn refine_phrase_anchors(segment: &mut Segment, pool: &CandidatePool, report: &m
                 return None;
             }
             let tail_conf = average_confidence(&window[matched_prefix..])?;
-            (tail_conf < 0.50).then(|| {
-                (
-                    idx + matched_prefix,
-                    idx + len,
-                    phrase.words[matched_prefix..].to_vec(),
-                )
-            })
+            (tail_conf < 0.50).then_some((
+                idx + matched_prefix,
+                idx + len,
+                &phrase.words[matched_prefix..],
+            ))
         });
         if let Some((start, end, replacement_words)) = matched {
             if let Some(change) = apply_span_replacement(
@@ -397,7 +394,7 @@ fn refine_phrase_anchors(segment: &mut Segment, pool: &CandidatePool, report: &m
                 SpanReplacement {
                     start,
                     end,
-                    words: &replacement_words,
+                    words: replacement_words,
                     possessive: Possessive::PreserveExisting,
                 },
                 "phrase_anchor",
@@ -462,7 +459,7 @@ fn matches_multi_word_entity(
 
     for (i, (word, target_norm)) in span.iter().zip(&entity.norm_words).enumerate() {
         let is_last = i + 1 == span.len();
-        let (core, _) = split_core_and_edges(&word.text);
+        let (_, core, _) = split_word_affixes(&word.text);
         if !is_last && has_possessive_suffix(core) {
             return None;
         }
@@ -512,7 +509,7 @@ fn matches_multi_word_entity(
 
     let min_conf = min_confidence(span).unwrap_or(1.0);
     let all_capitalized = span.iter().all(|word| {
-        let (core, _) = split_core_and_edges(&word.text);
+        let (_, core, _) = split_word_affixes(&word.text);
         core.chars().next().is_some_and(char::is_uppercase)
     });
     if exact_matches >= 1 && (min_conf < 0.90 || all_capitalized || entity.source.is_metadata()) {
@@ -544,7 +541,7 @@ fn should_restore_possessive(entity: &EntityCandidate, next_word: Option<&Word>)
     let Some(next) = next_word else {
         return false;
     };
-    let (core, _) = split_core_and_edges(&next.text);
+    let (_, core, _) = split_word_affixes(&next.text);
     core.chars()
         .next()
         .is_some_and(|ch| ch.is_ascii_digit() || ch.is_lowercase())
@@ -603,7 +600,7 @@ fn matches_single_or_split_entity(span: &[Word], entity: &EntityCandidate) -> bo
     let mut any_capitalized = false;
     let mut word_norms: Vec<String> = Vec::with_capacity(span.len());
     for word in span {
-        let (core, _) = split_core_and_edges(&word.text);
+        let (_, core, _) = split_word_affixes(&word.text);
         let base = strip_possessive(core);
         let norm = normalized_letters(base);
         if norm.is_empty() {
@@ -681,11 +678,11 @@ fn refine_honorific_surnames(
         return;
     }
     for idx in 0..segment.words.len() - 1 {
-        let (honorific_core, _) = split_core_and_edges(&segment.words[idx].text);
+        let (_, honorific_core, _) = split_word_affixes(&segment.words[idx].text);
         if !is_honorific(honorific_core) {
             continue;
         }
-        let (core, _) = split_core_and_edges(&segment.words[idx + 1].text);
+        let (_, core, _) = split_word_affixes(&segment.words[idx + 1].text);
         let base = strip_possessive(core);
         if !base.chars().next().is_some_and(char::is_uppercase) {
             continue;
@@ -732,12 +729,12 @@ fn refine_person_given_names(
     }
     for idx in 0..segment.words.len() {
         if idx > 0 {
-            let (prev_core, _) = split_core_and_edges(&segment.words[idx - 1].text);
+            let (_, prev_core, _) = split_word_affixes(&segment.words[idx - 1].text);
             if is_honorific(prev_core) {
                 continue;
             }
         }
-        let (core, (_, trailing)) = split_core_and_edges(&segment.words[idx].text);
+        let (_, core, trailing) = split_word_affixes(&segment.words[idx].text);
         let base = strip_possessive(core);
         if !base.chars().next().is_some_and(char::is_uppercase)
             || !base.chars().any(char::is_lowercase)
@@ -758,7 +755,7 @@ fn refine_person_given_names(
         };
         let followed_by_other_surname = !has_clause_break(trailing)
             && segment.words.get(idx + 1).is_some_and(|next| {
-                let (next_core, _) = split_core_and_edges(&next.text);
+                let (_, next_core, _) = split_word_affixes(&next.text);
                 let next_base = strip_possessive(next_core);
                 next_base.chars().next().is_some_and(char::is_uppercase)
                     && !matches!(
@@ -821,7 +818,7 @@ fn refine_exact_casing(
                 .enumerate()
                 .zip(&entity.norm_words)
                 .all(|((offset, word), target)| {
-                    let (core, _) = split_core_and_edges(&word.text);
+                    let (_, core, _) = split_word_affixes(&word.text);
                     let candidate = if offset + 1 == len {
                         strip_possessive(core)
                     } else {
@@ -831,7 +828,7 @@ fn refine_exact_casing(
                 });
             let needs_casing = all_exact
                 && span.iter().enumerate().zip(&entity.words).any(|((offset, word), target)| {
-                    let (core, _) = split_core_and_edges(&word.text);
+                    let (_, core, _) = split_word_affixes(&word.text);
                     let candidate = if offset + 1 == len {
                         strip_possessive(core)
                     } else {
@@ -866,13 +863,17 @@ const MAX_REPAIR_TARGET_CONFIDENCE: f32 = 0.72;
 
 struct RepeatedPhraseTarget {
     display: String,
-    norm: String,
     phonetic: String,
 }
 
+#[derive(Default)]
+struct AnchorPhrases {
+    targets: Vec<RepeatedPhraseTarget>,
+    high_conf_norms: HashSet<String>,
+}
+
 struct RepeatedPhraseIndex {
-    by_anchor: HashMap<String, Vec<RepeatedPhraseTarget>>,
-    high_conf_pairs: HashSet<(String, String)>,
+    by_anchor: HashMap<String, AnchorPhrases>,
 }
 
 fn refine_repeated_phrases(
@@ -915,7 +916,7 @@ fn repair_fused_repeated_phrase_at(
     if conf >= MAX_REPAIR_TARGET_CONFIDENCE {
         return None;
     }
-    let (core, _) = split_core_and_edges(&segment.words[idx].text);
+    let (_, core, _) = split_word_affixes(&segment.words[idx].text);
     if core.is_empty() || core.chars().next().is_some_and(char::is_uppercase) {
         return None;
     }
@@ -928,21 +929,17 @@ fn repair_fused_repeated_phrase_at(
     }
 
     let mut matched: Option<(&str, &RepeatedPhraseTarget)> = None;
-    for (anchor, targets) in &index.by_anchor {
+    for (anchor, group) in &index.by_anchor {
         if norm.len() < anchor.len() + 3 {
             continue;
         }
         let Some(tail) = norm.strip_prefix(anchor.as_str()) else {
             continue;
         };
-        if targets.iter().any(|target| target.norm == tail)
-            || index
-                .high_conf_pairs
-                .contains(&(anchor.clone(), tail.to_owned()))
-        {
+        if group.high_conf_norms.contains(tail) {
             continue;
         }
-        let Some(winner) = unique_compressed_phonetic_match(tail, targets) else {
+        let Some(winner) = unique_compressed_phonetic_match(tail, &group.targets) else {
             continue;
         };
         if matched.is_some() {
@@ -982,22 +979,17 @@ fn repair_repeated_phrase_at(
     }
 
     let anchor_norm = content_phrase_norm(&segment.words[idx].text);
-    let targets = index.by_anchor.get(&anchor_norm)?;
-    let (cand_core, _) = split_core_and_edges(&segment.words[idx + 1].text);
+    let group = index.by_anchor.get(&anchor_norm)?;
+    let (_, cand_core, _) = split_word_affixes(&segment.words[idx + 1].text);
     if cand_core.chars().next().is_some_and(char::is_uppercase) {
         return None;
     }
     let cand_norm = normalized_letters(cand_core);
-    if cand_norm.len() < 3
-        || targets.iter().any(|target| target.norm == cand_norm)
-        || index
-            .high_conf_pairs
-            .contains(&(anchor_norm, cand_norm.clone()))
-    {
+    if cand_norm.len() < 3 || group.high_conf_norms.contains(&cand_norm) {
         return None;
     }
 
-    let winner = unique_compressed_phonetic_match(&cand_norm, targets)?;
+    let winner = unique_compressed_phonetic_match(&cand_norm, &group.targets)?;
     apply_span_replacement(
         segment,
         SpanReplacement {
@@ -1028,8 +1020,7 @@ fn apply_span_replacement(
 }
 
 fn collect_repeated_content_phrases(transcript: &Transcript) -> RepeatedPhraseIndex {
-    let mut counts: HashMap<(String, String), (String, usize)> = HashMap::new();
-    let mut high_conf_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut counts_by_anchor: HashMap<String, HashMap<String, (String, usize)>> = HashMap::new();
 
     for segment in &transcript.segments {
         for idx in 0..segment.words.len().saturating_sub(1) {
@@ -1044,45 +1035,44 @@ fn collect_repeated_content_phrases(transcript: &Transcript) -> RepeatedPhraseIn
                 continue;
             }
             let anchor_norm = content_phrase_norm(&anchor_word.text);
-            let (target_core, _) = split_core_and_edges(&target_word.text);
+            let (_, target_core, _) = split_word_affixes(&target_word.text);
             let target_norm = normalized_letters(target_core);
             if !is_phrase_content_word(&anchor_norm) || !is_phrase_content_word(&target_norm) {
                 continue;
             }
-            high_conf_pairs.insert((anchor_norm.clone(), target_norm.clone()));
-            let lower_display = target_core.to_ascii_lowercase();
-            counts
-                .entry((anchor_norm, target_norm))
+            counts_by_anchor
+                .entry(anchor_norm)
+                .or_default()
+                .entry(target_norm)
                 .and_modify(|(_, count)| *count += 1)
-                .or_insert((lower_display, 1));
+                .or_insert_with(|| (target_core.to_ascii_lowercase(), 1));
         }
     }
 
-    let mut by_anchor: HashMap<String, Vec<RepeatedPhraseTarget>> = HashMap::new();
-    for ((anchor, target_norm), (display, count)) in counts {
-        if count < MIN_REPEATED_PHRASE_COUNT {
-            continue;
+    let mut by_anchor: HashMap<String, AnchorPhrases> = HashMap::new();
+    for (anchor, target_counts) in counts_by_anchor {
+        let mut group = AnchorPhrases::default();
+        for (target_norm, (display, count)) in target_counts {
+            if count >= MIN_REPEATED_PHRASE_COUNT {
+                let phonetic = phonetic_code(&target_norm);
+                if phonetic.len() >= 3 {
+                    group.targets.push(RepeatedPhraseTarget {
+                        display,
+                        phonetic,
+                    });
+                }
+            }
+            group.high_conf_norms.insert(target_norm);
         }
-        let phonetic = phonetic_code(&target_norm);
-        if phonetic.len() >= 3 {
-            by_anchor
-                .entry(anchor)
-                .or_default()
-                .push(RepeatedPhraseTarget {
-                    display,
-                    norm: target_norm,
-                    phonetic,
-                });
+        if !group.targets.is_empty() {
+            by_anchor.insert(anchor, group);
         }
     }
-    RepeatedPhraseIndex {
-        by_anchor,
-        high_conf_pairs,
-    }
+    RepeatedPhraseIndex { by_anchor }
 }
 
 fn content_phrase_norm(text: &str) -> String {
-    let (core, _) = split_core_and_edges(text);
+    let (_, core, _) = split_word_affixes(text);
     normalized_letters(core)
 }
 
@@ -1158,7 +1148,7 @@ fn matches_compressed_phonetic(cand: &str, target: &str) -> bool {
     if cand_bytes.is_empty()
         || target_bytes.len() < 3
         || cand_bytes[0] != target_bytes[0]
-        || cand_bytes[cand_bytes.len() - 1] != target_bytes[target_bytes.len() - 1]
+        || cand_bytes.last() != target_bytes.last()
     {
         return false;
     }
@@ -1199,8 +1189,8 @@ fn replace_span(segment: &mut Segment, replacement: SpanReplacement<'_>) {
     debug_assert!(start < end && end <= segment.words.len() && !replacement_words.is_empty());
     let first = &segment.words[start];
     let last = &segment.words[end - 1];
-    let (_, (leading_punct, _)) = split_core_and_edges(&first.text);
-    let (last_core, (_, trailing_punct)) = split_core_and_edges(&last.text);
+    let (leading_punct, _, _) = split_word_affixes(&first.text);
+    let (_, last_core, trailing_punct) = split_word_affixes(&last.text);
     let add_possessive = has_possessive_suffix(last_core)
         || possessive == Possessive::RestoreApostropheS;
 
@@ -1463,21 +1453,6 @@ fn normalized_similarity(a: &str, b: &str) -> f32 {
         return 1.0;
     }
     1.0 - (levenshtein(a, b) as f32 / max_len as f32)
-}
-
-fn split_core_and_edges(text: &str) -> (&str, (&str, &str)) {
-    let start = text
-        .find(|ch: char| ch.is_alphanumeric())
-        .unwrap_or(text.len());
-    let end = text
-        .rfind(|ch: char| ch.is_alphanumeric())
-        .map_or(start, |idx| {
-            idx + text[idx..].chars().next().map_or(0, char::len_utf8)
-        });
-    if start >= end {
-        return ("", (text, ""));
-    }
-    (&text[start..end], (&text[..start], &text[end..]))
 }
 
 fn has_possessive_suffix(word: &str) -> bool {

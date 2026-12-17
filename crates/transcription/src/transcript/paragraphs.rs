@@ -293,18 +293,18 @@ fn boundary_score(
         let prev_lower = normalized_token(&prev.text);
         let cur_lower = normalized_token(&cur.text);
 
-        if is_turn_end_marker(prev_lower.as_str()) {
+        if is_turn_end_marker(&prev_lower) {
             score += 110;
         }
-        if is_clause_starter(cur_lower.as_str()) {
+        if is_clause_starter(&cur_lower) {
             score += 120;
         } else if cur_lower == "and"
             && let Some(next) = words.get(index + 1)
-            && is_and_clause_starter(normalized_token(&next.text).as_str())
+            && is_and_clause_starter(&normalized_token(&next.text))
         {
             score += 150;
         }
-        if is_non_breaking_prev(prev_lower.as_str()) {
+        if is_non_breaking_prev(&prev_lower) {
             score -= 220;
         }
     }
@@ -365,9 +365,13 @@ fn starts_sentence_capital(prev: &str, cur: &str) -> bool {
         && !cur.starts_with("I’")
 }
 
-fn normalized_token(text: &str) -> String {
-    text.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\'')
-        .to_ascii_lowercase()
+fn normalized_token(text: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = text.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\'');
+    if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }
 
 fn is_turn_end_marker(token: &str) -> bool {

@@ -14,10 +14,8 @@ mod refine;
 pub use hints::{MediaMetadata, TranscriptionHints};
 pub use ngram::NgramScorer;
 pub use paragraphs::{SegmentSplitMap, needs_joining_space};
-pub use reference::{
-    UserContextMode, UserContextReport, apply_user_context, apply_user_context_with_ngram,
-};
-pub use refine::{RefineChange, RefineReport, refine, refine_with_ngram};
+pub use reference::{UserContextMode, UserContextReport, apply_user_context_with_ngram};
+pub use refine::{RefineChange, RefineReport, refine_with_ngram};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Transcript {
@@ -158,7 +156,7 @@ pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
             if is_hyphen_joiner(&text[sep_start..sep_end])
                 && text[start..end]
                     .chars()
-                    .last()
+                    .next_back()
                     .is_some_and(|ch| ch.is_ascii_alphanumeric())
                 && text[next_start..next_end]
                     .chars()
@@ -278,6 +276,20 @@ pub fn joined_equals(target: &str, left: &str, right: &str) -> bool {
         && target.len() == left.len() + right.len()
         && target.starts_with(left)
         && target.ends_with(right)
+}
+
+pub(crate) fn split_word_affixes(text: &str) -> (&str, &str, &str) {
+    let start = text
+        .find(|ch: char| ch.is_alphanumeric())
+        .unwrap_or(text.len());
+    let rest = &text[start..];
+    let end_rel = rest
+        .rfind(|ch: char| ch.is_alphanumeric())
+        .map_or(0, |idx| {
+            idx + rest[idx..].chars().next().map_or(0, char::len_utf8)
+        });
+    let end = start + end_rel;
+    (&text[..start], &text[start..end], &text[end..])
 }
 
 pub(crate) fn strip_possessive(word: &str) -> &str {

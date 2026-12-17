@@ -149,10 +149,6 @@ struct PlaybackEngine<B: OutputBackend> {
 }
 
 impl<B: OutputBackend> PlaybackEngine<B> {
-    fn new(backend: B, path: &Path) -> Result<Self> {
-        Self::new_at(backend, path, Instant::now())
-    }
-
     fn new_at(backend: B, path: &Path, now: Instant) -> Result<Self> {
         let device = backend
             .default_output_device()
@@ -296,10 +292,6 @@ impl<B: OutputBackend> PlaybackEngine<B> {
         self.output.health.is_failed()
     }
 
-    fn sync_output(&mut self, path: &Path) -> OutputSync {
-        self.sync_output_at(path, Instant::now())
-    }
-
     fn sync_output_at(&mut self, path: &Path, now: Instant) -> OutputSync {
         if self.stream_failed() {
             if self.sink.empty() || (self.sink.is_paused() && self.recovery.is_none()) {
@@ -407,7 +399,7 @@ pub struct Player {
 impl Player {
     pub fn new(path: &Path) -> Result<Self> {
         Ok(Self {
-            engine: PlaybackEngine::new(SystemOutput, path)?,
+            engine: PlaybackEngine::new_at(SystemOutput, path, Instant::now())?,
         })
     }
 
@@ -440,7 +432,7 @@ impl Player {
     }
 
     pub fn sync_output(&mut self, path: &Path) -> OutputSync {
-        self.engine.sync_output(path)
+        self.engine.sync_output_at(path, Instant::now())
     }
 
     pub fn stream_failed(&self) -> bool {

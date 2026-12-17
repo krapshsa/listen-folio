@@ -6,33 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 struct CaseMeta {
     #[serde(default)]
-    title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    media_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    duration: Option<Duration>,
-    #[serde(default, skip_serializing_if = "TranscriptionHints::is_empty")]
     hints: TranscriptionHints,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     user_context: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<String>,
     #[serde(default)]
     needs_paragraphs: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -494,6 +477,7 @@ fn replay_offline_corpus() {
 mod unit_tests {
     use super::*;
     use listenfolio_transcription::transcript::{Segment, Word};
+    use std::time::Duration;
 
     fn synthetic_transcript(words: &[&str]) -> Transcript {
         let words: Vec<Word> = words
@@ -525,13 +509,12 @@ mod unit_tests {
             "Welcome", "to", "Whole", "Life", "English", "with", "Iris.",
         ]);
         let meta = CaseMeta {
-            title: "Synthetic VTuber clip".to_owned(),
             hints: TranscriptionHints {
                 terms: vec!["hololive".to_owned(), "IRyS".to_owned()],
                 phrases: Vec::new(),
             },
+            user_context: None,
             needs_paragraphs: false,
-            ..CaseMeta::default()
         };
 
         let (corrected, report) = replay_pipeline(&raw, &meta, None);

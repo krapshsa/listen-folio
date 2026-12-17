@@ -3,7 +3,6 @@ use super::{
     levenshtein_slice, needs_joining_space, normalize_word, refine_with_ngram, split_word_pieces,
 };
 use std::{
-    borrow::Cow,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     time::Duration,
@@ -27,7 +26,7 @@ pub enum UserContextMode {
     ReferenceTranscript,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserContextReport {
     pub mode: Option<UserContextMode>,
     pub matched_asr_words: usize,
@@ -45,18 +44,8 @@ impl UserContextReport {
     }
 }
 
-/// Applies arbitrary user-supplied pre-transcription text (notes, show notes,
-/// partial excerpts, or a full transcript mixed with extra info) to a recognized
-/// transcript without asking the user to declare which kind of text it is.
-///
-/// - When the text contains substantial monotonic verbatim overlap with the spoken
-///   audio, aligned spoken regions adopt the user's exact spelling, casing,
-///   punctuation, and paragraph breaks while inheriting the speech model's 10 ms
-///   word timestamps. Leading/trailing/inserted non-spoken notes are ignored, and
-///   spoken audio omitted from the pasted text is preserved from ASR.
-/// - Otherwise, the transcript keeps the speech model's words and paragraphs and
-///   runs `refine()` using all terms extracted from the user text plus metadata/OCR.
-pub fn apply_user_context(
+#[cfg(test)]
+fn apply_user_context(
     transcript: &mut Transcript,
     raw_context: &str,
     hints: &TranscriptionHints,
@@ -216,58 +205,54 @@ fn flatten_asr_words(transcript: &Transcript) -> Vec<AsrToken> {
 
 fn tokenize_reference_text(raw: &str) -> Vec<RefToken> {
     let bounded = truncate_utf8_bytes(raw, MAX_USER_CONTEXT_BYTES);
-    let cleaned: Cow<'_, str> = if bounded.contains('\r') {
-        Cow::Owned(bounded.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(bounded)
-    };
     let mut tokens: Vec<RefToken> = Vec::new();
     let mut pending_paragraph_break = false;
 
-    for raw_line in cleaned.split('\n') {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !tokens.is_empty() {
-                pending_paragraph_break = true;
-            }
-            continue;
-        }
-        let line = strip_non_spoken_line_prefixes(trimmed);
-        if line.is_empty() {
-            continue;
-        }
-        let filtered = strip_inline_urls_and_timestamps(&line);
-        if filtered.is_empty() {
-            continue;
-        }
-
-        let pieces = split_word_pieces(&filtered);
-        if pieces.is_empty() {
-            continue;
-        }
-        let mut first_in_line = true;
-        for piece in pieces {
-            let norm = normalize_word(&piece.text);
-            if norm.is_empty() {
+    for lf_line in bounded.split('\n') {
+        let lf_line = lf_line.strip_suffix('\r').unwrap_or(lf_line);
+        for raw_line in lf_line.split('\r') {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                if !tokens.is_empty() {
+                    pending_paragraph_break = true;
+                }
                 continue;
             }
-            let space_before = if tokens.is_empty() {
-                false
-            } else if first_in_line {
-                needs_joining_space(&tokens.last().unwrap().text, &piece.text)
-            } else {
-                piece.space_before
-            };
-            let weight = norm.chars().count().max(1) as u64;
-            tokens.push(RefToken {
-                text: piece.text,
-                norm,
-                space_before,
-                paragraph_break_before: first_in_line && pending_paragraph_break,
-                weight,
-            });
-            first_in_line = false;
-            pending_paragraph_break = false;
+            let line = strip_non_spoken_line_prefixes(trimmed);
+            if line.is_empty() {
+                continue;
+            }
+            let filtered = strip_inline_urls_and_timestamps(&line);
+            if filtered.is_empty() {
+                continue;
+            }
+
+            let pieces = split_word_pieces(&filtered);
+            if pieces.is_empty() {
+                continue;
+            }
+            let mut first_in_line = true;
+            for piece in pieces {
+                let norm = normalize_word(&piece.text);
+                if norm.is_empty() {
+                    continue;
+                }
+                let space_before = match tokens.last() {
+                    None => false,
+                    Some(prev) if first_in_line => needs_joining_space(&prev.text, &piece.text),
+                    Some(_) => piece.space_before,
+                };
+                let weight = norm.chars().count().max(1) as u64;
+                tokens.push(RefToken {
+                    text: piece.text,
+                    norm,
+                    space_before,
+                    paragraph_break_before: first_in_line && pending_paragraph_break,
+                    weight,
+                });
+                first_in_line = false;
+                pending_paragraph_break = false;
+            }
         }
     }
 
@@ -418,7 +403,6 @@ fn find_monotonic_anchors(asr: &[AsrToken], reference: &[RefToken]) -> Vec<Ancho
         return Vec::new();
     }
 
-    // Sort by (asr_start ASC, ref_start DESC) so equal asr_start anchors don't chain onto each other.
     candidates.sort_by(|a, b| {
         a.asr_start
             .cmp(&b.asr_start)
@@ -583,8 +567,6 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
     chain.reverse();
     chain
 }
-
-type MatchedSpans = Vec<Option<(u64, u64)>>;
 
 fn bit_update(bit: &mut [(i64, Option<usize>)], mut pos: usize, value: (i64, Option<usize>)) {
     while pos < bit.len() {
@@ -794,26 +776,27 @@ fn build_alignment_plan(
     }
 
     // Trailing edge after last anchor.
-    let last = *anchors.last().unwrap();
-    let tail_asr_start = last.asr_start + last.len;
-    let tail_ref_start = last.ref_start + last.len;
-    if tail_asr_start < asr.len() {
-        let asr_slice = &asr[tail_asr_start..];
-        let ref_window_end = tail_ref_start
-            .saturating_add(asr_slice.len().saturating_add(MAX_EDGE_REF_EXTRA))
-            .min(reference.len());
-        let ref_slice = &reference[tail_ref_start..ref_window_end];
-        if let Some((words, matched)) = align_edge_gap(
-            asr_slice,
-            ref_slice,
-            EdgeSide::Trailing,
-            builder.prev_end_ms,
-            duration_ms,
-            duration_ms,
-        ) {
-            builder.push_aligned(words, matched);
-        } else {
-            builder.push_fallback(asr_slice);
+    if let Some(&last) = anchors.last() {
+        let tail_asr_start = last.asr_start + last.len;
+        let tail_ref_start = last.ref_start + last.len;
+        if tail_asr_start < asr.len() {
+            let asr_slice = &asr[tail_asr_start..];
+            let ref_window_end = tail_ref_start
+                .saturating_add(asr_slice.len().saturating_add(MAX_EDGE_REF_EXTRA))
+                .min(reference.len());
+            let ref_slice = &reference[tail_ref_start..ref_window_end];
+            if let Some((words, matched)) = align_edge_gap(
+                asr_slice,
+                ref_slice,
+                EdgeSide::Trailing,
+                builder.prev_end_ms,
+                duration_ms,
+                duration_ms,
+            ) {
+                builder.push_aligned(words, matched);
+            } else {
+                builder.push_fallback(asr_slice);
+            }
         }
     }
 
@@ -945,6 +928,8 @@ fn build_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> (Vec<i32>, Vec<Step
     fill_dp_body(asr, reference, &mut scores, &mut trace);
     (scores, trace)
 }
+
+type MatchedSpans = Vec<Option<(u64, u64)>>;
 
 struct GapAlignment {
     spans: MatchedSpans,
@@ -1164,10 +1149,12 @@ fn materialize_aligned_transcript(
                     if break_before && !current.is_empty() {
                         push_aligned_paragraph(&mut segments, std::mem::take(&mut current), duration);
                     }
-                    if current.is_empty() {
+                    if let Some(prev) = current.last() {
+                        if !word.space_before {
+                            word.space_before = needs_joining_space(&prev.text, &word.text);
+                        }
+                    } else {
                         word.space_before = false;
-                    } else if !word.space_before {
-                        word.space_before = needs_joining_space(&current.last().unwrap().text, &word.text);
                     }
                     current.push(word);
                 }
@@ -1176,11 +1163,11 @@ fn materialize_aligned_transcript(
                 }
             }
             OutputBlock::AsrFallback(words) => {
-                if words.is_empty() {
+                let (Some(first), Some(last)) = (words.first(), words.last()) else {
                     continue;
-                }
-                let start = words.first().unwrap().start;
-                let end = words.last().unwrap().end;
+                };
+                let start = first.start;
+                let end = last.end;
                 let mut sub = Transcript {
                     duration,
                     segments: vec![Segment { start, end, words }],
@@ -1208,11 +1195,11 @@ fn materialize_aligned_transcript(
 }
 
 fn push_aligned_paragraph(segments: &mut Vec<Segment>, words: Vec<Word>, duration: Duration) {
-    if words.is_empty() {
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
         return;
-    }
-    let start = words.first().unwrap().start;
-    let end = words.last().unwrap().end;
+    };
+    let start = first.start;
+    let end = last.end;
     let seg = Segment { start, end, words };
     // Keep short/medium user paragraphs intact; only auto-split giant unparagraphed walls (> 120 words).
     if seg.words.len() > 120 {

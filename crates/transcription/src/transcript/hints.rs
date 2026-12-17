@@ -108,7 +108,10 @@ impl TranscriptionHints {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let bounded: String = trimmed.chars().take(MAX_USER_CONTEXT_CHARS).collect();
+        let bounded = match trimmed.char_indices().nth(MAX_USER_CONTEXT_CHARS) {
+            Some((end, _)) => &trimmed[..end],
+            None => trimmed,
+        };
         let mut scratch = HintCollector::with_max_terms(MAX_USER_CONTEXT_SCAN_TERMS);
 
         for raw_line in bounded.lines() {
@@ -159,8 +162,9 @@ impl TranscriptionHints {
                 break;
             }
             let key = term.to_ascii_lowercase();
-            if seen.insert(key.clone()) {
-                if !existing_keys.contains(&key) {
+            let is_new = !existing_keys.contains(&key);
+            if seen.insert(key) {
+                if is_new {
                     added.push(term.clone());
                 }
                 combined_terms.push(term);
@@ -203,7 +207,7 @@ struct HintCollector {
     term_counts: HashMap<String, usize>,
     max_terms: usize,
     phrases: Vec<String>,
-    phrase_index: HashMap<String, usize>,
+    phrase_seen: std::collections::HashSet<String>,
 }
 
 impl Default for HintCollector {
@@ -220,7 +224,7 @@ impl HintCollector {
             term_counts: HashMap::new(),
             max_terms,
             phrases: Vec::new(),
-            phrase_index: HashMap::new(),
+            phrase_seen: std::collections::HashSet::new(),
         }
     }
 
@@ -235,9 +239,7 @@ impl HintCollector {
             }
         }
         for phrase in hints.phrases {
-            let key = phrase.to_ascii_lowercase();
-            if !collector.phrase_index.contains_key(&key) {
-                collector.phrase_index.insert(key, collector.phrases.len());
+            if collector.phrase_seen.insert(phrase.to_ascii_lowercase()) {
                 collector.phrases.push(phrase);
             }
         }
@@ -334,10 +336,9 @@ impl HintCollector {
             return;
         }
         let key = cleaned.to_ascii_lowercase();
-        if self.phrase_index.contains_key(&key) || self.phrases.len() >= MAX_HINTS_PHRASES {
+        if self.phrases.len() >= MAX_HINTS_PHRASES || !self.phrase_seen.insert(key) {
             return;
         }
-        self.phrase_index.insert(key, self.phrases.len());
         self.phrases.push(cleaned);
     }
 
@@ -656,8 +657,7 @@ fn clean_description_lead(description: &str) -> String {
             out.push_str(cleaned);
             out_chars += cleaned_chars;
         } else {
-            let prefix: String = cleaned.chars().take(remaining).collect();
-            out.push_str(&prefix);
+            out.extend(cleaned.chars().take(remaining));
             break;
         }
     }
