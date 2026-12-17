@@ -98,11 +98,17 @@ struct EntityCandidate {
 }
 
 impl EntityCandidate {
-    fn new(display: String, source: CandidateSource) -> Option<Self> {
-        let words: Vec<String> = display.split_whitespace().map(str::to_owned).collect();
+    fn new(raw_display: String, source: CandidateSource) -> Option<Self> {
+        let words: Vec<String> = raw_display
+            .split_whitespace()
+            .map(|token| split_word_affixes(token).1)
+            .filter(|core| !core.is_empty())
+            .map(str::to_owned)
+            .collect();
         if words.is_empty() || words.len() > 4 {
             return None;
         }
+        let display = words.join(" ");
         let norm_words: Vec<String> = words.iter().map(|word| normalized_letters(word)).collect();
         if norm_words.iter().any(String::is_empty) {
             return None;
@@ -274,12 +280,35 @@ impl CandidatePool {
         seen: &mut HashSet<String>,
     ) {
         if let Some(candidate) = EntityCandidate::new(term, source) {
+            if !source.is_metadata()
+                && self
+                    .entities
+                    .iter()
+                    .any(|existing| collides_with_metadata_entity(&candidate, existing))
+            {
+                return;
+            }
             let key = candidate.display.to_ascii_lowercase();
             if seen.insert(key) {
                 self.entities.push(candidate);
             }
         }
     }
+}
+
+fn collides_with_metadata_entity(cand: &EntityCandidate, meta: &EntityCandidate) -> bool {
+    if !meta.source.is_metadata() || cand.words.len() != 1 || meta.words.len() != 1 {
+        return false;
+    }
+    if cand.joined_norm == meta.joined_norm {
+        return true;
+    }
+    if cand.joined_phonetic.len() < 3 || meta.joined_phonetic.len() < 3 {
+        return false;
+    }
+    let dist = levenshtein(&cand.joined_phonetic, &meta.joined_phonetic);
+    let sim = normalized_similarity(&cand.joined_norm, &meta.joined_norm);
+    (dist == 0 && sim >= 0.55) || (dist == 1 && meta.joined_phonetic.len() >= 4 && sim >= 0.68)
 }
 
 fn extract_self_consistent_entities(transcript: &Transcript) -> Vec<String> {
@@ -463,7 +492,7 @@ fn matches_multi_word_entity(
         if !is_last && has_possessive_suffix(core) {
             return None;
         }
-        let had_apostrophe_s = core.ends_with("'s") || core.ends_with("’s");
+        let had_apostrophe_s = has_possessive_suffix(core);
         let base_core = if is_last {
             strip_possessive(core)
         } else {
@@ -559,16 +588,27 @@ fn refine_single_and_split_entities(
             if span_len == 2 && ends_sentence(&span[0].text) {
                 return None;
             }
-            let entity = pool.entities.iter().find(|entity| {
-                entity.words.len() == 1
-                    && (entity.joined_norm.len() >= 5
-                        || (span_len == 1
-                            && entity.source.is_metadata()
-                            && entity.is_distinctive_case
-                            && entity.joined_norm.len() == 4))
-                    && matches_single_or_split_entity(span, entity)
-            })?;
-            Some((span_len, entity))
+            let single_norm = (span_len == 1).then(|| {
+                let (_, core, _) = split_word_affixes(&span[0].text);
+                normalized_letters(strip_possessive(core))
+            });
+            for entity in &pool.entities {
+                if entity.words.len() != 1 {
+                    continue;
+                }
+                if single_norm.as_deref() == Some(entity.joined_norm.as_str()) {
+                    return None;
+                }
+                let eligible_len = entity.joined_norm.len() >= 5
+                    || (span_len == 1
+                        && entity.source.is_metadata()
+                        && entity.is_distinctive_case
+                        && entity.joined_norm.len() == 4);
+                if eligible_len && matches_single_or_split_entity(span, entity) {
+                    return Some((span_len, entity));
+                }
+            }
+            None
         });
 
         if let Some((span_len, entity)) = matched {
@@ -800,8 +840,9 @@ fn refine_exact_casing(
         }
         let is_all_caps_dict_word = entity.words.len() == 1
             && entity.is_all_caps
-            && entity.joined_norm.len() >= 4
-            && ngram.is_some_and(|scorer| scorer.contains_word(&entity.joined_norm));
+            && (is_common_english_word(&entity.joined_norm)
+                || (entity.joined_norm.len() >= 4
+                    && ngram.is_some_and(|scorer| scorer.contains_word(&entity.joined_norm))));
         let len = entity.words.len();
         if len > segment.words.len() {
             continue;
@@ -2267,5 +2308,42 @@ ngram 1=4
 
         drop(scorer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_entity_beats_self_consistent_misrecognition_and_refine_is_idempotent() {
+        let hints = TranscriptionHints {
+            terms: vec!["Anthropic".into(), "【NEW".into()],
+            phrases: Vec::new(),
+        };
+        let mut transcript = Transcript {
+            duration: Duration::from_secs(12),
+            segments: vec![segment_from(vec![
+                make_word("【NEW", 0, 300, Some(0.95)),
+                make_word("new", 300, 550, Some(0.95)),
+                make_word("Anthropic", 600, 1000, Some(0.55)),
+                make_word("Anthropic's", 1050, 1500, Some(0.60)),
+                make_word("Entropic", 1550, 1950, Some(0.95)),
+                make_word("Entropic", 2000, 2400, Some(0.95)),
+                make_word("Entropic", 2450, 2850, Some(0.65)),
+            ])],
+        };
+
+        let first = refine_with_ngram(&mut transcript, &hints, None);
+        assert_eq!(
+            join_words(&transcript.segments[0].words),
+            "【NEW new Anthropic Anthropic's Anthropic Anthropic Anthropic"
+        );
+        assert!(
+            !first
+                .changes
+                .iter()
+                .any(|c| c.replacement.contains("Entropic") || c.replacement.contains("【【")),
+            "unexpected changes: {:?}",
+            first.changes
+        );
+
+        let second = refine_with_ngram(&mut transcript, &hints, None);
+        assert!(second.changes.is_empty(), "refine was not idempotent: {:?}", second.changes);
     }
 }

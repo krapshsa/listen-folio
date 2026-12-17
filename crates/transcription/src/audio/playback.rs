@@ -204,8 +204,11 @@ impl<B: OutputBackend> PlaybackEngine<B> {
             .open_device(&device, Arc::clone(&health))
             .context("Failed to open audio output device")?;
         let (new_sink, new_stretch) =
-            build_stretched_sink(&new_stream, path, start, self.speed, play)?;
+            build_stretched_sink(&new_stream, path, start, self.speed, false)?;
         self.sink.pause();
+        if play {
+            new_sink.play();
+        }
         self.output = ActiveStream {
             stream: new_stream,
             device: device_id,
@@ -271,7 +274,8 @@ impl<B: OutputBackend> PlaybackEngine<B> {
         }
     }
 
-    fn pause(&self) {
+    fn pause(&mut self) {
+        self.recovery = None;
         self.sink.pause();
     }
 
@@ -415,7 +419,7 @@ impl Player {
         self.engine.toggle(path)
     }
 
-    pub fn pause(&self) {
+    pub fn pause(&mut self) {
         self.engine.pause();
     }
 
@@ -933,5 +937,34 @@ mod tests {
         ));
         assert_device_silent(&backend, 1);
         assert!(has_audible_signal(&drain_until_audible(&backend, 2)));
+    }
+
+    #[test]
+    fn pause_clears_pending_recovery_so_sync_does_not_auto_resume() {
+        let path = test_mp3_path();
+        let backend = MockBackend::with_default(1);
+        let t0 = Instant::now();
+        let mut engine = PlaybackEngine::new_at(backend.clone(), &path, t0).unwrap();
+
+        engine.toggle(&path).unwrap();
+        assert!(engine.playing());
+
+        backend.set_default(None);
+        backend.invalidate_device(1, "unplugged");
+        assert!(matches!(
+            engine.sync_output_at(&path, t0 + DEVICE_CHECK_INTERVAL),
+            OutputSync::Recovering
+        ));
+        assert!(engine.playing());
+
+        engine.pause();
+        assert!(!engine.playing());
+
+        backend.set_default(Some(2));
+        assert!(matches!(
+            engine.sync_output_at(&path, t0 + DEVICE_CHECK_INTERVAL + RECOVERY_RETRY_INTERVAL),
+            OutputSync::Unchanged
+        ));
+        assert!(!engine.playing());
     }
 }

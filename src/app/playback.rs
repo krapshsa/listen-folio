@@ -239,7 +239,7 @@ impl Workspace {
             self.refresh_playhead();
             if self.player.as_ref().is_some_and(Player::stream_failed) {
                 self.player = None;
-            } else if let Some(player) = &self.player {
+            } else if let Some(player) = &mut self.player {
                 player.pause();
             }
         }

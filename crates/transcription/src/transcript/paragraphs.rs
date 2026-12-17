@@ -15,12 +15,18 @@ const MIN_SPLIT_UNITS: usize = 160;
 const MIN_CHUNK_UNITS: usize = 140;
 const MIN_SENTENCE_CHUNK_UNITS: usize = 80;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RowSplit {
+    original_len: usize,
+    chunks: Vec<(usize, usize)>,
+}
+
 /// Maps word coordinates `(row, column)` from an input transcript to the
 /// corresponding coordinates after [`Transcript::split_long_paragraphs`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SegmentSplitMap {
     changed: bool,
-    row_chunks: Vec<Vec<(usize, usize)>>,
+    row_chunks: Vec<RowSplit>,
 }
 
 impl SegmentSplitMap {
@@ -31,11 +37,15 @@ impl SegmentSplitMap {
 
     /// Remaps a word `(row, column)` from the original transcript to its new position.
     pub fn remap(&self, row: usize, column: usize) -> Option<(usize, usize)> {
-        let chunks = self.row_chunks.get(row)?;
-        let idx = chunks
+        let split = self.row_chunks.get(row)?;
+        if column >= split.original_len {
+            return None;
+        }
+        let idx = split
+            .chunks
             .partition_point(|&(_, start_col)| start_col <= column)
             .checked_sub(1)?;
-        let (new_row, start_col) = chunks[idx];
+        let (new_row, start_col) = split.chunks[idx];
         Some((new_row, column - start_col))
     }
 }
@@ -95,9 +105,13 @@ impl Transcript {
         let mut changed = false;
 
         for segment in self.segments {
+            let original_len = segment.words.len();
             let Some(ranges) = split_segment_ranges(&segment.words) else {
                 let new_row = segments.len();
-                row_chunks.push(vec![(new_row, 0)]);
+                row_chunks.push(RowSplit {
+                    original_len,
+                    chunks: vec![(new_row, 0)],
+                });
                 segments.push(segment);
                 continue;
             };
@@ -122,7 +136,10 @@ impl Transcript {
                 }
                 consumed += len;
             }
-            row_chunks.push(chunks);
+            row_chunks.push(RowSplit {
+                original_len,
+                chunks,
+            });
         }
 
         (
@@ -675,7 +692,7 @@ mod tests {
 
         let (resplit, second_map) = split.split_long_paragraphs();
         assert!(!second_map.changed());
-        assert_eq!(resplit.segments.len(), map.row_chunks[0].len());
+        assert_eq!(resplit.segments.len(), map.row_chunks[0].chunks.len());
     }
 
     #[test]
@@ -785,5 +802,8 @@ mod tests {
         let (split, map) = transcript.split_long_paragraphs();
         assert!(map.changed());
         assert!(split.segments.len() >= 2);
+        assert!(map.remap(0, 159).is_some());
+        assert_eq!(map.remap(0, 160), None);
+        assert_eq!(map.remap(1, 0), None);
     }
 }

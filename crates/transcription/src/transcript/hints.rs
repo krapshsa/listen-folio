@@ -862,10 +862,27 @@ fn normalize_filename(filename: &str) -> String {
 fn clean_entity_edges(text: &str) -> String {
     text.trim()
         .trim_matches(|ch: char| {
-            matches!(
-                ch,
-                '"' | '\'' | '‘' | '’' | '“' | '”' | ',' | '.' | ';' | ':' | '!' | '?' | '(' | ')'
-            )
+            is_clause_separator(ch)
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '‘'
+                        | '’'
+                        | '“'
+                        | '”'
+                        | ','
+                        | '.'
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                )
         })
         .split_whitespace()
         .collect::<Vec<_>>()
