@@ -3,13 +3,14 @@ use super::{
     ngram::{self, NgramScorer},
     strip_possessive,
 };
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
 
 /// Single automatic text correction applied to a transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RefineChange {
     pub original: String,
     pub replacement: String,
@@ -17,7 +18,7 @@ pub struct RefineChange {
 }
 
 /// Summary of automatic post-ASR corrections applied to a transcript.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RefineReport {
     pub changes: Vec<RefineChange>,
 }

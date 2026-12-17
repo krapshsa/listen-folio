@@ -36,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtitles::{ExportFormat, SavedExport};
-use transcription::{EtaEstimator, FuzzyEta, TranscriptionRequest};
+use transcription::{CorpusDumpMeta, EtaEstimator, FuzzyEta, TranscriptionRequest};
 
 mod anki;
 mod app_update;
@@ -1267,6 +1267,14 @@ impl Workspace {
         } else {
             format!("Preparing {} transcription with CPU.", model_kind.label())
         });
+        let source_name = source.name(Locale::English);
+        let corpus_meta = CorpusDumpMeta {
+            title: source_name.clone(),
+            source_name: Some(source_name),
+            source_url: source.source_link().map(|link| link.url),
+            media_type: Some(source.label(Locale::English).to_owned()),
+            model: Some(model_kind.id().to_owned()),
+        };
         let request = TranscriptionRequest {
             audio: Arc::clone(audio),
             model_path: model.clone(),
@@ -1276,6 +1284,7 @@ impl Workspace {
             cpu_threads: self.hardware.cpu_threads,
             video_ocr: self.video_ocr_enabled,
             user_context: self.pending_user_context.clone(),
+            corpus_meta,
             control,
         };
         let sender = self.sender.clone();
@@ -1361,6 +1370,13 @@ impl Workspace {
         } else {
             format!("Preparing {} re-transcription with CPU.", model_kind.label())
         });
+        let corpus_meta = CorpusDumpMeta {
+            title: preview.entry.title().to_owned(),
+            source_name: Some(preview.entry.source_name().to_owned()),
+            source_url: preview.entry.source_link().map(|link| link.url),
+            media_type: Some(preview.entry.media_type(Locale::English).to_owned()),
+            model: Some(model_kind.id().to_owned()),
+        };
         let request = TranscriptionRequest {
             audio,
             model_path: model.clone(),
@@ -1370,6 +1386,7 @@ impl Workspace {
             cpu_threads: self.hardware.cpu_threads,
             video_ocr: self.video_ocr_enabled,
             user_context: user_context.clone(),
+            corpus_meta,
             control: Arc::clone(&control),
         };
         self.transcribing = Some(Transcription {

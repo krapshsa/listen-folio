@@ -1,15 +1,21 @@
 use super::{CompletedTranscription, Message};
 use crate::{
+    app_dirs,
     crispasr::{self, EngineFlavor, TranscribeOptions},
     import, ocr,
 };
+use anyhow::Context as _;
 use async_channel::Sender;
 use listenfolio_transcription::{
     audio,
     transcript::{self, Transcript, TranscriptionControl},
 };
+use serde::Serialize;
 use std::{
-    path::PathBuf,
+    env,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -189,6 +195,14 @@ impl EtaEstimator {
     }
 }
 
+pub(super) struct CorpusDumpMeta {
+    pub title: String,
+    pub source_name: Option<String>,
+    pub source_url: Option<String>,
+    pub media_type: Option<String>,
+    pub model: Option<String>,
+}
+
 pub(super) struct TranscriptionRequest {
     pub audio: Arc<import::Audio>,
     pub model_path: PathBuf,
@@ -198,6 +212,7 @@ pub(super) struct TranscriptionRequest {
     pub cpu_threads: usize,
     pub video_ocr: bool,
     pub user_context: Option<String>,
+    pub corpus_meta: CorpusDumpMeta,
     pub control: Arc<TranscriptionControl>,
 }
 
@@ -230,7 +245,7 @@ impl TranscriptionRequest {
             }
         }
 
-        let (transcript, gpu) = self.recognize(sender, duration, &hints)?;
+        let (raw_transcript, gpu) = self.recognize(sender, duration, &hints)?;
         let transcript = match self
             .audio
             .subtitles
@@ -243,9 +258,36 @@ impl TranscriptionRequest {
                     "Aligned source subtitles to speech word timestamps ({} cues).",
                     cues.len()
                 );
-                import::subtitles::align_with_transcript(cues, &transcript)
+                import::subtitles::align_with_transcript(cues, &raw_transcript)
             }
-            None => self.post_process(transcript, &hints),
+            None => {
+                let dump_root = (!self.control.cancelled())
+                    .then(resolve_corpus_dump_root)
+                    .flatten();
+                let raw_snapshot = dump_root.as_ref().map(|_| raw_transcript.clone());
+                let (processed, report) = self.post_process(raw_transcript, &hints);
+                if let (Some(root), Some(raw)) = (dump_root, raw_snapshot)
+                    && !self.control.cancelled()
+                    && let Err(error) = dump_corpus_case(
+                        &root,
+                        CorpusDumpPayload {
+                            meta: &self.corpus_meta,
+                            duration: duration.or(Some(processed.duration)),
+                            hints: &hints,
+                            user_context: self.user_context.as_deref(),
+                            raw: &raw,
+                            corrected: &processed,
+                            report: &report,
+                        },
+                    )
+                {
+                    log::warn!(
+                        target: "Corpus",
+                        "Failed to dump offline corpus case: {error:#}"
+                    );
+                }
+                processed
+            }
         };
         Ok(CompletedTranscription { transcript, gpu })
     }
@@ -254,15 +296,21 @@ impl TranscriptionRequest {
         &self,
         mut transcript: Transcript,
         hints: &transcript::TranscriptionHints,
-    ) -> Transcript {
+    ) -> (Transcript, transcript::RefineReport) {
         if self.control.cancelled() {
-            return transcript.into_readable_paragraphs();
+            return (
+                transcript.into_readable_paragraphs(),
+                transcript::RefineReport::default(),
+            );
         }
         let ngram = transcript::is_likely_english(&transcript)
             .then(crate::model::ensure_english_ngram)
             .flatten();
         if self.control.cancelled() {
-            return transcript.into_readable_paragraphs();
+            return (
+                transcript.into_readable_paragraphs(),
+                transcript::RefineReport::default(),
+            );
         }
 
         if let Some(context) = self.user_context.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -298,17 +346,17 @@ impl TranscriptionRequest {
                 }
             }
             log_refine_changes(&report.refine_report);
-            return transcript;
+            return (transcript, report.refine_report);
         }
 
         let mut transcript = transcript.into_readable_paragraphs();
         if self.control.cancelled() {
-            return transcript;
+            return (transcript, transcript::RefineReport::default());
         }
 
         let report = transcript::refine_with_ngram(&mut transcript, hints, ngram.as_ref());
         log_refine_changes(&report);
-        transcript
+        (transcript, report)
     }
 
     fn enrich_hints_with_video_ocr(
@@ -413,10 +461,164 @@ fn log_refine_changes(report: &transcript::RefineReport) {
     }
 }
 
+#[derive(Serialize)]
+struct DumpedCaseMeta<'a> {
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<Duration>,
+    #[serde(skip_serializing_if = "transcript::TranscriptionHints::is_empty")]
+    hints: &'a transcript::TranscriptionHints,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    origin: &'static str,
+    needs_paragraphs: bool,
+}
+
+fn resolve_corpus_dump_root() -> Option<PathBuf> {
+    let raw = env::var_os("LISTENFOLIO_DUMP_CORPUS")?;
+    let fallback = env::var_os("LISTENFOLIO_CORPUS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::current_dir().ok().map(|dir| dir.join("testdata")));
+    parse_corpus_dump_root(&raw, fallback)
+}
+
+fn parse_corpus_dump_root(value: &OsStr, default_root: Option<PathBuf>) -> Option<PathBuf> {
+    let text = value.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        return default_root;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn slugify_case_name(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "case".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn allocate_unique_case_dir(cases_root: &Path, base_slug: &str) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(cases_root)
+        .with_context(|| format!("Failed to create \"{}\"", cases_root.display()))?;
+    let mut suffix = 1u32;
+    loop {
+        let name = if suffix == 1 {
+            base_slug.to_owned()
+        } else {
+            format!("{base_slug}-{suffix}")
+        };
+        let candidate = cases_root.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to create \"{}\"", candidate.display()));
+            }
+        }
+    }
+}
+
+struct CorpusDumpPayload<'a> {
+    meta: &'a CorpusDumpMeta,
+    duration: Option<Duration>,
+    hints: &'a transcript::TranscriptionHints,
+    user_context: Option<&'a str>,
+    raw: &'a Transcript,
+    corrected: &'a Transcript,
+    report: &'a transcript::RefineReport,
+}
+
+fn dump_corpus_case(
+    corpus_root: &Path,
+    payload: CorpusDumpPayload<'_>,
+) -> anyhow::Result<PathBuf> {
+    let slug = slugify_case_name(&payload.meta.title);
+    let case_dir = allocate_unique_case_dir(&corpus_root.join("cases"), &slug)?;
+    let case_meta = DumpedCaseMeta {
+        title: &payload.meta.title,
+        source_name: payload.meta.source_name.as_deref(),
+        source_url: payload.meta.source_url.as_deref(),
+        media_type: payload.meta.media_type.as_deref(),
+        duration: payload.duration,
+        hints: payload.hints,
+        user_context: payload.user_context.filter(|text| !text.trim().is_empty()),
+        model: payload.meta.model.as_deref(),
+        origin: "live_dump",
+        needs_paragraphs: true,
+    };
+
+    let meta_bytes = serde_json::to_vec_pretty(&case_meta)?;
+    let raw_bytes = serde_json::to_vec(payload.raw)?;
+    let corrected_bytes = serde_json::to_vec(payload.corrected)?;
+    let report_bytes = serde_json::to_vec_pretty(payload.report)?;
+
+    app_dirs::write_atomic(&case_dir.join("meta.json"), &meta_bytes)?;
+    app_dirs::write_atomic(&case_dir.join("raw_transcript.json"), &raw_bytes)?;
+    app_dirs::write_atomic(&case_dir.join("corrected.json"), &corrected_bytes)?;
+    app_dirs::write_atomic(&case_dir.join("refine_report.json"), &report_bytes)?;
+
+    log::info!(
+        target: "Corpus",
+        "Saved offline corpus case to \"{}\".",
+        case_dir.display()
+    );
+    Ok(case_dir)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{EtaEstimator, FuzzyEta};
-    use std::time::{Duration, Instant};
+    use super::{
+        CorpusDumpMeta, CorpusDumpPayload, EtaEstimator, FuzzyEta, dump_corpus_case,
+        parse_corpus_dump_root, slugify_case_name,
+    };
+    use listenfolio_transcription::transcript::{
+        RefineChange, RefineReport, Segment, Transcript, TranscriptionHints, Word,
+    };
+    use std::{
+        ffi::OsStr,
+        fs,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn fuzzy_eta_buckets_seconds_minutes_and_hours() {
@@ -503,5 +705,131 @@ mod tests {
             matches!(stalled, Some(FuzzyEta::Minutes(m)) if m >= 4),
             "expected stalled ETA to increase, got {stalled:?}"
         );
+    }
+
+    #[test]
+    fn corpus_dump_root_parses_flags_and_explicit_paths() {
+        let default_root = Some(PathBuf::from("testdata"));
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new(""), default_root.clone()),
+            None
+        );
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new("0"), default_root.clone()),
+            None
+        );
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new("false"), default_root.clone()),
+            None
+        );
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new("1"), default_root.clone()),
+            default_root
+        );
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new("TRUE"), default_root.clone()),
+            default_root
+        );
+        assert_eq!(
+            parse_corpus_dump_root(OsStr::new("D:\\offline\\corpus"), default_root),
+            Some(PathBuf::from("D:\\offline\\corpus"))
+        );
+    }
+
+    #[test]
+    fn slugify_case_name_normalizes_titles_and_handles_non_ascii() {
+        assert_eq!(
+            slugify_case_name("【NEW OUTFIT REVEAL】Dressing Up Real #FancyRyS 👗"),
+            "new-outfit-reveal-dressing-up-real-fancyrys"
+        );
+        assert_eq!(slugify_case_name("日本語だけ"), "case");
+    }
+
+    #[test]
+    fn dump_corpus_case_writes_all_files_and_avoids_collisions() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let meta = CorpusDumpMeta {
+            title: "Nvidia CEO: Jensen Huang".to_owned(),
+            source_name: Some("Nvidia CEO: Jensen Huang".to_owned()),
+            source_url: Some("https://example.com/watch?v=1".to_owned()),
+            media_type: Some("YouTube".to_owned()),
+            model: Some("transcribe-2".to_owned()),
+        };
+        let hints = TranscriptionHints {
+            terms: vec!["Jensen Huang".to_owned()],
+            phrases: Vec::new(),
+        };
+        let word = Word {
+            text: "Hello".to_owned(),
+            space_before: false,
+            start: Duration::ZERO,
+            end: Duration::from_millis(500),
+            confidence: Some(0.95),
+            alternative: None,
+        };
+        let transcript = Transcript {
+            duration: Duration::from_secs(1),
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(1),
+                words: vec![word],
+            }],
+        };
+        let report = RefineReport {
+            changes: vec![RefineChange {
+                original: "Iris".to_owned(),
+                replacement: "IRyS".to_owned(),
+                reason: "phonetic_entity",
+            }],
+        };
+
+        let first = dump_corpus_case(
+            temp.path(),
+            CorpusDumpPayload {
+                meta: &meta,
+                duration: Some(Duration::from_secs(1)),
+                hints: &hints,
+                user_context: None,
+                raw: &transcript,
+                corrected: &transcript,
+                report: &report,
+            },
+        )?;
+        let second = dump_corpus_case(
+            temp.path(),
+            CorpusDumpPayload {
+                meta: &meta,
+                duration: Some(Duration::from_secs(1)),
+                hints: &hints,
+                user_context: Some("reference notes"),
+                raw: &transcript,
+                corrected: &transcript,
+                report: &report,
+            },
+        )?;
+
+        assert_eq!(
+            first.file_name().and_then(OsStr::to_str),
+            Some("nvidia-ceo-jensen-huang")
+        );
+        assert_eq!(
+            second.file_name().and_then(OsStr::to_str),
+            Some("nvidia-ceo-jensen-huang-2")
+        );
+        for name in [
+            "meta.json",
+            "raw_transcript.json",
+            "corrected.json",
+            "refine_report.json",
+        ] {
+            assert!(first.join(name).is_file(), "missing {name}");
+            assert!(second.join(name).is_file(), "missing {name}");
+        }
+        let meta_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(second.join("meta.json"))?)?;
+        assert_eq!(meta_json["origin"], "live_dump");
+        assert_eq!(meta_json["needs_paragraphs"], true);
+        assert_eq!(meta_json["user_context"], "reference notes");
+        Ok(())
     }
 }

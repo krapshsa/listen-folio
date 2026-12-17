@@ -5,6 +5,7 @@
 - Check GPUI calls against the version in `Cargo.lock`, including the Windows behavior of window controls and file dialogs.
 - Follow the [ListenFolio desktop design rules](DESIGN.md) for toolbar controls, icons, theme colors, and interaction states.
 - Use [verify-listenfolio](.agents/skills/verify-listenfolio/SKILL.md) for end-to-end Windows desktop verification, and [verify-vocab-merge-protocol](.agents/skills/verify-vocab-merge-protocol/SKILL.md) when modifying vocabulary sync or word-merge logic.
+- When modifying transcript post-processing (`crates/transcription/src/transcript/`), follow [docs/OFFLINE_CORPUS.md](docs/OFFLINE_CORPUS.md) to replay the offline regression corpus under `testdata/` (or `LISTENFOLIO_CORPUS_DIR`) when present.
 - On a fresh Windows machine, run `powershell -ExecutionPolicy Bypass -File .\scripts\check-windows-prereqs.ps1` and follow [docs/BUILDING.md](docs/BUILDING.md) to install and verify missing build prerequisites before compiling.
 - After completing changes, run `cargo build --release --locked -p listenfolio` and verify the Windows release executable before handing off.
 
