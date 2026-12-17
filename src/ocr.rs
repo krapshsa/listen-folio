@@ -207,7 +207,7 @@ fn recognize_bgra_frame(engine: &OcrEngine, bgra: &[u8]) -> Result<Vec<String>> 
     let result = engine
         .RecognizeAsync(&bitmap)
         .context("Failed to start Windows OCR")?
-        .get()
+        .join()
         .context("Windows OCR recognition failed")?;
     let ocr_lines = result.Lines().context("Failed to read OCR text lines")?;
     let mut out = Vec::with_capacity(ocr_lines.Size().unwrap_or(0) as usize);

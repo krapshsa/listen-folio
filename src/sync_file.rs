@@ -34,7 +34,11 @@ impl AsyncSeek for SyncFile {
 mod tests {
     use super::SyncFile;
     use async_zip::{
-        Compression, ZipEntryBuilder, base::read::seek::ZipFileReader, base::write::ZipFileWriter,
+        Compression, ZipEntryBuilder,
+        base::{
+            read1::{ZipOptions, seek::ZipArchiveReader},
+            write::ZipFileWriter,
+        },
     };
     use futures_lite::io::{AsyncReadExt, BufReader};
     use std::io::Seek;
@@ -53,8 +57,10 @@ mod tests {
         archive.rewind()?;
 
         let extracted = futures_lite::future::block_on(async {
-            let mut zip = ZipFileReader::new(BufReader::new(SyncFile(archive))).await?;
-            let mut stream = zip.reader_without_entry(0).await?;
+            let mut zip =
+                ZipArchiveReader::open_with_options(BufReader::new(SyncFile(archive)), ZipOptions::untrusted())
+                    .await?;
+            let mut stream = zip.file(0).await?;
             let mut out = Vec::new();
             stream.read_to_end(&mut out).await?;
             anyhow::Ok(out)

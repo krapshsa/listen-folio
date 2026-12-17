@@ -5,7 +5,7 @@ use crate::{
     sync_file::SyncFile,
 };
 use anyhow::{Context, Result, ensure};
-use async_zip::base::read::seek::ZipFileReader;
+use async_zip::base::read1::{ZipOptions, seek::ZipArchiveReader};
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -232,8 +232,8 @@ impl WordNetBuilder {
 
 async fn index_wordnet_zip(archive: File) -> Result<IndexedPack> {
     let reader = AsyncBufReader::new(SyncFile(archive));
-    let mut zip = ZipFileReader::new(reader).await?;
-    let zip_entries = collect_wordnet_zip_entries(&zip);
+    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted()).await?;
+    let zip_entries = collect_wordnet_zip_entries(&zip)?;
     ensure!(
         !zip_entries.synsets.is_empty() && !zip_entries.entries.is_empty(),
         "WordNet JSON files not found in archive"
@@ -257,18 +257,18 @@ async fn index_wordnet_zip(archive: File) -> Result<IndexedPack> {
 }
 
 fn collect_wordnet_zip_entries(
-    zip: &ZipFileReader<AsyncBufReader<SyncFile>>,
-) -> WordNetZipEntries {
+    zip: &ZipArchiveReader<AsyncBufReader<SyncFile>>,
+) -> Result<WordNetZipEntries> {
     let mut synsets = Vec::new();
     let mut entries = Vec::new();
-    for (index, entry) in zip.file().entries().iter().enumerate() {
-        let Ok(path) = entry.filename().as_str() else {
+    for (index, entry) in zip.cdrs().iter().enumerate() {
+        let Some(path) = entry.insecure_file_name.as_str() else {
             continue;
         };
         let file_name = path.rsplit('/').next().unwrap_or(path);
         let entry_ref = ZipEntryRef {
             index,
-            size: entry.uncompressed_size(),
+            size: entry.uncompressed_size()?,
         };
         if is_wordnet_synset_file(file_name) {
             synsets.push(entry_ref);
@@ -276,7 +276,7 @@ fn collect_wordnet_zip_entries(
             entries.push(entry_ref);
         }
     }
-    WordNetZipEntries { synsets, entries }
+    Ok(WordNetZipEntries { synsets, entries })
 }
 
 fn is_wordnet_synset_file(file_name: &str) -> bool {
@@ -412,18 +412,17 @@ fn read_plain_csv_field(line: &str, cursor: &mut usize) -> String {
 
 async fn index_ejdict_zip(archive: File) -> Result<BTreeMap<String, Vec<String>>> {
     let reader = AsyncBufReader::new(SyncFile(archive));
-    let mut zip = ZipFileReader::new(reader).await?;
-    let mut txt_entries: Vec<(String, usize, u64)> = zip
-        .file()
-        .entries()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let path = entry.filename().as_str().ok()?;
-            let name = ejdict_src_filename(path)?;
-            Some((name.to_owned(), index, entry.uncompressed_size()))
-        })
-        .collect();
+    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted()).await?;
+    let mut txt_entries: Vec<(String, usize, u64)> = Vec::new();
+    for (index, entry) in zip.cdrs().iter().enumerate() {
+        let Some(path) = entry.insecure_file_name.as_str() else {
+            continue;
+        };
+        let Some(name) = ejdict_src_filename(path) else {
+            continue;
+        };
+        txt_entries.push((name.to_owned(), index, entry.uncompressed_size()?));
+    }
     ensure!(
         txt_entries.len() == 26,
         "EJDict archive is missing dictionary text files"
@@ -441,7 +440,7 @@ async fn index_ejdict_zip(archive: File) -> Result<BTreeMap<String, Vec<String>>
         parse_ejdict_text(&text, &mut entries);
     }
 
-    let digest = format!("{:x}", hash.finalize());
+    let digest = mirror::hex_lower(&hash.finalize());
     ensure!(
         digest.eq_ignore_ascii_case(EJDICT_CONTENT_SHA256),
         "EJDict-hand content SHA-256 verification failed"
@@ -481,7 +480,7 @@ fn parse_ejdict_text(text: &str, entries: &mut BTreeMap<String, Vec<String>>) {
 }
 
 async fn read_zip_entry(
-    zip: &mut ZipFileReader<AsyncBufReader<SyncFile>>,
+    zip: &mut ZipArchiveReader<AsyncBufReader<SyncFile>>,
     index: usize,
     uncompressed_size: u64,
     max_bytes: u64,
@@ -491,7 +490,7 @@ async fn read_zip_entry(
         "Archive entry exceeds maximum allowed size"
     );
     let mut bytes = Vec::with_capacity(uncompressed_size as usize);
-    let stream = zip.reader_without_entry(index).await?;
+    let stream = zip.file(index).await?;
     stream.take(max_bytes + 1).read_to_end(&mut bytes).await?;
     ensure!(
         bytes.len() as u64 <= max_bytes,

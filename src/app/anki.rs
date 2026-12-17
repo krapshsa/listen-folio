@@ -1387,16 +1387,22 @@ mod tests {
 
         let bytes = fs::read(&output)?;
         let entries = futures_lite::future::block_on(async {
-            let reader = async_zip::base::read::mem::ZipFileReader::new(bytes).await?;
+            use futures_lite::io::{AsyncReadExt as _, Cursor};
+            let mut reader =
+                async_zip::base::read1::seek::ZipArchiveReader::open(Cursor::new(bytes)).await?;
             let mut db_bytes = Vec::new();
             let mut media_text = String::new();
-            for idx in 0..reader.file().entries().len() {
-                let name = reader.file().entries()[idx].filename().as_str()?.to_owned();
-                let mut entry_reader = reader.reader_with_entry(idx).await?;
+            for idx in 0..reader.cdrs().len() {
+                let name = reader.cdrs()[idx]
+                    .insecure_file_name
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut entry_reader = reader.file(idx).await?;
                 if name == "collection.anki2" {
-                    entry_reader.read_to_end_checked(&mut db_bytes).await?;
+                    entry_reader.read_to_end(&mut db_bytes).await?;
                 } else if name == "media" {
-                    entry_reader.read_to_string_checked(&mut media_text).await?;
+                    entry_reader.read_to_string(&mut media_text).await?;
                 }
             }
             anyhow::Ok((db_bytes, media_text))
@@ -1431,11 +1437,14 @@ mod tests {
         let read_mid_and_models = |path: &Path| -> Result<(i64, serde_json::Value)> {
             let bytes = fs::read(path)?;
             let db_bytes = futures_lite::future::block_on(async {
-                let reader = async_zip::base::read::mem::ZipFileReader::new(bytes).await?;
+                use futures_lite::io::{AsyncReadExt as _, Cursor};
+                let mut reader =
+                    async_zip::base::read1::seek::ZipArchiveReader::open(Cursor::new(bytes))
+                        .await?;
                 let mut out = Vec::new();
-                for idx in 0..reader.file().entries().len() {
-                    if reader.file().entries()[idx].filename().as_str()? == "collection.anki2" {
-                        reader.reader_with_entry(idx).await?.read_to_end_checked(&mut out).await?;
+                for idx in 0..reader.cdrs().len() {
+                    if reader.cdrs()[idx].insecure_file_name.as_str() == Some("collection.anki2") {
+                        reader.file(idx).await?.read_to_end(&mut out).await?;
                     }
                 }
                 anyhow::Ok(out)

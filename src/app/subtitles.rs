@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
     fs::File,
-    io,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -88,7 +88,14 @@ pub(super) fn save(
 fn file_digest(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path).context(Text::SubtitleReadFailed)?;
     let mut digest = Sha256::new();
-    io::copy(&mut file, &mut digest)?;
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        let count = file.read(&mut buffer).context(Text::SubtitleReadFailed)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
     Ok(digest.finalize().into())
 }
 

@@ -5,7 +5,7 @@ use crate::{
     sync_file::SyncFile,
 };
 use anyhow::{Context, Result, bail, ensure};
-use async_zip::base::read::seek::ZipFileReader;
+use async_zip::base::read1::{ZipOptions, seek::ZipArchiveReader};
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use listenfolio_transcription::transcript::{
     Segment, Transcript, TranscriptionControl, TranscriptionHints, Word, needs_joining_space,
@@ -797,22 +797,21 @@ async fn extract_named_file(
     output: &mut File,
 ) -> Result<()> {
     let reader = AsyncBufReader::new(SyncFile(archive));
-    let mut zip = ZipFileReader::new(reader)
+    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted())
         .await
         .context("Failed to open CrispASR archive")?;
     let entry_index = zip
-        .file()
-        .entries()
+        .cdrs()
         .iter()
         .enumerate()
         .find_map(|(index, entry)| {
-            let name = entry.filename().as_str().ok()?;
+            let name = entry.insecure_file_name.as_str()?;
             let leaf = name.rsplit(['/', '\\']).next()?;
             leaf.eq_ignore_ascii_case(target_name).then_some(index)
         })
         .with_context(|| format!("{target_name} not found in CrispASR archive"))?;
 
-    let mut entry_reader = zip.reader_with_entry(entry_index).await?;
+    let mut entry_reader = zip.file(entry_index).await?;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut written = 0u64;
     loop {

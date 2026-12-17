@@ -105,6 +105,16 @@ pub fn http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Ag
         .build()
 }
 
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(LUT[(byte >> 4) as usize] as char);
+        out.push(LUT[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub fn sha256_reader(reader: impl Read) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buffered = BufReader::with_capacity(1024 * 1024, reader);
@@ -117,7 +127,7 @@ pub fn sha256_reader(reader: impl Read) -> io::Result<String> {
         hash.update(bytes);
         buffered.consume(count);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex_lower(&hash.finalize()))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -494,7 +504,7 @@ pub fn download_stream(
     );
     if let (Some(expected), Some(hasher)) = (spec.expected_sha256, hasher) {
         ensure!(
-            format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected),
+            hex_lower(&hasher.finalize()).eq_ignore_ascii_case(expected),
             DownloadError::integrity("Downloaded file SHA-256 checksum mismatch")
         );
     }
@@ -563,7 +573,7 @@ fn download_with_resume(
         );
     }
     ensure!(
-        format!("{:x}", state.hash.finalize()).eq_ignore_ascii_case(request.expected_sha256),
+        hex_lower(&state.hash.finalize()).eq_ignore_ascii_case(request.expected_sha256),
         DownloadError::integrity("Downloaded file SHA-256 checksum mismatch")
     );
     on_progress(state.received, state.known_total.or(Some(state.received)));
@@ -665,7 +675,7 @@ mod tests {
     fn sha256_hex(bytes: &[u8]) -> String {
         let mut hash = Sha256::new();
         hash.update(bytes);
-        format!("{:x}", hash.finalize())
+        hex_lower(&hash.finalize())
     }
 
     #[test]

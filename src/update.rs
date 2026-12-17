@@ -4,7 +4,7 @@ use crate::{
     sync_file::SyncFile,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use async_zip::base::read::seek::ZipFileReader;
+use async_zip::base::read1::{ZipOptions, seek::ZipArchiveReader};
 use futures_lite::io::{AsyncReadExt, BufReader as AsyncBufReader};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -959,21 +959,20 @@ async fn extract_verified_package(
     destination_dir: &Path,
 ) -> Result<[String; PACKAGE_FILES.len()]> {
     let reader = AsyncBufReader::new(SyncFile(archive));
-    let mut zip = ZipFileReader::new(reader)
+    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted())
         .await
         .context("Failed to open update archive")?;
-    let entries: Vec<ZipEntryMeta> = zip
-        .file()
-        .entries()
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| ZipEntryMeta {
+    let mut entries = Vec::with_capacity(zip.cdrs().len());
+    for (index, entry) in zip.cdrs().iter().enumerate() {
+        let name = entry.insecure_file_name.as_str().unwrap_or_default().to_owned();
+        let is_dir = name.ends_with(['/', '\\']);
+        entries.push(ZipEntryMeta {
             index,
-            name: entry.filename().as_str().unwrap_or_default().to_owned(),
-            is_dir: entry.dir().unwrap_or(false),
-            declared_size: entry.uncompressed_size(),
-        })
-        .collect();
+            name,
+            is_dir,
+            declared_size: entry.uncompressed_size()?,
+        });
+    }
 
     ensure!(
         entries.len() == PACKAGE_FILES.len(),
@@ -1033,12 +1032,12 @@ fn validate_zip_entry(
 }
 
 async fn extract_single_entry(
-    zip: &mut ZipFileReader<AsyncBufReader<SyncFile>>,
+    zip: &mut ZipArchiveReader<AsyncBufReader<SyncFile>>,
     entry_index: usize,
     destination: &Path,
     byte_limit: u64,
 ) -> Result<String> {
-    let mut entry_reader = zip.reader_with_entry(entry_index).await?;
+    let mut entry_reader = zip.file(entry_index).await?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1060,7 +1059,7 @@ async fn extract_single_entry(
     }
     ensure!(total > 2, "Extracted file is too small");
     output.sync_all()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(mirror::hex_lower(&hasher.finalize()))
 }
 
 fn verify_staged_file_hashes(
