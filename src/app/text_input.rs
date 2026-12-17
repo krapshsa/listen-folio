@@ -3,7 +3,9 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct Submitted;
+pub(super) struct SubmittedReverse;
 pub(super) struct Cancelled;
+pub(super) struct Changed;
 
 #[derive(Default)]
 pub(super) struct TextBuffer {
@@ -146,7 +148,9 @@ pub(super) struct TextInput {
 }
 
 impl EventEmitter<Submitted> for TextInput {}
+impl EventEmitter<SubmittedReverse> for TextInput {}
 impl EventEmitter<Cancelled> for TextInput {}
+impl EventEmitter<Changed> for TextInput {}
 
 impl TextInput {
     pub(super) fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
@@ -245,11 +249,16 @@ impl TextInput {
             return;
         }
         let selection = self.buf.selected();
+        let mut changed = false;
         match (ctrl_or_cmd, key.key.as_str()) {
             (true, "a") => self.buf.select_all(),
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.edit(selection, &text);
+                    let sanitized = Self::sanitize_single_line(&text);
+                    if !selection.is_empty() || !sanitized.is_empty() {
+                        self.edit(selection, &sanitized);
+                        changed = true;
+                    }
                 }
             }
             (true, "c" | "x") => {
@@ -259,9 +268,11 @@ impl TextInput {
                     ));
                     if key.key == "x" {
                         self.edit(selection, "");
+                        changed = true;
                     }
                 }
             }
+            (_, "enter") if key.modifiers.shift => cx.emit(SubmittedReverse),
             (_, "enter") => cx.emit(Submitted),
             (_, "escape") => cx.emit(Cancelled),
             (_, "backspace") => {
@@ -270,7 +281,10 @@ impl TextInput {
                 } else {
                     selection
                 };
-                self.edit(range, "");
+                if !range.is_empty() {
+                    self.edit(range, "");
+                    changed = true;
+                }
             }
             (_, "delete") => {
                 let range = if selection.is_empty() {
@@ -278,7 +292,10 @@ impl TextInput {
                 } else {
                     selection
                 };
-                self.edit(range, "");
+                if !range.is_empty() {
+                    self.edit(range, "");
+                    changed = true;
+                }
             }
             (_, "left" | "right" | "home" | "end") if !key.modifiers.alt => {
                 self.buf.cursor = match key.key.as_str() {
@@ -294,6 +311,9 @@ impl TextInput {
                 }
             }
             _ => return,
+        }
+        if changed {
+            cx.emit(Changed);
         }
         cx.stop_propagation();
         cx.notify();
@@ -339,6 +359,7 @@ impl EntityInputHandler for TextInput {
             return;
         }
         self.edit(self.buf.edit_range(range), text);
+        cx.emit(Changed);
         cx.notify();
     }
 
@@ -355,6 +376,7 @@ impl EntityInputHandler for TextInput {
         }
         let marked = self.edit(self.buf.edit_range(range), text);
         self.buf.apply_marked(marked, selected);
+        cx.emit(Changed);
         cx.notify();
     }
 

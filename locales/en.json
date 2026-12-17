@@ -409,5 +409,10 @@
   "PreviewMetadataHintsSkippedWithSubtitles": "Not used when aligning source subtitles",
   "PreviewMetadataHintsReset": "Reset",
   "PreviewMetadataHintsEmptyRemoved": "All extracted keywords excluded for this run.",
-  "RemoveHintTip": "Exclude keyword"
+  "RemoveHintTip": "Exclude keyword",
+  "FindInTranscript": "Find in transcript ({})",
+  "FindPlaceholder": "Find in transcript…",
+  "FindPreviousMatch": "Previous match (Shift+Enter)",
+  "FindNextMatch": "Next match (Enter)",
+  "CloseFind": "Close search (Esc)"
 }

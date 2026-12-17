@@ -490,6 +490,11 @@ define_texts! {
     PreviewMetadataHintsReset,
     PreviewMetadataHintsEmptyRemoved,
     RemoveHintTip,
+    FindInTranscript,
+    FindPlaceholder,
+    FindPreviousMatch,
+    FindNextMatch,
+    CloseFind,
 }
 
 type Catalog = Box<[Box<str>]>;

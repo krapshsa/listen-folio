@@ -30,12 +30,29 @@ pub(super) use document::{TranscriptScrollbarState, WordCopyBubble, WordGesture}
 pub(super) use preferences::RadialStyle;
 pub(super) use sidebar::SidebarStatus;
 
-actions!(workspace, [FocusNext, FocusPrevious]);
+actions!(
+    workspace,
+    [
+        FocusNext,
+        FocusPrevious,
+        FindInTranscript,
+        FindNext,
+        FindPrevious
+    ]
+);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
+        KeyBinding::new("ctrl-f", FindInTranscript, None),
+        KeyBinding::new("cmd-f", FindInTranscript, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
+        KeyBinding::new("ctrl-g", FindNext, None),
+        KeyBinding::new("ctrl-shift-g", FindPrevious, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
     ]);
 }
 
@@ -81,6 +98,15 @@ impl Render for Workspace {
                 } else {
                     window.focus_prev(cx);
                 }
+            }))
+            .on_action(cx.listener(|view, _: &FindInTranscript, window, cx| {
+                view.open_transcript_search(view.focus.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &FindNext, _, cx| {
+                view.step_transcript_search(true, cx);
+            }))
+            .on_action(cx.listener(|view, _: &FindPrevious, _, cx| {
+                view.step_transcript_search(false, cx);
             }))
             .size_full()
             .flex()
@@ -132,6 +158,9 @@ impl Render for Workspace {
                         cx.stop_propagation();
                     } else if view.history_rename.is_some() {
                         view.cancel_history_rename(window, cx);
+                        cx.stop_propagation();
+                    } else if view.transcript_search.is_open() {
+                        view.close_transcript_search(window, cx);
                         cx.stop_propagation();
                     } else if view.is_fullscreen_video() {
                         view.exit_fullscreen_video(window, cx);
@@ -230,7 +259,7 @@ impl Render for Workspace {
 }
 
 impl Workspace {
-    fn active_modal_focus(&self) -> Option<FocusHandle> {
+    pub(super) fn active_modal_focus(&self) -> Option<FocusHandle> {
         if let Some(modal) = &self.anki_export_modal {
             return Some(modal.focus.clone());
         }

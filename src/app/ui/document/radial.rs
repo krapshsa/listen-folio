@@ -512,7 +512,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(in crate::app::ui) fn dismiss_word_radial(
+    pub(in crate::app) fn dismiss_word_radial(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

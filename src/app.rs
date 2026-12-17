@@ -46,6 +46,7 @@ mod history;
 mod motion;
 mod playback;
 mod preview;
+mod search;
 mod subtitles;
 mod text_area;
 mod text_input;
@@ -387,6 +388,9 @@ pub struct Workspace {
     export_menu_open: bool,
     export_button_focus: FocusHandle,
     export_menu_focus: FocusHandle,
+    transcript_search: search::TranscriptSearch,
+    search_input: Entity<text_input::TextInput>,
+    search_button_focus: FocusHandle,
     document_menu_open: bool,
     document_more_button_focus: FocusHandle,
     document_more_menu_focus: FocusHandle,
@@ -589,6 +593,14 @@ impl Workspace {
             )
             .with_tab_stop()
         });
+        let search_input = cx.new(|cx| {
+            text_input::TextInput::with_placeholder(
+                locale.text(Text::FindPlaceholder),
+                theme.palette(),
+                cx,
+            )
+            .with_tab_stop()
+        });
         cx.subscribe(&url_input, |view, _, _: &text_input::Submitted, cx| {
             view.accept_url(cx)
         })
@@ -653,6 +665,29 @@ impl Workspace {
             window,
             |view, _, _: &text_input::Cancelled, window, cx| {
                 view.close_settings(window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&search_input, |view, _, _: &text_input::Changed, cx| {
+            view.on_transcript_search_changed(cx);
+        })
+        .detach();
+        cx.subscribe(&search_input, |view, _, _: &text_input::Submitted, cx| {
+            view.step_transcript_search(true, cx);
+        })
+        .detach();
+        cx.subscribe(
+            &search_input,
+            |view, _, _: &text_input::SubmittedReverse, cx| {
+                view.step_transcript_search(false, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |view, _, _: &text_input::Cancelled, window, cx| {
+                view.close_transcript_search(window, cx);
             },
         )
         .detach();
@@ -741,6 +776,9 @@ impl Workspace {
             export_menu_open: false,
             export_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             export_menu_focus: cx.focus_handle(),
+            transcript_search: search::TranscriptSearch::default(),
+            search_input,
+            search_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             document_menu_open: false,
             document_more_button_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             document_more_menu_focus: cx.focus_handle(),
@@ -891,6 +929,7 @@ impl Workspace {
             &self.word_input,
             &self.rename_input,
             &self.anki_deck_input,
+            &self.search_input,
         ] {
             input.update(cx, |input, cx| input.set_palette(palette, cx));
         }
@@ -1054,6 +1093,8 @@ impl Workspace {
         self.preview_context_error = None;
         self.pending_user_context = None;
         self.export_menu_open = false;
+        self.transcript_search.reset();
+        self.search_input.update(cx, |input, cx| input.clear(cx));
         self.document_menu_open = false;
         self.retranscribe_confirm = false;
         self.speed_menu_open = false;
@@ -1962,6 +2003,7 @@ impl Workspace {
                         self.active_word = document.transcript.active_word(self.position);
                         self.transcript = Some(Arc::clone(&document));
                         self.editing_word = None;
+                        self.refresh_transcript_search();
                         self.apply_vocabulary_after_merge(stored.span, stored.saved_vocabulary);
                         self.update_exported_subtitle(document, cx);
                     }

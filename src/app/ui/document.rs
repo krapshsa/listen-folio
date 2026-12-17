@@ -17,6 +17,7 @@ mod playback;
 mod radial;
 mod row;
 mod scrollbar;
+mod search;
 mod word_edit;
 
 pub(in crate::app) use radial::{WordCopyBubble, WordGesture};
@@ -96,6 +97,7 @@ impl Workspace {
                                     .items_center()
                                     .gap_2()
                                     .flex_shrink_0()
+                                    .child(self.find_transcript_button(cx))
                                     .child(self.export_menu(cx))
                                     .when(self.active_entry.is_some(), |actions| {
                                         actions.child(self.document_more_menu(cx))
@@ -182,6 +184,7 @@ impl Workspace {
                             ),
                     )
                 })
+                .children(self.transcript_search_bar(cx))
                 .when(transcript.segments.is_empty(), |page| {
                     page.child(
                         document_width()

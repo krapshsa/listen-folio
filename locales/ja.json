@@ -409,5 +409,10 @@
   "PreviewMetadataHintsSkippedWithSubtitles": "元の字幕を使用する場合は適用されません",
   "PreviewMetadataHintsReset": "リセット",
   "PreviewMetadataHintsEmptyRemoved": "抽出されたキーワードはすべて除外されました。",
-  "RemoveHintTip": "このキーワードを除外"
+  "RemoveHintTip": "このキーワードを除外",
+  "FindInTranscript": "文字起こし内を検索（{}）",
+  "FindPlaceholder": "文字起こし内を検索…",
+  "FindPreviousMatch": "前の一致項目（Shift+Enter）",
+  "FindNextMatch": "次の一致項目（Enter）",
+  "CloseFind": "検索を閉じる（Esc）"
 }

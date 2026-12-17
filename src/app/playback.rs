@@ -271,6 +271,7 @@ impl Workspace {
             && self.word_menu.is_none()
             && self.word_gesture.is_none()
             && self.phrase_popover.is_none()
+            && !self.transcript_search.is_open()
             && !self.list.is_scrollbar_dragging()
             && row != self.active_word.map(|(row, _)| row)
             && let Some(row) = row
@@ -380,6 +381,7 @@ impl Workspace {
             self.export_menu_open = false;
             self.document_menu_open = false;
             self.history_menu = None;
+            self.transcript_search.close();
         } else {
             self.video_size_before_fullscreen = size;
             persist_video_size(size);

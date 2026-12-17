@@ -102,6 +102,11 @@ impl Workspace {
         let list = self.list.clone();
         let workspace = cx.entity().downgrade();
         let state = self.transcript_scrollbar;
+        let search_markers = self.transcript_search.scrollbar_markers();
+        let total_rows = self
+            .transcript
+            .as_ref()
+            .map_or(0, |doc| doc.paragraphs.len());
         let prepaint_list = list.clone();
 
         canvas(
@@ -128,6 +133,31 @@ impl Workspace {
                         bounds,
                         Hsla::from(rgb(palette.hover)).opacity(0.45),
                     ));
+                }
+
+                if !search_markers.is_empty() && total_rows > 0 {
+                    let marker_color = Hsla::from(rgb(palette.search_active));
+                    for &(row, is_active) in &search_markers {
+                        let ratio = ((row as f32 + 0.5) / total_rows as f32).clamp(0., 1.);
+                        let height = px(if is_active { 3. } else { 2. });
+                        let y = (metrics.track_top + metrics.track_height * ratio - height / 2.)
+                            .clamp(metrics.track_top, metrics.track_top + metrics.track_height - height);
+                        let color = if is_active {
+                            marker_color
+                        } else {
+                            marker_color.opacity(0.55)
+                        };
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(bounds.left() + px(3.), y),
+                                    size(px(8.), height),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(1.)),
+                        );
+                    }
                 }
 
                 let thumb_width = px(if active {

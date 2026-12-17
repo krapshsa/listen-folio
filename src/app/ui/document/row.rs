@@ -28,8 +28,17 @@ struct WordTextStyle {
     text_color: Option<u32>,
     highlight_ink: u32,
     highlight_bg: u32,
+    search_match_bg: u32,
+    search_active_bg: u32,
+    search_active_ink: u32,
     review_color: u32,
     vocabulary_number: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchHighlight {
+    range: Range<usize>,
+    active: bool,
 }
 
 struct VocabularyMark {
@@ -48,6 +57,7 @@ struct InteractiveWordText {
     text: SharedString,
     word_ranges: Arc<[Range<usize>]>,
     marks: Vec<VocabularyMark>,
+    search_highlights: Vec<SearchHighlight>,
     style: WordTextStyle,
 }
 
@@ -120,10 +130,21 @@ impl TranscriptRow {
                 Arc::clone(&paragraph.word_ranges),
             )
         };
-        let marks = self
+        let (marks, search_highlights) = self
             .workspace
             .read_with(cx, |view, _| {
-                lookup_marks_for(&view.vocabulary, self.row, 0, &word_ranges)
+                let marks = lookup_marks_for(&view.vocabulary, self.row, 0, &word_ranges);
+                let (base_index, row_matches) = view.transcript_search.row_matches(self.row);
+                let active_index = view.transcript_search.active_index();
+                let search_highlights = row_matches
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, matched)| SearchHighlight {
+                        range: matched.range.clone(),
+                        active: active_index == Some(base_index + offset),
+                    })
+                    .collect();
+                (marks, search_highlights)
             })
             .unwrap_or_default();
         InteractiveWordText {
@@ -135,12 +156,16 @@ impl TranscriptRow {
             text,
             word_ranges,
             marks,
+            search_highlights,
             style: WordTextStyle {
                 text_size: px(16.),
                 line_height: px(26.),
                 text_color: None,
                 highlight_ink: self.palette.ink,
                 highlight_bg: self.palette.highlight,
+                search_match_bg: self.palette.search_match,
+                search_active_bg: self.palette.search_active,
+                search_active_ink: self.palette.search_active_ink,
                 review_color: self.palette.review,
                 vocabulary_number: self.palette.vocabulary_number,
             },
@@ -179,12 +204,16 @@ impl SubtitleOverlay {
             text: self.cue.text,
             word_ranges,
             marks,
+            search_highlights: Vec::new(),
             style: WordTextStyle {
                 text_size: px(18.),
                 line_height: px(28.),
                 text_color: Some(Palette::CAPTION_INK),
                 highlight_ink: Palette::CAPTION_HIGHLIGHT_INK,
                 highlight_bg: Palette::CAPTION_HIGHLIGHT_BG,
+                search_match_bg: Palette::CAPTION_HIGHLIGHT_BG,
+                search_active_bg: Palette::CAPTION_HIGHLIGHT_BG,
+                search_active_ink: Palette::CAPTION_HIGHLIGHT_INK,
                 review_color: Palette::CAPTION_REVIEW,
                 vocabulary_number: Palette::CAPTION_VOCABULARY_NUMBER,
             },
@@ -289,9 +318,9 @@ impl InteractiveWordText {
         } else {
             None
         };
-        let mut highlights = Vec::new();
+        let mut layered_highlights = Vec::new();
         if let Some(range) = edit_range {
-            highlights.push((
+            layered_highlights.push((
                 range,
                 HighlightStyle {
                     background_color: Some(
@@ -306,7 +335,7 @@ impl InteractiveWordText {
                 },
             ));
         } else if let Some(range) = preview_range.clone() {
-            highlights.push((
+            layered_highlights.push((
                 range,
                 HighlightStyle {
                     background_color: Some(
@@ -321,6 +350,29 @@ impl InteractiveWordText {
                 },
             ));
         }
+        for hit in &self.search_highlights {
+            if hit.active {
+                layered_highlights.push((
+                    hit.range.clone(),
+                    HighlightStyle {
+                        color: Some(rgb(self.style.search_active_ink).into()),
+                        background_color: Some(rgb(self.style.search_active_bg).into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        for hit in &self.search_highlights {
+            if !hit.active {
+                layered_highlights.push((
+                    hit.range.clone(),
+                    HighlightStyle {
+                        background_color: Some(rgb(self.style.search_match_bg).into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
         let active_covered = active_column.is_some_and(|column| {
             editing.is_some_and(|edit| {
                 column >= edit.span.start_column && column <= edit.span.end_column
@@ -332,7 +384,7 @@ impl InteractiveWordText {
                 .and_then(|column| range_for_column(&self.word_ranges, self.column_offset, column))
                 .map(|range| core_byte_range(&self.text, range))
         {
-            highlights.push((
+            layered_highlights.push((
                 range,
                 HighlightStyle {
                     color: Some(rgb(self.style.highlight_ink).into()),
@@ -341,7 +393,7 @@ impl InteractiveWordText {
                 },
             ));
         }
-        highlights.sort_by_key(|(range, _)| range.start);
+        let highlights = merge_highlights(self.text.as_ref(), layered_highlights);
         let text = StyledText::new(self.text.clone()).with_highlights(highlights);
         let layout = text.layout().clone();
         let review = self.review_ranges();
@@ -876,6 +928,49 @@ fn phrase_anchor_sync(
     .size_0()
 }
 
+/// Resolves prioritized highlight layers into sorted, non-overlapping ranges
+/// on valid UTF-8 character boundaries for GPUI's `StyledText::with_highlights`.
+fn merge_highlights(
+    text: &str,
+    layers: Vec<(Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut resolved: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for (range, style) in layers {
+        if range.start >= range.end
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        let mut cursor = range.start;
+        let mut additions = Vec::new();
+        for (claimed, _) in &resolved {
+            if claimed.end <= cursor {
+                continue;
+            }
+            if claimed.start >= range.end {
+                break;
+            }
+            if cursor < claimed.start {
+                additions.push((cursor..claimed.start, style));
+            }
+            cursor = claimed.end.min(range.end);
+            if cursor >= range.end {
+                break;
+            }
+        }
+        if cursor < range.end {
+            additions.push((cursor..range.end, style));
+        }
+        if !additions.is_empty() {
+            resolved.extend(additions);
+            resolved.sort_by_key(|(span, _)| span.start);
+        }
+    }
+    resolved
+}
+
 fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
     let Some(slice) = text.get(range.clone()) else {
         return range;
@@ -889,9 +984,10 @@ fn core_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        WordSpan, core_byte_range, lookup_mark_for_span, phrase_preview_byte_range,
-        trim_range_whitespace, wrapped_line_intervals,
+        WordSpan, core_byte_range, lookup_mark_for_span, merge_highlights,
+        phrase_preview_byte_range, trim_range_whitespace, wrapped_line_intervals,
     };
+    use gpui::{HighlightStyle, rgb};
 
     #[test]
     fn core_byte_range_excludes_outer_punctuation_and_keeps_inner_marks() {
@@ -978,5 +1074,31 @@ mod tests {
 
         assert!(phrase_preview_byte_range(paragraph, phrase, 1, 0, &ranges).is_none());
         assert!(phrase_preview_byte_range(cue2_text, phrase, 0, 4, &cue2_ranges).is_none());
+    }
+
+    #[test]
+    fn merge_highlights_splits_lower_priority_layers_without_overlaps() {
+        let text = "Hello wonderful world";
+        let high = HighlightStyle {
+            background_color: Some(rgb(0xf2a93b).into()),
+            ..Default::default()
+        };
+        let low = HighlightStyle {
+            background_color: Some(rgb(0xe5e5e5).into()),
+            ..Default::default()
+        };
+        // High-priority search match "der" (9..12) inside low-priority active word "wonderful" (6..15).
+        let merged = merge_highlights(text, vec![(9..12, high), (6..15, low)]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].0, 6..9);
+        assert_eq!(merged[0].1.background_color, low.background_color);
+        assert_eq!(merged[1].0, 9..12);
+        assert_eq!(merged[1].1.background_color, high.background_color);
+        assert_eq!(merged[2].0, 12..15);
+        assert_eq!(merged[2].1.background_color, low.background_color);
+
+        // Drops out-of-bounds or inverted ranges defensively.
+        let safe = merge_highlights(text, vec![(5..5, high), (0..999, high)]);
+        assert!(safe.is_empty());
     }
 }

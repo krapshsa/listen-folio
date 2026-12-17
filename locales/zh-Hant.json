@@ -409,5 +409,10 @@
   "PreviewMetadataHintsSkippedWithSubtitles": "使用來源字幕時不會套用",
   "PreviewMetadataHintsReset": "重設",
   "PreviewMetadataHintsEmptyRemoved": "已移除所有擷取的關鍵詞，本次轉錄將不使用。",
-  "RemoveHintTip": "移除此關鍵詞"
+  "RemoveHintTip": "移除此關鍵詞",
+  "FindInTranscript": "搜尋逐字稿（{}）",
+  "FindPlaceholder": "搜尋逐字稿…",
+  "FindPreviousMatch": "上一個符合項目（Shift+Enter）",
+  "FindNextMatch": "下一個符合項目（Enter）",
+  "CloseFind": "關閉搜尋（Esc）"
 }

@@ -202,6 +202,7 @@ impl Workspace {
             (&self.word_input, Text::CorrectionPlaceholder),
             (&self.rename_input, Text::RenamePlaceholder),
             (&self.anki_deck_input, Text::AnkiDeckPlaceholder),
+            (&self.search_input, Text::FindPlaceholder),
         ] {
             input.update(cx, |input, cx| {
                 input.set_placeholder(locale.text(message), cx)
