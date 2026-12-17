@@ -143,67 +143,64 @@ pub fn prepare(
     on_stage: impl Fn(Preparation),
 ) -> Result<Audio> {
     let source_hints = source.hints();
-    let path = match source {
-        Source::Local { path, .. } => path,
-        _ => {
-            let mut audio = match source {
-                Source::Mp3 { url, .. } => {
-                    on_stage(Preparation::Downloading {
-                        downloaded: 0,
+    let mut audio = match source {
+        Source::Local { path, .. } => {
+            ensure!(!control.cancelled(), "Transcription stopped");
+            return match Format::from_path(path).context("Only MP3, MP4, and M4A are supported")? {
+                Format::Mp3 => Ok(Audio {
+                    hints: source_hints,
+                    ..Audio::from_path(path.into())
+                }),
+                format @ (Format::Mp4 | Format::M4a) => {
+                    on_stage(Preparation::Extracting {
+                        processed: Duration::ZERO,
                         total: None,
                     });
-                    remote::download_mp3(url, control, &on_stage)?
+                    let directory =
+                        tempfile::tempdir().context("Failed to create temporary audio directory")?;
+                    let video = matches!(format, Format::Mp4).then(|| path.clone());
+                    let mut audio = extract_audio(
+                        AudioInput {
+                            path,
+                            video,
+                            subtitles: None,
+                        },
+                        directory,
+                        control,
+                        &on_stage,
+                    )?;
+                    if source.has_explicit_hints() {
+                        audio.hints = source_hints;
+                    } else if !source_hints.is_empty() {
+                        audio.hints = merge_hints(source_hints, audio.hints);
+                    }
+                    Ok(audio)
                 }
-                Source::YouTube { id, options } => prepare_remote_video(control, &on_stage, |dir| {
-                    remote::download_youtube(id, options, dir, control, &on_stage)
-                })?,
-                Source::X {
-                    id,
-                    video_index,
-                    options,
-                } => prepare_remote_video(control, &on_stage, |dir| {
-                    remote::download_x(id, *video_index, options, dir, control, &on_stage)
-                })?,
-                Source::Web(web) => prepare_remote_video(control, &on_stage, |dir| {
-                    web.download(dir, control, &on_stage)
-                })?,
-                Source::Local { .. } => unreachable!(),
             };
-            audio.hints = source_hints;
-            return Ok(audio);
         }
-    };
-    ensure!(!control.cancelled(), "Transcription stopped");
-    match Format::from_path(path).context("Only MP3, MP4, and M4A are supported")? {
-        Format::Mp3 => Ok(Audio {
-            hints: source_hints,
-            ..Audio::from_path(path.into())
-        }),
-        format @ (Format::Mp4 | Format::M4a) => {
-            on_stage(Preparation::Extracting {
-                processed: Duration::ZERO,
+        Source::Mp3 { url, .. } => {
+            on_stage(Preparation::Downloading {
+                downloaded: 0,
                 total: None,
             });
-            let directory = tempfile::tempdir().context("Failed to create temporary audio directory")?;
-            let video = matches!(format, Format::Mp4).then(|| path.clone());
-            let mut audio = extract_audio(
-                AudioInput {
-                    path,
-                    video,
-                    subtitles: None,
-                },
-                directory,
-                control,
-                &on_stage,
-            )?;
-            if source.has_explicit_hints() {
-                audio.hints = source_hints;
-            } else if !source_hints.is_empty() {
-                audio.hints = merge_hints(source_hints, audio.hints);
-            }
-            Ok(audio)
+            remote::download_mp3(url, control, &on_stage)?
         }
-    }
+        Source::YouTube { id, options } => prepare_remote_video(control, &on_stage, |dir| {
+            remote::download_youtube(id, options, dir, control, &on_stage)
+        })?,
+        Source::X {
+            id,
+            video_index,
+            options,
+        } => prepare_remote_video(control, &on_stage, |dir| {
+            remote::download_x(id, *video_index, options, dir, control, &on_stage)
+        })?,
+        Source::Web(web) => {
+            prepare_remote_video(control, &on_stage, |dir| web.download(dir, control, &on_stage))?
+        }
+    };
+    audio.hints = source_hints;
+    Ok(audio)
 }
 
 struct AudioInput<'a> {
@@ -506,20 +503,27 @@ const MAX_REFERENCE_TEXT_BYTES: u64 = 512 * 1024;
 
 pub fn pick_media(owner: usize, locale: crate::i18n::Locale) -> Result<Option<PathBuf>> {
     use crate::i18n::Text;
-    let filter = format!(
-        "{} (*.mp3;*.mp4;*.m4a)\0*.mp3;*.mp4;*.m4a\0\0",
+    let label = format!(
+        "{} (*.mp3;*.mp4;*.m4a)",
         locale.text(Text::SupportedMediaFilter)
     );
-    pick_open_file(owner, locale.text(Text::ChooseMedia), &filter)
+    pick_open_file(
+        owner,
+        locale.text(Text::ChooseMedia),
+        &label,
+        "*.mp3;*.mp4;*.m4a",
+    )
 }
 
 pub fn pick_text_file(owner: usize, locale: crate::i18n::Locale) -> Result<Option<PathBuf>> {
     use crate::i18n::Text;
-    let filter = format!(
-        "{} (*.txt;*.md)\0*.txt;*.md\0\0",
-        locale.text(Text::ContextFileFilter)
-    );
-    pick_open_file(owner, locale.text(Text::ChooseContextFile), &filter)
+    let label = format!("{} (*.txt;*.md)", locale.text(Text::ContextFileFilter));
+    pick_open_file(
+        owner,
+        locale.text(Text::ChooseContextFile),
+        &label,
+        "*.txt;*.md",
+    )
 }
 
 enum BoundedReadError {
@@ -553,14 +557,28 @@ pub fn load_reference_text(path: &Path) -> std::result::Result<String, crate::i1
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
-fn pick_open_file(owner: usize, title: &str, filter: &str) -> Result<Option<PathBuf>> {
+fn pick_open_file(
+    owner: usize,
+    title: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+) -> Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
         OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
-    let filter: Vec<u16> = filter.encode_utf16().collect();
+    ensure!(
+        !title.contains('\0') && !filter_label.contains('\0') && !filter_pattern.contains('\0'),
+        "File picker string contains interior NUL"
+    );
+    let mut filter: Vec<u16> =
+        Vec::with_capacity(filter_label.len() + filter_pattern.len() + 3);
+    filter.extend(filter_label.encode_utf16());
+    filter.push(0);
+    filter.extend(filter_pattern.encode_utf16());
+    filter.extend([0, 0]);
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut file = vec![0u16; 32_768];
     let mut options = OPENFILENAMEW {
@@ -578,8 +596,10 @@ fn pick_open_file(owner: usize, title: &str, filter: &str) -> Result<Option<Path
             | OFN_HIDEREADONLY,
         ..Default::default()
     };
-    // The owner came from GPUI, and all buffers remain valid while the modal picker runs.
+    // SAFETY: `options.lStructSize` matches `OPENFILENAMEW`, `filter` is double-NUL-terminated,
+    // `title` is NUL-terminated, and `file` outlives the synchronous `GetOpenFileNameW` call.
     if unsafe { GetOpenFileNameW(&mut options) } == 0 {
+        // SAFETY: `CommDlgExtendedError` reads thread-local dialog status with no pointer inputs.
         let error = unsafe { CommDlgExtendedError() };
         ensure!(error == 0, "Windows file picker error 0x{error:X}");
         return Ok(None);

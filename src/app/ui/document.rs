@@ -55,9 +55,7 @@ impl Workspace {
             || {
                 self.source
                     .as_ref()
-                    .map_or(self.locale.text(Text::Audio), |source| {
-                        source.label(self.locale)
-                    })
+                    .map_or_else(|| self.locale.text(Text::Audio), |source| source.label(self.locale))
             },
             |entry| entry.media_type(self.locale),
         );
@@ -653,7 +651,6 @@ impl Workspace {
                     }),
             )
             .when(open, |trigger| {
-                let entry = self.active_entry.clone();
                 trigger.child(deferred(
                     div()
                         .id("document-more-popover")
@@ -700,8 +697,8 @@ impl Workspace {
                                     .text_color(rgb(palette.ink))
                                     .tab_index(0)
                                     .focus(move |style| style.bg(rgb(palette.hover)))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        if let Some(entry) = entry.clone() {
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if let Some(entry) = view.active_entry.clone() {
                                             let return_focus =
                                                 view.document_more_button_focus.clone();
                                             view.open_retranscribe(
@@ -1224,32 +1221,21 @@ fn youtube_icon() -> AnyElement {
 }
 
 fn x_icon(color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let origin = bounds.origin;
-            let mut path = PathBuilder::stroke(px(1.2));
-            path.add_polygon(
-                &[
-                    origin + point(px(1.25), px(1.25)),
-                    origin + point(px(4.25), px(1.25)),
-                    origin + point(px(11.75), px(11.75)),
-                    origin + point(px(8.75), px(11.75)),
-                ],
-                true,
-            );
-            path.move_to(origin + point(px(11.35), px(1.25)));
-            path.line_to(origin + point(px(7.35), px(5.58)));
-            path.move_to(origin + point(px(5.65), px(7.42)));
-            path.line_to(origin + point(px(1.65), px(11.75)));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(13.))
-    .flex_shrink_0()
-    .into_any_element()
+    super::stroke_icon(px(13.), px(1.2), color, |path, origin| {
+        path.add_polygon(
+            &[
+                origin + point(px(1.25), px(1.25)),
+                origin + point(px(4.25), px(1.25)),
+                origin + point(px(11.75), px(11.75)),
+                origin + point(px(8.75), px(11.75)),
+            ],
+            true,
+        );
+        path.move_to(origin + point(px(11.35), px(1.25)));
+        path.line_to(origin + point(px(7.35), px(5.58)));
+        path.move_to(origin + point(px(5.65), px(7.42)));
+        path.line_to(origin + point(px(1.65), px(11.75)));
+    })
 }
 
 fn link_icon(color: Hsla) -> AnyElement {

@@ -54,6 +54,10 @@ impl ToolStatus {
     pub fn is_downloading(self) -> bool {
         matches!(self, Self::Downloading(..) | Self::Installing)
     }
+
+    pub fn is_broken(self) -> bool {
+        matches!(self, Self::Missing | Self::Unusable | Self::Failed)
+    }
 }
 
 impl Tool {

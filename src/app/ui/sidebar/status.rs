@@ -195,26 +195,28 @@ impl Workspace {
                         .when(!enabled, |btn| btn.opacity(0.5)),
                 )
             }
-            Model::Missing | Model::Invalid | Model::Error => {
-                let label = match state {
-                    Model::Missing => Text::DownloadModel,
-                    Model::Invalid => Text::DownloadAgain,
-                    Model::Error => Text::RetryDownload,
-                    _ => unreachable!(),
-                };
-                let id = SharedString::from(format!("settings-download-model-{}", kind.id()));
-                Some(
-                    outline_button(palette, id, self.locale.text(label))
-                        .h(px(28.))
-                        .px_3()
-                        .text_size(px(12.))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.download_model(kind, cx);
-                        })),
-                )
-            }
+            Model::Missing => Some(self.download_model_button(palette, kind, Text::DownloadModel, cx)),
+            Model::Invalid => Some(self.download_model_button(palette, kind, Text::DownloadAgain, cx)),
+            Model::Error => Some(self.download_model_button(palette, kind, Text::RetryDownload, cx)),
             Model::Checking | Model::Downloading(_) => None,
         }
+    }
+
+    fn download_model_button(
+        &self,
+        palette: Palette,
+        kind: ModelKind,
+        label: Text,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = SharedString::from(format!("settings-download-model-{}", kind.id()));
+        outline_button(palette, id, self.locale.text(label))
+            .h(px(28.))
+            .px_3()
+            .text_size(px(12.))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.download_model(kind, cx);
+            }))
     }
 
     fn model_row_status(
@@ -517,12 +519,7 @@ fn environment_status_with_failures(
                 (Text::ModelNeedsAttention, Tone::Attention)
             } else if tools.iter().any(|status| status.is_downloading()) {
                 (Text::ModelDownloading, Tone::Neutral)
-            } else if tools.iter().any(|status| {
-                matches!(
-                    status,
-                    ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
-                )
-            }) {
+            } else if tools.iter().any(|status| status.is_broken()) {
                 (Text::ImportLimited, Tone::Attention)
             } else if tools.iter().all(|status| status.is_ready()) {
                 if tools.contains(&ToolStatus::UpdateAvailable) {

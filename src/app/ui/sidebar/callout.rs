@@ -22,12 +22,6 @@ pub(super) enum SetupCallout {
     Tools,
 }
 
-impl SetupCallout {
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
 impl Workspace {
     pub(in crate::app::ui) fn setup_callout_bubble(
         &self,
@@ -38,7 +32,14 @@ impl Workspace {
         let palette = self.palette();
         let fill = rgb(palette.callout);
         let border = rgb(palette.ink);
-        let message = self.callout_message(callout);
+        let message: SharedString = self
+            .locale
+            .text(match callout {
+                SetupCallout::ModelAndTools => Text::SetupNoticeModelAndTools,
+                SetupCallout::Model => Text::SetupNoticeModel,
+                SetupCallout::Tools => Text::SetupNoticeTools,
+            })
+            .into();
         let dismiss_tip = self.locale.text(Text::Later);
         let arrow_center = ARROW_BOTTOM + ARROW_HEIGHT / 2.;
         let bottom = (environment_center_from_bottom() - arrow_center).max(12.);
@@ -120,7 +121,8 @@ impl Workspace {
                                 })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     cx.stop_propagation();
-                                    view.dismiss_setup_callout(callout, cx);
+                                    view.sidebar_status.dismissed_callouts[callout as usize] = true;
+                                    cx.notify();
                                 }))
                                 .child("×"),
                         ),
@@ -146,20 +148,7 @@ impl Workspace {
         }
         let model_status = self.aggregate_model_status();
         let callout = resolve_setup_callout(model_status, &self.import_tools)?;
-        (!self.sidebar_status.dismissed_callouts[callout.index()]).then_some(callout)
-    }
-
-    fn callout_message(&self, callout: SetupCallout) -> SharedString {
-        match callout {
-            SetupCallout::ModelAndTools => self.locale.text(Text::SetupNoticeModelAndTools).into(),
-            SetupCallout::Model => self.locale.text(Text::SetupNoticeModel).into(),
-            SetupCallout::Tools => self.locale.text(Text::SetupNoticeTools).into(),
-        }
-    }
-
-    fn dismiss_setup_callout(&mut self, callout: SetupCallout, cx: &mut Context<Self>) {
-        self.sidebar_status.dismissed_callouts[callout.index()] = true;
-        cx.notify();
+        (!self.sidebar_status.dismissed_callouts[callout as usize]).then_some(callout)
     }
 }
 
@@ -171,13 +160,7 @@ fn resolve_setup_callout(model: &Model, tools: &[ToolStatus]) -> Option<SetupCal
     }
     let needs_model = matches!(model, Model::Missing | Model::Invalid | Model::Error);
     let tools_busy = tools.iter().any(|status| status.is_busy());
-    let needs_tools = !tools_busy
-        && tools.iter().any(|status| {
-            matches!(
-                status,
-                ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
-            )
-        });
+    let needs_tools = !tools_busy && tools.iter().any(|status| status.is_broken());
     match (needs_model, needs_tools) {
         (true, true) => Some(SetupCallout::ModelAndTools),
         (true, false) => Some(SetupCallout::Model),

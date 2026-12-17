@@ -64,7 +64,16 @@ impl Workspace {
                     .child(check_button),
             )
             .child(self.update_status_panel(palette, cx))
-            .child(self.auto_check_updates_row(palette, cx))
+            .child(
+                toggle_row(
+                    palette,
+                    "settings-auto-check-updates",
+                    self.locale.text(Text::AutoCheckUpdates),
+                    self.auto_check_updates,
+                    false,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_auto_check_updates(cx))),
+            )
             .when(self.save_errors.auto_check_updates, |section| {
                 section.child(save_error_text(
                     palette,
@@ -340,17 +349,6 @@ impl Workspace {
                         link_url,
                     )),
             )
-    }
-
-    fn auto_check_updates_row(&self, palette: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        toggle_row(
-            palette,
-            "settings-auto-check-updates",
-            self.locale.text(Text::AutoCheckUpdates),
-            self.auto_check_updates,
-            false,
-        )
-        .on_click(cx.listener(|view, _, _, cx| view.toggle_auto_check_updates(cx)))
     }
 }
 

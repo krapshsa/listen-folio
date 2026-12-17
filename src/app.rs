@@ -989,10 +989,7 @@ impl Workspace {
     fn download_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         let status = self.import_tools[tool as usize];
         let can_update = status.is_ready() && self.transcribing.is_none();
-        let can_install = matches!(
-            status,
-            ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
-        );
+        let can_install = status.is_broken();
         if !can_install && !can_update {
             return;
         }
@@ -1117,10 +1114,7 @@ impl Workspace {
 
     fn download_missing_tools(&mut self, cx: &mut Context<Self>) {
         for tool in Tool::ALL {
-            if matches!(
-                self.import_tools[tool as usize],
-                ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
-            ) {
+            if self.import_tools[tool as usize].is_broken() {
                 self.download_tool(tool, cx);
             }
         }

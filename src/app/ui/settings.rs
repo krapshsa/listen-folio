@@ -324,12 +324,10 @@ impl Workspace {
 
     fn tools_settings_pane(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette();
-        let has_missing = self.import_tools.iter().any(|status| {
-            matches!(
-                status,
-                ToolStatus::Missing | ToolStatus::Unusable | ToolStatus::Failed
-            )
-        });
+        let has_missing = self
+            .import_tools
+            .iter()
+            .any(|status| status.is_broken());
         div()
             .flex()
             .flex_col()
@@ -374,23 +372,12 @@ impl Workspace {
 }
 
 fn menu_icon(palette: Palette) -> AnyElement {
-    let color = rgb(palette.ink);
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(px(1.25));
-            for y in [3., 8., 13.] {
-                path.move_to(bounds.origin + point(px(1.), px(y)));
-                path.line_to(bounds.origin + point(px(15.), px(y)));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(16.))
-    .flex_shrink_0()
-    .into_any_element()
+    super::stroke_icon(px(16.), px(1.25), rgb(palette.ink).into(), |path, origin| {
+        for y in [3., 8., 13.] {
+            path.move_to(origin + point(px(1.), px(y)));
+            path.line_to(origin + point(px(15.), px(y)));
+        }
+    })
 }
 
 fn section_heading(palette: Palette, title: &'static str, subtitle: impl Into<SharedString>) -> Div {

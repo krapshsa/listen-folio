@@ -244,7 +244,7 @@ impl Source {
             Self::Local { path, .. } => path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or(locale.text(Text::MediaFile))
+                .unwrap_or_else(|| locale.text(Text::MediaFile))
                 .to_owned(),
             Self::Mp3 { name, .. } => name.clone(),
             Self::YouTube { id, .. } => format!("YouTube · {id}"),
@@ -261,16 +261,16 @@ impl Source {
             Self::Local { path, .. } => path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .unwrap_or(locale.text(Text::Transcript)),
+                .unwrap_or_else(|| locale.text(Text::Transcript)),
             Self::Mp3 { name, .. } => Path::new(name)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .map(str::trim)
                 .filter(|stem| !stem.is_empty())
-                .unwrap_or(locale.text(Text::Transcript)),
+                .unwrap_or_else(|| locale.text(Text::Transcript)),
             Self::YouTube { id, .. } | Self::X { id, .. } => id,
             Self::Web(WebSource { url, .. }) => {
-                url.host_str().unwrap_or(locale.text(Text::MediaFile))
+                url.host_str().unwrap_or_else(|| locale.text(Text::MediaFile))
             }
         }
     }
@@ -278,7 +278,7 @@ impl Source {
     pub fn label(&self, locale: Locale) -> &'static str {
         match self {
             Self::Local { path, .. } => {
-                Format::from_path(path).map_or(locale.text(Text::Audio), Format::label)
+                Format::from_path(path).map_or_else(|| locale.text(Text::Audio), Format::label)
             }
             Self::Mp3 { .. } => "MP3",
             Self::YouTube { .. } => "YouTube",

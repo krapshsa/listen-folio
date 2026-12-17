@@ -470,30 +470,18 @@ fn speed_slider_drag_events(
 }
 
 fn exit_fullscreen_icon(color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let origin = bounds.origin;
-            let mut path = PathBuilder::stroke(px(1.5));
-            // Four inward-pointing corners inside a 16x16 box.
-            for (x_outer, x_inner, y_outer, y_inner) in [
-                (1.5, 6.0, 1.5, 6.0),
-                (14.5, 10.0, 1.5, 6.0),
-                (1.5, 6.0, 14.5, 10.0),
-                (14.5, 10.0, 14.5, 10.0),
-            ] {
-                path.move_to(origin + point(px(x_outer), px(y_inner)));
-                path.line_to(origin + point(px(x_inner), px(y_inner)));
-                path.line_to(origin + point(px(x_inner), px(y_outer)));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(16.))
-    .flex_shrink_0()
-    .into_any_element()
+    crate::app::ui::stroke_icon(px(16.), px(1.5), color, |path, origin| {
+        for (x_outer, x_inner, y_outer, y_inner) in [
+            (1.5, 6.0, 1.5, 6.0),
+            (14.5, 10.0, 1.5, 6.0),
+            (1.5, 6.0, 14.5, 10.0),
+            (14.5, 10.0, 14.5, 10.0),
+        ] {
+            path.move_to(origin + point(px(x_outer), px(y_inner)));
+            path.line_to(origin + point(px(x_inner), px(y_inner)));
+            path.line_to(origin + point(px(x_inner), px(y_outer)));
+        }
+    })
 }
 
 fn speed_to_ratio(speed: f32) -> f32 {

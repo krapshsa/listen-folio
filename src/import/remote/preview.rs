@@ -367,7 +367,7 @@ fn build_preview_items(
         .filter(|entries| web || !entries.is_empty());
     let parent_title = entries
         .as_ref()
-        .and_then(|_| root.title.clone().or_else(|| root.description.clone()));
+        .and_then(|_| root.title.take().or_else(|| root.description.take()));
     let entries = entries.unwrap_or_else(|| vec![Some(root)]);
     let thumbnail_config = ureq::Agent::config_builder()
         .tls_config(crate::mirror::tls_config())
@@ -457,7 +457,14 @@ fn choose_title(
 }
 
 fn normalize_single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {

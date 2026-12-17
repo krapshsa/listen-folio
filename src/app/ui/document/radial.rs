@@ -1155,22 +1155,12 @@ fn copy_bubble_pill(palette: Palette, label: &'static str) -> Div {
 }
 
 fn copy_check_icon(color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let pt = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
-            let mut path = PathBuilder::stroke(px(1.35));
-            path.move_to(pt(2.0, 5.75));
-            path.line_to(pt(4.5, 8.25));
-            path.line_to(pt(9.0, 3.0));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(11.))
-    .flex_shrink_0()
-    .into_any_element()
+    crate::app::ui::stroke_icon(px(11.), px(1.35), color, |path, origin| {
+        let pt = |x: f32, y: f32| origin + point(px(x), px(y));
+        path.move_to(pt(2.0, 5.75));
+        path.line_to(pt(4.5, 8.25));
+        path.line_to(pt(9.0, 3.0));
+    })
 }
 
 fn register_word_motion(window: &mut Window, workspace: WeakEntity<Workspace>) {

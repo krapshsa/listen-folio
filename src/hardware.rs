@@ -30,12 +30,6 @@ pub struct Gpu {
     pub discrete: bool,
 }
 
-impl Gpu {
-    fn vram_gb(&self) -> u64 {
-        round_gib(self.vram_bytes)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hardware {
     pub ram_bytes: u64,
@@ -90,19 +84,15 @@ impl Hardware {
     pub fn summary(&self) -> String {
         if let Some(gpu) = &self.gpu {
             if gpu.discrete {
-                format!("{} · {} GB VRAM", gpu.name, gpu.vram_gb())
+                format!("{} · {} GB VRAM", gpu.name, round_gib(gpu.vram_bytes))
             } else {
                 gpu.name.clone()
             }
         } else if self.ram_bytes > 0 {
-            format!("CPU · {} GB RAM", self.ram_gb())
+            format!("CPU · {} GB RAM", round_gib(self.ram_bytes))
         } else {
             format!("CPU · {} threads", self.cpu_threads)
         }
-    }
-
-    fn ram_gb(&self) -> u64 {
-        round_gib(self.ram_bytes)
     }
 }
 
@@ -172,17 +162,20 @@ struct ComPtr(NonNull<c_void>);
 
 impl ComPtr {
     unsafe fn vtable_entry(&self, index: usize) -> *const c_void {
-        // SAFETY: Valid COM objects start with a pointer to their vtable array.
+        // SAFETY: Valid COM objects start with a pointer to their vtable array, and callers pass
+        // a valid method slot index for the queried interface.
         let vtable = unsafe { *(self.0.as_ptr() as *const *const *const c_void) };
+        // SAFETY: `index` is within the queried COM interface vtable.
         unsafe { *vtable.add(index) }
     }
 }
 
 impl Drop for ComPtr {
     fn drop(&mut self) {
-        // SAFETY: `IUnknown::Release` is always vtable slot 2.
+        // SAFETY: `IUnknown::Release` is always vtable slot 2 with signature `fn(*mut c_void) -> u32`.
         let release: unsafe extern "system" fn(*mut c_void) -> u32 =
             unsafe { std::mem::transmute(self.vtable_entry(2)) };
+        // SAFETY: `self.0` owns one live COM reference count.
         unsafe { release(self.0.as_ptr()) };
     }
 }
@@ -194,13 +187,14 @@ fn detect_gpu() -> Option<Gpu> {
         return None;
     }
     let factory = ComPtr(NonNull::new(raw_factory)?);
-    // SAFETY: `IDXGIFactory1::EnumAdapters1` is vtable slot 12.
+    // SAFETY: `IDXGIFactory1::EnumAdapters1` is vtable slot 12 on `IDXGIFactory1`.
     let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
         unsafe { std::mem::transmute(factory.vtable_entry(12)) };
 
     let mut best: Option<Gpu> = None;
     for index in 0..16 {
         let mut raw_adapter = ptr::null_mut();
+        // SAFETY: `factory` is a live `IDXGIFactory1` and `raw_adapter` is writable.
         let hr = unsafe { enum_adapters1(factory.0.as_ptr(), index, &mut raw_adapter) };
         if hr == DXGI_ERROR_NOT_FOUND || hr < 0 {
             break;
@@ -224,10 +218,12 @@ fn gpu_rank(gpu: &Gpu) -> (bool, u64, u64) {
 }
 
 fn read_hardware_adapter(adapter: &ComPtr) -> Option<Gpu> {
-    // SAFETY: `IDXGIAdapter1::GetDesc1` is vtable slot 10.
+    // SAFETY: `IDXGIAdapter1::GetDesc1` is vtable slot 10 on `IDXGIAdapter1`.
     let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 =
         unsafe { std::mem::transmute(adapter.vtable_entry(10)) };
+    // SAFETY: `DxgiAdapterDesc1` is a `#[repr(C)]` POD struct of primitive integers and arrays.
     let mut desc = unsafe { std::mem::zeroed::<DxgiAdapterDesc1>() };
+    // SAFETY: `adapter` is a live `IDXGIAdapter1` and `desc` is writable.
     if unsafe { get_desc1(adapter.0.as_ptr(), &mut desc) } < 0 {
         return None;
     }

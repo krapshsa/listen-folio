@@ -47,7 +47,7 @@ pub(super) fn has_update(tool: Tool, installed: &Path) -> Result<bool> {
     if !cfg!(target_arch = "x86_64") {
         return Ok(false);
     }
-    let agent = update_check_agent();
+    let agent = mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12));
     match tool {
         Tool::YtDlp => {
             let remote_sha = fetch_yt_dlp_sha256(&agent)?;
@@ -102,8 +102,13 @@ pub(super) fn install(tool: Tool, mut progress: impl FnMut(ToolProgress)) -> Res
 }
 
 fn fetch_yt_dlp_sha256(agent: &ureq::Agent) -> Result<String> {
-    let checksums = fetch_text_with(agent, &format!("{YT_DLP_BASE_URL}/SHA2-256SUMS"))
-        .context("Failed to fetch yt-dlp SHA-256 checksums")?;
+    let checksums = read_bounded_text(
+        agent
+            .get(&format!("{YT_DLP_BASE_URL}/SHA2-256SUMS"))
+            .call()?,
+        256 * 1024,
+    )
+    .context("Failed to fetch yt-dlp SHA-256 checksums")?;
     mirror::parse_sha256_checksum(&checksums, "yt-dlp.exe", false)
         .context("SHA2-256SUMS is missing checksum for yt-dlp.exe")
         .map(str::to_owned)
@@ -195,10 +200,6 @@ fn http_agent() -> ureq::Agent {
     mirror::http_agent(Duration::from_secs(20), Duration::from_secs(30))
 }
 
-fn update_check_agent() -> ureq::Agent {
-    mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12))
-}
-
 fn read_bounded_text(response: mirror::HttpResponse, limit: u64) -> Result<String> {
     let mut text = String::new();
     response
@@ -207,10 +208,6 @@ fn read_bounded_text(response: mirror::HttpResponse, limit: u64) -> Result<Strin
         .take(limit)
         .read_to_string(&mut text)?;
     Ok(text)
-}
-
-fn fetch_text_with(agent: &ureq::Agent, url: &str) -> Result<String> {
-    read_bounded_text(agent.get(url).call()?, 256 * 1024)
 }
 
 fn fetch_github_json(agent: &ureq::Agent, url: &str) -> Result<String> {

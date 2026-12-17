@@ -698,13 +698,6 @@ fn group_label(palette: Palette, text: &'static str) -> Div {
         .child(text)
 }
 
-fn field_sublabel(palette: Palette, text: &'static str) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(rgb(palette.muted))
-        .child(text)
-}
-
 fn pill_choice_group(
     palette: Palette,
     label: &'static str,
@@ -714,7 +707,12 @@ fn pill_choice_group(
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(field_sublabel(palette, label))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.muted))
+                .child(label),
+        )
         .child(div().flex().flex_wrap().gap(px(6.)).children(choices))
 }
 

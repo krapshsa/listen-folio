@@ -396,28 +396,26 @@ fn decode_byte_fallback_token(text: &str) -> Option<u8> {
 
 fn decode_token_chars(tokens: &[CrispToken]) -> Vec<TokenChar> {
     let mut out = Vec::new();
-    let mut pending_bytes: Vec<(u8, Option<f32>)> = Vec::new();
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut pending_min_p: Option<f32> = None;
 
-    let flush_pending = |pending: &mut Vec<(u8, Option<f32>)>, out: &mut Vec<TokenChar>| {
-        if pending.is_empty() {
-            return;
-        }
-        let raw: Vec<u8> = pending.iter().map(|&(byte, _)| byte).collect();
-        let min_p = pending
-            .iter()
-            .filter_map(|&(_, score)| score)
-            .reduce(f32::min);
-        for ch in String::from_utf8_lossy(&raw).chars() {
-            if !ch.is_whitespace() {
-                out.push(TokenChar {
-                    ch,
-                    confidence: min_p,
-                    is_lexical: ch.is_alphanumeric(),
-                });
+    let flush_pending =
+        |pending_bytes: &mut Vec<u8>, pending_min_p: &mut Option<f32>, out: &mut Vec<TokenChar>| {
+            if pending_bytes.is_empty() {
+                return;
             }
-        }
-        pending.clear();
-    };
+            let min_p = pending_min_p.take();
+            for ch in String::from_utf8_lossy(pending_bytes).chars() {
+                if !ch.is_whitespace() {
+                    out.push(TokenChar {
+                        ch,
+                        confidence: min_p,
+                        is_lexical: ch.is_alphanumeric(),
+                    });
+                }
+            }
+            pending_bytes.clear();
+        };
 
     for token in tokens {
         let score = token
@@ -425,14 +423,16 @@ fn decode_token_chars(tokens: &[CrispToken]) -> Vec<TokenChar> {
             .filter(|value| value.is_finite())
             .map(|value| value.clamp(0.0, 1.0));
         if let Some(byte) = decode_byte_fallback_token(&token.text) {
-            pending_bytes.push((byte, score));
-            let raw: Vec<u8> = pending_bytes.iter().map(|&(b, _)| b).collect();
-            if std::str::from_utf8(&raw).is_ok() {
-                flush_pending(&mut pending_bytes, &mut out);
+            pending_bytes.push(byte);
+            if let Some(s) = score {
+                pending_min_p = Some(pending_min_p.map_or(s, |cur| cur.min(s)));
+            }
+            if std::str::from_utf8(&pending_bytes).is_ok() {
+                flush_pending(&mut pending_bytes, &mut pending_min_p, &mut out);
             }
             continue;
         }
-        flush_pending(&mut pending_bytes, &mut out);
+        flush_pending(&mut pending_bytes, &mut pending_min_p, &mut out);
         let token_has_alnum = token.text.chars().any(char::is_alphanumeric);
         for ch in token
             .text
@@ -446,7 +446,7 @@ fn decode_token_chars(tokens: &[CrispToken]) -> Vec<TokenChar> {
             });
         }
     }
-    flush_pending(&mut pending_bytes, &mut out);
+    flush_pending(&mut pending_bytes, &mut pending_min_p, &mut out);
     out
 }
 
@@ -759,23 +759,60 @@ fn download_and_extract_engine(
         .context("Failed to download CrispASR runtime")?;
     zip_temp.as_file_mut().rewind()?;
 
-    for bundled in flavor.files() {
+    let archive = zip_temp.as_file().try_clone()?;
+    futures_lite::future::block_on(extract_bundled_files(archive, flavor.files(), dir))
+}
+
+async fn extract_bundled_files(
+    archive: File,
+    files: &[BundledFile],
+    dir: &Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let reader = AsyncBufReader::new(SyncFile(archive));
+    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted())
+        .await
+        .context("Failed to open CrispASR archive")?;
+    let mut buffer = vec![0u8; 64 * 1024];
+
+    for bundled in files {
+        let entry_index = zip
+            .cdrs()
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                let name = entry.insecure_file_name.as_str()?;
+                let leaf = name.rsplit(['/', '\\']).next()?;
+                leaf.eq_ignore_ascii_case(bundled.name).then_some(index)
+            })
+            .with_context(|| format!("{} not found in CrispASR archive", bundled.name))?;
+
         let mut extracted_temp = NamedTempFile::new_in(dir)
             .with_context(|| format!("Failed to create temp file for {}", bundled.name))?;
-        futures_lite::future::block_on(extract_named_file(
-            zip_temp.as_file().try_clone()?,
-            bundled.name,
-            bundled.bytes,
-            extracted_temp.as_file_mut(),
-        ))?;
-        extracted_temp.as_file_mut().rewind()?;
-        let actual_len = extracted_temp.as_file().metadata()?.len();
+        let mut entry_reader = zip.file(entry_index).await?;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        loop {
+            let count = entry_reader.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            written = written.saturating_add(count as u64);
+            ensure!(
+                written <= bundled.bytes,
+                "{} exceeds expected size",
+                bundled.name
+            );
+            hasher.update(&buffer[..count]);
+            extracted_temp.as_file_mut().write_all(&buffer[..count])?;
+        }
         ensure!(
-            actual_len == bundled.bytes,
+            written == bundled.bytes,
             "{} size verification failed",
             bundled.name
         );
-        let actual_sha = mirror::sha256_reader(extracted_temp.as_file().try_clone()?)?;
+        let actual_sha = mirror::hex_lower(&hasher.finalize());
         ensure!(
             actual_sha == bundled.sha256,
             "{} hash verification failed",
@@ -786,45 +823,6 @@ fn download_and_extract_engine(
             .persist(dir.join(bundled.name))
             .map_err(|error| error.error)
             .with_context(|| format!("Failed to save {}", bundled.name))?;
-    }
-    Ok(())
-}
-
-async fn extract_named_file(
-    archive: File,
-    target_name: &str,
-    max_bytes: u64,
-    output: &mut File,
-) -> Result<()> {
-    let reader = AsyncBufReader::new(SyncFile(archive));
-    let mut zip = ZipArchiveReader::open_with_options(reader, ZipOptions::untrusted())
-        .await
-        .context("Failed to open CrispASR archive")?;
-    let entry_index = zip
-        .cdrs()
-        .iter()
-        .enumerate()
-        .find_map(|(index, entry)| {
-            let name = entry.insecure_file_name.as_str()?;
-            let leaf = name.rsplit(['/', '\\']).next()?;
-            leaf.eq_ignore_ascii_case(target_name).then_some(index)
-        })
-        .with_context(|| format!("{target_name} not found in CrispASR archive"))?;
-
-    let mut entry_reader = zip.file(entry_index).await?;
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut written = 0u64;
-    loop {
-        let count = entry_reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        written = written.saturating_add(count as u64);
-        ensure!(
-            written <= max_bytes,
-            "{target_name} exceeds expected size"
-        );
-        output.write_all(&buffer[..count])?;
     }
     Ok(())
 }

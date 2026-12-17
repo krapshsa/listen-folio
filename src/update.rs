@@ -830,11 +830,11 @@ fn parse_release_check(
             CHECKSUM_ASSET_NAMES.contains(&asset.name.as_str())
                 && is_trusted_release_url(&asset.browser_download_url, DOWNLOAD_URL_PREFIX)
         })
-        .map(|asset| (asset.name.clone(), asset.browser_download_url.clone()));
+        .map(|asset| (asset.name.as_str(), asset.browser_download_url.as_str()));
 
     let asset = release
         .assets
-        .into_iter()
+        .iter()
         .find(|asset| asset.name == WINDOWS_ASSET_NAME)
         .with_context(|| format!("GitHub Release missing {WINDOWS_ASSET_NAME}"))
         .map_err(|err| UpdateError::new(UpdateFailure::Generic, err))?;
@@ -845,19 +845,13 @@ fn parse_release_check(
         ));
     }
 
-    let sha256 = resolve_asset_sha256(
-        &asset,
-        checksum_asset
-            .as_ref()
-            .map(|(name, url)| (name.as_str(), url.as_str())),
-        fetch_checksum,
-    )?;
+    let sha256 = resolve_asset_sha256(asset, checksum_asset, fetch_checksum)?;
     let notes = release.body.as_deref().and_then(format_release_notes);
 
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         version: remote.display_string(),
         html_url,
-        download_url: asset.browser_download_url,
+        download_url: asset.browser_download_url.clone(),
         sha256,
         asset_size: asset.size.filter(|&size| size > 0),
         notes,

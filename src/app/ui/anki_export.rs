@@ -843,22 +843,16 @@ fn reconcile_stored_summary(
     if card_count == 0 {
         return;
     }
+    if was_included {
+        selected_folders.insert(entry.folder.clone());
+    }
     if let Some(existing) = summaries
         .iter_mut()
         .find(|item| item.entry.folder == entry.folder)
     {
         existing.card_count = card_count;
     } else {
-        summaries.insert(
-            0,
-            BatchTranscriptSummary {
-                entry: entry.clone(),
-                card_count,
-            },
-        );
-    }
-    if was_included {
-        selected_folders.insert(entry.folder);
+        summaries.insert(0, BatchTranscriptSummary { entry, card_count });
     }
 }
 

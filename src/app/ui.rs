@@ -693,7 +693,13 @@ fn phrase_suggestion_chip_base(
     suggestion: &super::dictionary::PhraseSuggestion,
     enabled: bool,
 ) -> Stateful<Div> {
-    let detail = if suggestion.headword != suggestion.surface.to_ascii_lowercase() {
+    let same_lower = suggestion.headword.len() == suggestion.surface.len()
+        && suggestion
+            .surface
+            .bytes()
+            .zip(suggestion.headword.bytes())
+            .all(|(s, h)| s.to_ascii_lowercase() == h);
+    let detail = if !same_lower {
         format!("{} ({})", suggestion.surface, suggestion.headword)
     } else {
         suggestion.surface.clone()

@@ -541,7 +541,6 @@ impl Workspace {
                             "cancel-retranscribe",
                             self.locale.text(cancel_label),
                         )
-                        .tab_index(0)
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.cancel_retranscribe(Some(window), cx);
                         })),
@@ -1484,7 +1483,6 @@ impl Workspace {
             .gap_2()
             .child(
                 outline_button(palette, "change-preview-url", self.locale.text(cancel_label))
-                    .tab_index(0)
                     .on_click(cx.listener(|view, _, _, cx| view.cancel_url_preview(cx))),
             )
             .child(

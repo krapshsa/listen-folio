@@ -319,6 +319,7 @@ impl InteractiveWordText {
             None
         };
         let mut layered_highlights = Vec::new();
+        let has_preview = preview_range.is_some();
         if let Some(range) = edit_range {
             layered_highlights.push((
                 range,
@@ -334,7 +335,7 @@ impl InteractiveWordText {
                     ..Default::default()
                 },
             ));
-        } else if let Some(range) = preview_range.clone() {
+        } else if let Some(range) = preview_range {
             layered_highlights.push((
                 range,
                 HighlightStyle {
@@ -376,7 +377,7 @@ impl InteractiveWordText {
         let active_covered = active_column.is_some_and(|column| {
             editing.is_some_and(|edit| {
                 column >= edit.span.start_column && column <= edit.span.end_column
-            }) || (preview_range.is_some()
+            }) || (has_preview
                 && phrase_preview.is_some_and(|span| span.contains(self.row, column)))
         });
         if !active_covered

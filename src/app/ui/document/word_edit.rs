@@ -255,35 +255,25 @@ impl Workspace {
 }
 
 fn expand_arrow_icon(direction: WordEditExpand, color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let pt = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
-            let mut path = PathBuilder::stroke(px(1.4));
-            match direction {
-                WordEditExpand::Previous => {
-                    path.move_to(pt(12.5, 8.0));
-                    path.line_to(pt(3.5, 8.0));
-                    path.move_to(pt(7.25, 4.25));
-                    path.line_to(pt(3.5, 8.0));
-                    path.line_to(pt(7.25, 11.75));
-                }
-                WordEditExpand::Next => {
-                    path.move_to(pt(3.5, 8.0));
-                    path.line_to(pt(12.5, 8.0));
-                    path.move_to(pt(8.75, 4.25));
-                    path.line_to(pt(12.5, 8.0));
-                    path.line_to(pt(8.75, 11.75));
-                }
+    crate::app::ui::stroke_icon(px(16.), px(1.4), color, move |path, origin| {
+        let pt = |x: f32, y: f32| origin + point(px(x), px(y));
+        match direction {
+            WordEditExpand::Previous => {
+                path.move_to(pt(12.5, 8.0));
+                path.line_to(pt(3.5, 8.0));
+                path.move_to(pt(7.25, 4.25));
+                path.line_to(pt(3.5, 8.0));
+                path.line_to(pt(7.25, 11.75));
             }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
+            WordEditExpand::Next => {
+                path.move_to(pt(3.5, 8.0));
+                path.line_to(pt(12.5, 8.0));
+                path.move_to(pt(8.75, 4.25));
+                path.line_to(pt(12.5, 8.0));
+                path.line_to(pt(8.75, 11.75));
             }
-        },
-    )
-    .size(px(16.))
-    .flex_shrink_0()
-    .into_any_element()
+        }
+    })
 }
 
 #[cfg(test)]
