@@ -1,4 +1,4 @@
-use rodio::Source;
+use rodio::{ChannelCount, SampleRate, Source};
 use std::{
     f32::consts::PI,
     sync::{
@@ -27,15 +27,15 @@ pub(super) fn clamp_speed(speed: f32) -> f32 {
 pub(super) struct StretchControl {
     speed_bits: AtomicU32,
     media_frames: AtomicU64,
-    sample_rate: u32,
+    sample_rate: SampleRate,
 }
 
 impl StretchControl {
-    pub(super) fn new(speed: f32, sample_rate: u32) -> Self {
+    pub(super) fn new(speed: f32, sample_rate: SampleRate) -> Self {
         Self {
             speed_bits: AtomicU32::new(clamp_speed(speed).to_bits()),
             media_frames: AtomicU64::new(0),
-            sample_rate: sample_rate.max(1),
+            sample_rate,
         }
     }
 
@@ -54,7 +54,7 @@ impl StretchControl {
 
     pub(super) fn position(&self) -> Duration {
         let frames = self.media_frames.load(Ordering::Relaxed);
-        Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate))
+        Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate.get()))
     }
 }
 
@@ -62,8 +62,9 @@ impl StretchControl {
 /// playback speed while preserving voice pitch and tracking exact source-media position.
 pub(super) struct TimeStretch<S> {
     source: S,
+    channel_count: ChannelCount,
     channels: usize,
-    sample_rate: u32,
+    sample_rate: SampleRate,
     total_duration: Option<Duration>,
     hop: usize,
     search: usize,
@@ -85,16 +86,19 @@ pub(super) struct TimeStretch<S> {
 
 impl<S: Source> TimeStretch<S> {
     pub(super) fn new(source: S, control: Arc<StretchControl>) -> Self {
-        let channels = usize::from(source.channels()).max(1);
-        let sample_rate = source.sample_rate().max(1);
+        let channel_count = source.channels();
+        let channels = usize::from(channel_count.get());
+        let sample_rate = source.sample_rate();
         let total_duration = source.total_duration();
-        let hop = ((u64::from(sample_rate) * u64::from(HOP_MS)) / 1000).max(16) as usize;
-        let search = ((u64::from(sample_rate) * u64::from(SEARCH_MS)) / 1000).max(4) as usize;
+        let hop = ((u64::from(sample_rate.get()) * u64::from(HOP_MS)) / 1000).max(16) as usize;
+        let search =
+            ((u64::from(sample_rate.get()) * u64::from(SEARCH_MS)) / 1000).max(4) as usize;
         let fade_in = (0..hop)
             .map(|i| 0.5 * (1.0 - (PI * i as f32 / hop as f32).cos()))
             .collect();
         Self {
             source,
+            channel_count,
             channels,
             sample_rate,
             total_duration,
@@ -340,11 +344,11 @@ impl<S: Source> Source for TimeStretch<S> {
         None
     }
 
-    fn channels(&self) -> u16 {
-        self.channels as u16
+    fn channels(&self) -> ChannelCount {
+        self.channel_count
     }
 
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> SampleRate {
         self.sample_rate
     }
 
@@ -356,26 +360,27 @@ impl<S: Source> Source for TimeStretch<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::TAU;
+    use std::{f32::consts::TAU, num::NonZero};
 
     struct SineSource {
         samples: Vec<f32>,
         index: usize,
-        sample_rate: u32,
-        channels: u16,
+        sample_rate: SampleRate,
+        channels: ChannelCount,
     }
 
     impl SineSource {
-        fn mono(freq_hz: f32, duration_secs: f32, sample_rate: u32) -> Self {
-            let count = (duration_secs * sample_rate as f32) as usize;
+        fn mono(freq_hz: f32, duration_secs: f32, sample_rate: SampleRate) -> Self {
+            let rate = sample_rate.get();
+            let count = (duration_secs * rate as f32) as usize;
             let samples = (0..count)
-                .map(|i| (TAU * freq_hz * i as f32 / sample_rate as f32).sin() * 0.5)
+                .map(|i| (TAU * freq_hz * i as f32 / rate as f32).sin() * 0.5)
                 .collect();
             Self {
                 samples,
                 index: 0,
                 sample_rate,
-                channels: 1,
+                channels: NonZero::new(1).unwrap(),
             }
         }
     }
@@ -395,17 +400,17 @@ mod tests {
             Some(self.samples.len().saturating_sub(self.index))
         }
 
-        fn channels(&self) -> u16 {
+        fn channels(&self) -> ChannelCount {
             self.channels
         }
 
-        fn sample_rate(&self) -> u32 {
+        fn sample_rate(&self) -> SampleRate {
             self.sample_rate
         }
 
         fn total_duration(&self) -> Option<Duration> {
             Some(Duration::from_secs_f64(
-                self.samples.len() as f64 / f64::from(self.sample_rate),
+                self.samples.len() as f64 / f64::from(self.sample_rate.get()),
             ))
         }
     }
@@ -423,7 +428,7 @@ mod tests {
 
     #[test]
     fn preserves_pitch_and_scales_duration_at_double_and_half_speed() {
-        let sample_rate = 16_000;
+        let sample_rate = NonZero::new(16_000).unwrap();
         let duration_secs = 2.0;
 
         for speed in [0.5f32, 1.0, 2.0, 3.0] {
@@ -433,7 +438,7 @@ mod tests {
                 Arc::clone(&control),
             );
             let output: Vec<f32> = stretch.collect();
-            let expected_len = (duration_secs / speed * sample_rate as f32) as usize;
+            let expected_len = (duration_secs / speed * sample_rate.get() as f32) as usize;
             let len_ratio = output.len() as f32 / expected_len as f32;
             assert!(
                 (0.92..=1.08).contains(&len_ratio),
@@ -441,7 +446,7 @@ mod tests {
                 output.len(),
                 expected_len
             );
-            let freq = estimate_frequency_hz(&output, sample_rate);
+            let freq = estimate_frequency_hz(&output, sample_rate.get());
             assert!(
                 (200.0..=240.0).contains(&freq),
                 "speed {speed}: estimated pitch {freq} Hz drifted from 220 Hz"
@@ -456,16 +461,17 @@ mod tests {
 
     #[test]
     fn handles_empty_short_and_dynamic_speed_changes() {
-        let empty_control = Arc::new(StretchControl::new(1.5, 16_000));
+        let rate = NonZero::new(16_000).unwrap();
+        let empty_control = Arc::new(StretchControl::new(1.5, rate));
         let empty = TimeStretch::new(
-            SineSource::mono(220.0, 0.0, 16_000),
+            SineSource::mono(220.0, 0.0, rate),
             Arc::clone(&empty_control),
         );
         assert_eq!(empty.count(), 0);
 
-        let control = Arc::new(StretchControl::new(1.0, 16_000));
+        let control = Arc::new(StretchControl::new(1.0, rate));
         let mut stretch = TimeStretch::new(
-            SineSource::mono(220.0, 1.5, 16_000),
+            SineSource::mono(220.0, 1.5, rate),
             Arc::clone(&control),
         );
         let mut samples = Vec::new();
@@ -486,12 +492,12 @@ mod tests {
 
     #[test]
     fn half_speed_near_eof_does_not_fade_from_silence() {
-        let sample_rate = 16_000;
+        let sample_rate = NonZero::new(16_000).unwrap();
         // 3500 frames (~218.75ms) leaves a partial tail near EOF at 0.5x speed.
         let source = SineSource {
             samples: vec![0.8; 3_500],
             index: 0,
-            channels: 1,
+            channels: NonZero::new(1).unwrap(),
             sample_rate,
         };
         let control = Arc::new(StretchControl::new(0.5, sample_rate));

@@ -1,15 +1,13 @@
 use super::open;
 use anyhow::{Context, Result, anyhow};
 use rodio::{
-    OutputStream, OutputStreamBuilder, Sink, Source,
+    DeviceSinkBuilder, MixerDeviceSink, Player as TrackPlayer, Source,
     cpal::{
         self,
-        traits::HostTrait,
+        traits::{DeviceTrait, HostTrait},
     },
     mixer::Mixer,
 };
-#[cfg(not(windows))]
-use rodio::cpal::traits::DeviceTrait;
 use std::{
     path::Path,
     sync::{
@@ -77,9 +75,9 @@ trait OutputStreamHandle {
     fn mixer(&self) -> &Mixer;
 }
 
-impl OutputStreamHandle for OutputStream {
+impl OutputStreamHandle for MixerDeviceSink {
     fn mixer(&self) -> &Mixer {
-        OutputStream::mixer(self)
+        Self::mixer(self)
     }
 }
 
@@ -97,35 +95,19 @@ trait OutputBackend {
     ) -> Result<Self::Stream>;
 }
 
-#[cfg(windows)]
-#[derive(Clone, PartialEq, Eq)]
-struct SystemDeviceId(cpal::platform::WasapiDevice);
-
-#[cfg(not(windows))]
-#[derive(Clone, PartialEq, Eq)]
-struct SystemDeviceId(Option<String>);
-
 struct SystemOutput;
 
 impl OutputBackend for SystemOutput {
     type Device = cpal::Device;
-    type DeviceId = SystemDeviceId;
-    type Stream = OutputStream;
+    type DeviceId = Option<cpal::DeviceId>;
+    type Stream = MixerDeviceSink;
 
     fn default_output_device(&self) -> Option<Self::Device> {
         cpal::default_host().default_output_device()
     }
 
     fn device_id(&self, device: &Self::Device) -> Self::DeviceId {
-        #[cfg(windows)]
-        {
-            let cpal::platform::DeviceInner::Wasapi(wasapi) = device.as_inner();
-            SystemDeviceId(wasapi.clone())
-        }
-        #[cfg(not(windows))]
-        {
-            SystemDeviceId(device.name().ok())
-        }
+        device.id().ok()
     }
 
     fn open_device(
@@ -133,10 +115,10 @@ impl OutputBackend for SystemOutput {
         device: &Self::Device,
         health: Arc<StreamHealth>,
     ) -> Result<Self::Stream> {
-        let mut stream = OutputStreamBuilder::from_device(device.clone())
+        let mut stream = DeviceSinkBuilder::from_device(device.clone())
             .context("Failed to configure audio output device")?
             .with_error_callback(move |err| health.mark_failed(err.to_string()))
-            .open_stream_or_fallback()
+            .open_sink_or_fallback()
             .context("Failed to open audio output stream")?;
         stream.log_on_drop(false);
         Ok(stream)
@@ -157,7 +139,7 @@ struct RecoveryState {
 struct PlaybackEngine<B: OutputBackend> {
     backend: B,
     output: ActiveStream<B::Stream, B::DeviceId>,
-    sink: Sink,
+    sink: TrackPlayer,
     offset: Duration,
     speed: f32,
     stretch: Arc<StretchControl>,
@@ -472,7 +454,7 @@ fn build_stretched_sink<S: OutputStreamHandle>(
     start: Duration,
     speed: f32,
     play: bool,
-) -> Result<(Sink, Arc<StretchControl>)> {
+) -> Result<(TrackPlayer, Arc<StretchControl>)> {
     let mut source = open(path)?;
     if !start.is_zero() {
         source
@@ -481,7 +463,7 @@ fn build_stretched_sink<S: OutputStreamHandle>(
     }
     let control = Arc::new(StretchControl::new(speed, source.sample_rate()));
     let stretched = TimeStretch::new(source, Arc::clone(&control));
-    let sink = Sink::connect_new(stream.mixer());
+    let sink = TrackPlayer::connect_new(stream.mixer());
     sink.pause();
     sink.append(stretched);
     if play {
@@ -496,6 +478,7 @@ mod tests {
     use rodio::mixer::{MixerSource, mixer};
     use std::{
         collections::{HashMap, HashSet},
+        num::NonZero,
         path::PathBuf,
     };
 
@@ -596,7 +579,8 @@ mod tests {
             if state.failing_devices.contains(device) {
                 return Err(anyhow!("Mock device {device} failed to open"));
             }
-            let (mixer_handle, mixer_source) = mixer(2, 44_100);
+            let (mixer_handle, mixer_source) =
+                mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
             state.streams.insert(
                 *device,
                 MockStreamSlot {
@@ -636,9 +620,10 @@ mod tests {
     #[test]
     fn dropping_mixer_source_leaves_sink_non_empty() {
         let path = test_mp3_path();
-        let (mixer_handle, mut mixer_source) = mixer(2, 44_100);
+        let (mixer_handle, mut mixer_source) =
+            mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
         let source = open(&path).unwrap();
-        let sink = Sink::connect_new(&mixer_handle);
+        let sink = TrackPlayer::connect_new(&mixer_handle);
         sink.append(source);
         sink.play();
 
