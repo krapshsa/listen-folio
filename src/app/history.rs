@@ -377,24 +377,24 @@ impl Entry {
     pub(super) fn update_vocabulary<'a>(
         &self,
         pending: impl Iterator<Item = &'a Lookup>,
-        removed: Option<(usize, usize)>,
+        removed: Option<WordSpan>,
     ) -> Result<Vec<Lookup>> {
         let (_lock, _) = self.lock_history_verified(
             "Transcript changed on disk; reopen ListenFolio and try again.",
         )?;
         let mut saved = self.load_vocabulary()?;
         let previous_len = saved.len();
-        saved.retain(|lookup| Some(lookup.position()) != removed);
+        saved.retain(|lookup| !removed.is_some_and(|rem| lookup.span().overlaps(rem)));
         let removed_from_disk = saved.len() != previous_len;
         let mut changed = false;
         for incoming in pending {
-            if Some(incoming.position()) == removed {
+            let incoming_span = incoming.span();
+            if removed.is_some_and(|rem| incoming_span.overlaps(rem)) {
                 continue;
             }
             if saved.iter().any(|existing| existing == incoming) {
                 continue;
             }
-            let incoming_span = incoming.span();
             let mut replaced = false;
             let mut index = 0;
             while index < saved.len() {
@@ -1486,7 +1486,7 @@ mod tests {
         ]))?;
         entry.update_vocabulary(lookups[..3].iter(), None)?;
 
-        entry.update_vocabulary(lookups[3..].iter(), Some((0, 1)))?;
+        entry.update_vocabulary(lookups[3..].iter(), Some(WordSpan::single(0, 1)))?;
 
         let positions: Vec<_> = entry
             .load_vocabulary()?
@@ -2052,6 +2052,24 @@ mod tests {
         let collapsed = entry3.update_vocabulary(std::iter::once(&phrase), None)?;
         assert_eq!(collapsed, vec![word_zero, phrase, word_five]);
         assert_eq!(entry3.load_vocabulary()?, collapsed);
+
+        let entry4 = archived_entry(sandbox.path())?;
+        let stale_tail = Lookup::single(0, 3, "up".into());
+        entry4.update_vocabulary(std::iter::once(&stale_tail), None)?;
+        let leftward_phrase = Lookup::from_span(
+            WordSpan {
+                row: 0,
+                start_column: 1,
+                end_column: 3,
+            },
+            "picked it up".into(),
+        );
+        let after_delete = entry4.update_vocabulary(
+            std::iter::once(&leftward_phrase),
+            Some(leftward_phrase.span()),
+        )?;
+        assert!(after_delete.is_empty());
+        assert!(entry4.load_vocabulary()?.is_empty());
         Ok(())
     }
 

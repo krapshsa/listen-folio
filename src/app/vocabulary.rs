@@ -11,8 +11,8 @@ use std::sync::Arc;
 pub(super) struct SyncState {
     generation: u64,
     pub(super) in_flight: bool,
-    in_flight_removal: Option<(usize, usize)>,
-    pending_removals: Vec<(usize, usize)>,
+    in_flight_removal: Option<WordSpan>,
+    pending_removals: Vec<WordSpan>,
 }
 
 impl SyncState {
@@ -23,17 +23,17 @@ impl SyncState {
         self.pending_removals.clear();
     }
 
-    fn queue_removal(&mut self, position: (usize, usize)) -> bool {
-        if self.in_flight_removal == Some(position) || self.pending_removals.contains(&position) {
+    fn queue_removal(&mut self, span: WordSpan) -> bool {
+        if self.in_flight_removal == Some(span) || self.pending_removals.contains(&span) {
             return false;
         }
-        self.pending_removals.push(position);
+        self.pending_removals.push(span);
         true
     }
 
-    fn requeue_failed_removal(&mut self, position: (usize, usize)) {
-        if self.in_flight_removal != Some(position) && !self.pending_removals.contains(&position) {
-            self.pending_removals.insert(0, position);
+    fn requeue_failed_removal(&mut self, span: WordSpan) {
+        if self.in_flight_removal != Some(span) && !self.pending_removals.contains(&span) {
+            self.pending_removals.insert(0, span);
         }
     }
 }
@@ -207,7 +207,7 @@ pub(super) fn remap_lookups_after_split(
 struct SyncRequest {
     entry: super::history::Entry,
     pending: Vec<Lookup>,
-    removed: Option<(usize, usize)>,
+    removed: Option<WordSpan>,
     failure: StorageError,
 }
 
@@ -215,7 +215,7 @@ struct SyncOutcome {
     generation: u64,
     saved: anyhow::Result<Vec<Lookup>>,
     failure: StorageError,
-    removed: Option<(usize, usize)>,
+    removed: Option<WordSpan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,10 +325,16 @@ impl Workspace {
     ) {
         self.ensure_dictionaries_loaded(cx);
         let position = (row, column);
-        self.vocabulary_sync.pending_removals.retain(|&queued| queued != position);
+        let span = WordSpan::single(row, column);
+        self.vocabulary_sync
+            .pending_removals
+            .retain(|queued| !queued.overlaps(span));
         if let Some(index) = self.card_index_covering(row, column) {
-            let card_position = self.vocabulary[index].lookup.position();
-            self.vocabulary_sync.pending_removals.retain(|&queued| queued != card_position);
+            let card_span = self.vocabulary[index].lookup.span();
+            let card_position = card_span.row_and_start();
+            self.vocabulary_sync
+                .pending_removals
+                .retain(|queued| !queued.overlaps(card_span));
             self.vocabulary_selection = Some(card_position);
             self.vocabulary_scroll.scroll_to_top_of_item(index);
             self.open_vocabulary_panel(window, cx);
@@ -345,7 +351,6 @@ impl Workspace {
         ) else {
             return;
         };
-        let span = WordSpan::single(row, column);
         let suggestions = self.suggestions_for_span(span);
         self.vocabulary.push(Card {
             lookup: Lookup::single(row, column, text),
@@ -374,7 +379,7 @@ impl Workspace {
         if self
             .vocabulary_sync
             .in_flight_removal
-            .is_some_and(|(row, col)| span.contains(row, col))
+            .is_some_and(|active| active.overlaps(span))
         {
             return;
         }
@@ -395,7 +400,7 @@ impl Workspace {
         };
         self.vocabulary_sync
             .pending_removals
-            .retain(|&(row, col)| !span.contains(row, col));
+            .retain(|queued| !queued.overlaps(span));
 
         let mut insert_at = self.card_index(card_position);
         let mut index = 0;
@@ -545,11 +550,11 @@ impl Workspace {
         self.vocabulary_selection = self
             .vocabulary_selection
             .and_then(|position| remap_position_after_merge(position, span));
-        self.vocabulary_sync.pending_removals.retain_mut(|position| {
-            let Some(next) = remap_position_after_merge(*position, span) else {
+        self.vocabulary_sync.pending_removals.retain_mut(|queued| {
+            let Some(next) = remap_span_after_merge(*queued, span) else {
                 return false;
             };
-            *position = next;
+            *queued = next;
             true
         });
         self.vocabulary_sync.generation = self.vocabulary_sync.generation.wrapping_add(1);
@@ -572,10 +577,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.phrase_popover = None;
+        let span = self
+            .card_index(position)
+            .map(|index| self.vocabulary[index].lookup.span())
+            .unwrap_or_else(|| WordSpan::single(position.0, position.1));
         if self.active_entry.is_some() {
-            if self.vocabulary_sync.in_flight_removal != Some(position) {
-                self.vocabulary_sync.queue_removal(position);
-            }
+            self.vocabulary_sync.queue_removal(span);
             self.flush_vocabulary_sync(Some(window), cx);
         } else if let Some(index) = self.card_index(position) {
             self.vocabulary.remove(index);
@@ -587,7 +594,7 @@ impl Workspace {
     }
 
     fn next_vocabulary_sync(&mut self) -> Option<SyncRequest> {
-        if self.saving_document || !self.vocabulary_sync_gate().allows_io() {
+        if !self.vocabulary_sync_gate().allows_io() {
             return None;
         }
         let entry = self.active_entry.clone()?;
@@ -596,7 +603,11 @@ impl Workspace {
         } else {
             Some(self.vocabulary_sync.pending_removals.remove(0))
         };
-        let pending: Vec<Lookup> = self.unsaved_lookups().cloned().collect();
+        let pending: Vec<Lookup> = self
+            .unsaved_lookups()
+            .filter(|lookup| !removed.is_some_and(|rem| lookup.span().overlaps(rem)))
+            .cloned()
+            .collect();
         if removed.is_none() && pending.is_empty() {
             return None;
         }
@@ -714,7 +725,7 @@ impl Workspace {
         &mut self,
         saved: anyhow::Result<Vec<Lookup>>,
         failure: StorageError,
-        removed: Option<(usize, usize)>,
+        removed: Option<WordSpan>,
     ) {
         let saved = match saved {
             Ok(saved) => saved,
@@ -740,9 +751,8 @@ impl Workspace {
         let still_unsaved: Vec<Card> = std::mem::take(&mut self.vocabulary)
             .into_iter()
             .filter(|card| {
-                let position = card.lookup.position();
                 !card.persisted
-                    && Some(position) != removed
+                    && !removed.is_some_and(|rem| card.lookup.span().overlaps(rem))
                     && !saved.iter().any(|item| item == &card.lookup)
             })
             .collect();
@@ -785,8 +795,8 @@ mod tests {
     fn sync_state_reset_advances_generation_and_clears_inflight_queue() {
         let mut sync = SyncState {
             in_flight: true,
-            in_flight_removal: Some((0, 2)),
-            pending_removals: vec![(0, 1)],
+            in_flight_removal: Some(WordSpan::single(0, 2)),
+            pending_removals: vec![WordSpan::single(0, 1)],
             ..SyncState::default()
         };
         let previous = sync.generation;
@@ -801,23 +811,30 @@ mod tests {
 
     #[test]
     fn sync_state_deduplicates_inflight_removal_and_requeues_failed_removal_once() {
+        let span2 = WordSpan::single(0, 2);
+        let span3 = WordSpan {
+            row: 0,
+            start_column: 3,
+            end_column: 4,
+        };
+        let span5 = WordSpan::single(0, 5);
         let mut sync = SyncState {
             in_flight: true,
-            in_flight_removal: Some((0, 2)),
-            pending_removals: vec![(0, 3)],
+            in_flight_removal: Some(span2),
+            pending_removals: vec![span3],
             ..SyncState::default()
         };
 
-        assert!(!sync.queue_removal((0, 2)));
-        assert!(!sync.queue_removal((0, 3)));
-        assert!(sync.queue_removal((0, 4)));
-        assert_eq!(sync.pending_removals, vec![(0, 3), (0, 4)]);
+        assert!(!sync.queue_removal(span2));
+        assert!(!sync.queue_removal(span3));
+        assert!(sync.queue_removal(span5));
+        assert_eq!(sync.pending_removals, vec![span3, span5]);
 
         sync.in_flight = false;
         sync.in_flight_removal = None;
-        sync.requeue_failed_removal((0, 2));
-        sync.requeue_failed_removal((0, 2));
-        assert_eq!(sync.pending_removals, vec![(0, 2), (0, 3), (0, 4)]);
+        sync.requeue_failed_removal(span2);
+        sync.requeue_failed_removal(span2);
+        assert_eq!(sync.pending_removals, vec![span2, span3, span5]);
     }
 
     #[test]
@@ -1071,14 +1088,13 @@ mod tests {
             Lookup::single(0, 3, "up".into()),
             Lookup::single(0, 4, "quickly.".into()),
         ];
-        let removed: Option<(usize, usize)> = None;
+        let removed: Option<WordSpan> = None;
 
         let still_unsaved: Vec<Card> = current_cards
             .into_iter()
             .filter(|card| {
-                let position = card.lookup.position();
                 !card.persisted
-                    && Some(position) != removed
+                    && !removed.is_some_and(|rem| card.lookup.span().overlaps(rem))
                     && !stale_saved.iter().any(|item| item == &card.lookup)
             })
             .collect();
