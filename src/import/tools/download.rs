@@ -199,9 +199,13 @@ fn update_check_agent() -> ureq::Agent {
     mirror::http_agent(Duration::from_secs(8), Duration::from_secs(12))
 }
 
-fn read_bounded_text(response: ureq::Response, limit: u64) -> Result<String> {
+fn read_bounded_text(response: mirror::HttpResponse, limit: u64) -> Result<String> {
     let mut text = String::new();
-    response.into_reader().take(limit).read_to_string(&mut text)?;
+    response
+        .into_body()
+        .into_reader()
+        .take(limit)
+        .read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -213,7 +217,7 @@ fn fetch_github_json(agent: &ureq::Agent, url: &str) -> Result<String> {
     read_bounded_text(
         agent
             .get(url)
-            .set("Accept", "application/vnd.github+json")
+            .header("Accept", "application/vnd.github+json")
             .call()?,
         512 * 1024,
     )

@@ -681,12 +681,16 @@ fn process_is_alive(_pid: u32) -> bool {
 }
 
 fn updater_http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    ureq::Agent::config_builder()
         .user_agent(concat!("ListenFolio/", env!("CARGO_PKG_VERSION")))
-        .timeout_connect(connect_timeout)
-        .timeout_read(read_timeout)
-        .redirects(0)
+        .tls_config(mirror::tls_config())
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_response(Some(read_timeout))
+        .timeout_per_read(Some(read_timeout))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .build()
+        .into()
 }
 
 fn resolve_https_redirect(current: &str, location: &str) -> Result<String> {
@@ -703,32 +707,31 @@ fn get_https_following_redirects(
     agent: &ureq::Agent,
     initial_url: &str,
     headers: &[(&str, &str)],
-) -> std::result::Result<ureq::Response, UpdateError> {
+) -> std::result::Result<mirror::HttpResponse, UpdateError> {
     let mut current = initial_url.to_owned();
     for _ in 0..=MAX_UPDATE_REDIRECTS {
         let mut request = agent.get(&current);
         for &(name, value) in headers {
-            request = request.set(name, value);
+            request = request.header(name, value);
         }
         let response = request.call().map_err(|error| match error {
-            ureq::Error::Status(status @ (403 | 429), _) => UpdateError::with_status(
+            ureq::Error::StatusCode(status @ (403 | 429)) => UpdateError::with_status(
                 UpdateFailure::RateLimited,
                 status,
                 anyhow!("GitHub returned rate-limit status {status}"),
             ),
-            ureq::Error::Status(status, _) => UpdateError::with_status(
+            ureq::Error::StatusCode(status) => UpdateError::with_status(
                 UpdateFailure::Generic,
                 status,
                 anyhow!("GitHub returned HTTP status {status}"),
             ),
-            ureq::Error::Transport(transport) => UpdateError::new(
+            other => UpdateError::new(
                 UpdateFailure::Network,
-                anyhow!("Connection failed: {transport}"),
+                anyhow!("Connection failed: {other}"),
             ),
         })?;
-        if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
-            let location = response
-                .header("location")
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let location = mirror::header_str(&response, "location")
                 .context("Update redirect response missing Location header")
                 .map_err(|err| UpdateError::new(UpdateFailure::Integrity, err))?;
             current = resolve_https_redirect(&current, location)
@@ -767,6 +770,7 @@ fn fetch_latest_release_json(
     };
     let mut body = String::new();
     response
+        .into_body()
         .into_reader()
         .take(512 * 1024)
         .read_to_string(&mut body)
@@ -782,6 +786,7 @@ fn fetch_checksum_text(
     let response = get_https_following_redirects(agent, url, &[])?;
     let mut text = String::new();
     response
+        .into_body()
         .into_reader()
         .take(64 * 1024)
         .read_to_string(&mut text)

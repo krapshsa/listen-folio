@@ -97,12 +97,35 @@ pub struct StreamDownload<'a> {
     pub read_timeout: Duration,
 }
 
-pub fn http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(connect_timeout)
-        .timeout_read(read_timeout)
+pub type HttpResponse = ureq::http::Response<ureq::Body>;
+
+pub fn tls_config() -> ureq::tls::TlsConfig {
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    #[expect(
+        deprecated,
+        reason = "ring avoids aws-lc-sys CMake and NASM build prerequisites on Windows"
+    )]
+    let provider =
+        PROVIDER.get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::clone(provider))
         .build()
+}
+
+pub fn header_str<'a>(response: &'a HttpResponse, name: &str) -> Option<&'a str> {
+    response.headers().get(name).and_then(|value| value.to_str().ok())
+}
+
+pub fn http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
+        .tls_config(tls_config())
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_response(Some(read_timeout))
+        .timeout_per_read(Some(read_timeout))
+        .build()
+        .into()
 }
 
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -315,12 +338,11 @@ impl<'a> DownloadState<'a> {
 
     fn update_total_from_header(
         &mut self,
-        response: &ureq::Response,
+        response: &HttpResponse,
         constraint: LengthConstraint,
     ) -> Result<()> {
         if let LengthConstraint::AtMost(limit) = constraint {
-            let total = response
-                .header("Content-Length")
+            let total = header_str(response, "Content-Length")
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|&size| size > 0);
             if let Some(size) = total {
@@ -468,8 +490,7 @@ pub fn download_stream(
         .call()
         .context("Failed to connect to download file")?;
     let total = spec.known_total.or_else(|| {
-        response
-            .header("Content-Length")
+        header_str(&response, "Content-Length")
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|&size| size > 0)
     });
@@ -494,7 +515,7 @@ pub fn download_stream(
         hash: hasher.as_mut(),
         last_update: &mut last_update,
     };
-    sink.copy_from(response.into_reader(), on_progress)
+    sink.copy_from(response.into_body().into_reader(), on_progress)
         .map_err(|error| match error {
             StreamError::Read(error) | StreamError::Fatal(error) => error,
         })?;
@@ -526,8 +547,8 @@ fn download_with_resume(
         if state.received == 0 {
             state.update_total_from_header(&response, request.constraint)?;
             on_progress(0, state.known_total);
-        } else if response.status() == 206 {
-            validate_content_range(response.header("Content-Range"), state.received)?;
+        } else if response.status().as_u16() == 206 {
+            validate_content_range(header_str(&response, "Content-Range"), state.received)?;
         } else {
             state.reset()?;
             state.update_total_from_header(&response, request.constraint)?;
@@ -535,7 +556,7 @@ fn download_with_resume(
         }
 
         let started_offset = state.received;
-        let outcome = state.append_stream(response.into_reader(), on_progress);
+        let outcome = state.append_stream(response.into_body().into_reader(), on_progress);
         let made_progress = state.received > started_offset;
         match outcome {
             Ok(()) if state.is_complete() || state.known_total.is_none() => break,
@@ -593,15 +614,15 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
     let range = format!("bytes=0-{}", limit.saturating_sub(1));
     let response = agent
         .get(url)
-        .set("Range", &range)
-        .set("Accept-Encoding", "identity")
+        .header("Range", &range)
+        .header("Accept-Encoding", "identity")
         .call()?;
     ensure!(
-        matches!(response.status(), 200 | 206),
+        matches!(response.status().as_u16(), 200 | 206),
         "Unexpected speed probe status code: {}",
         response.status()
     );
-    let mut reader = response.into_reader().take(limit);
+    let mut reader = response.into_body().into_reader().take(limit);
     let mut buffer = [0u8; 32 * 1024];
     let mut total = 0u64;
     loop {
@@ -615,10 +636,10 @@ fn probe_range(url: &str, limit: u64) -> Result<(u64, Duration)> {
     Ok((total, started.elapsed()))
 }
 
-fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<ureq::Response> {
-    let mut request = agent.get(url).set("Accept-Encoding", "identity");
+fn open_stream(agent: &ureq::Agent, url: &str, offset: u64) -> Result<HttpResponse> {
+    let mut request = agent.get(url).header("Accept-Encoding", "identity");
     if offset > 0 {
-        request = request.set("Range", &format!("bytes={offset}-"));
+        request = request.header("Range", &format!("bytes={offset}-"));
     }
     request.call().context("Failed to connect to download file")
 }

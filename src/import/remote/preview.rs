@@ -369,13 +369,20 @@ fn build_preview_items(
         .as_ref()
         .and_then(|_| root.title.clone().or_else(|| root.description.clone()));
     let entries = entries.unwrap_or_else(|| vec![Some(root)]);
-    let thumbnail_agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .redirects(0)
-        .resolver(PublicIpResolver)
+    let thumbnail_config = ureq::Agent::config_builder()
+        .tls_config(crate::mirror::tls_config())
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .build();
+    let thumbnail_agent = ureq::Agent::with_parts(
+        thumbnail_config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicIpResolver,
+    );
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         ensure!(!control.cancelled(), "Preview cancelled");
@@ -760,18 +767,39 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+#[derive(Debug)]
 struct PublicIpResolver;
 
-impl ureq::Resolver for PublicIpResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+impl PublicIpResolver {
+    #[cfg(test)]
+    fn resolve_netloc(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
         let addrs: Vec<std::net::SocketAddr> =
             std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+        Self::ensure_all_public(&addrs)?;
+        Ok(addrs)
+    }
+
+    fn ensure_all_public(addrs: &[std::net::SocketAddr]) -> std::io::Result<()> {
         if addrs.is_empty() || !addrs.iter().all(|addr| is_public_ip(addr.ip())) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "blocked non-public thumbnail address",
             ));
         }
+        Ok(())
+    }
+}
+
+impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        Self::ensure_all_public(&addrs).map_err(ureq::Error::Io)?;
         Ok(addrs)
     }
 }
@@ -796,14 +824,15 @@ fn fetch_thumbnail(
                 return None;
             }
         };
-        if (300..400).contains(&response.status()) {
-            let location = response.header("location")?;
+        if (300..400).contains(&response.status().as_u16()) {
+            let location = crate::mirror::header_str(&response, "location")?;
             let next = parsed.join(location).ok()?;
             current = next.into();
             continue;
         }
         let mut bytes = Vec::new();
         if let Err(error) = response
+            .into_body()
             .into_reader()
             .take(MAX_THUMBNAIL_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -1156,8 +1185,6 @@ mod tests {
 
     #[test]
     fn public_ip_resolver_blocks_special_use_ranges_and_allows_public_ips() {
-        use ureq::Resolver as _;
-
         for blocked in [
             "0.1.2.3",
             "192.0.0.1",
@@ -1177,9 +1204,9 @@ mod tests {
             assert!(is_public_ip(ip), "expected public IP to be allowed: {allowed}");
         }
 
-        let err = PublicIpResolver.resolve("127.0.0.1:443").unwrap_err();
+        let err = PublicIpResolver::resolve_netloc("127.0.0.1:443").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        let ok = PublicIpResolver.resolve("1.1.1.1:443").unwrap();
+        let ok = PublicIpResolver::resolve_netloc("1.1.1.1:443").unwrap();
         assert_eq!(ok.len(), 1);
     }
 }

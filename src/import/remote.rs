@@ -459,23 +459,20 @@ pub(super) fn download_mp3(
     let path = directory.path().join("audio.mp3");
     let response = crate::mirror::http_agent(Duration::from_secs(10), Duration::from_secs(10))
         .get(url.as_str())
-        .set("Accept-Encoding", "identity")
+        .header("Accept-Encoding", "identity")
         .call()
         .map_err(|error| match error {
-            ureq::Error::Status(status, _) => anyhow::anyhow!("MP3 server returned HTTP {status}"),
-            ureq::Error::Transport(transport) => {
-                anyhow::anyhow!("Failed to connect for MP3 download ({:?})", transport.kind())
-            }
+            ureq::Error::StatusCode(status) => anyhow::anyhow!("MP3 server returned HTTP {status}"),
+            other => anyhow::anyhow!("Failed to connect for MP3 download ({other})"),
         })?;
-    let compressed = response.header("Content-Encoding").is_some_and(|value| {
+    let compressed = crate::mirror::header_str(&response, "Content-Encoding").is_some_and(|value| {
         let trimmed = value.trim();
         !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
     });
     let total = if compressed {
         None
     } else {
-        response
-            .header("Content-Length")
+        crate::mirror::header_str(&response, "Content-Length")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|&bytes| bytes > 0)
     };
@@ -489,7 +486,7 @@ pub(super) fn download_mp3(
         downloaded: 0,
         total,
     });
-    let mut body = response.into_reader();
+    let mut body = response.into_body().into_reader();
     let mut file = File::create(&path).context("Failed to create temporary MP3 file")?;
     let mut buffer = [0; 64 * 1024];
     let mut downloaded = 0u64;
