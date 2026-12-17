@@ -165,7 +165,7 @@ impl Workspace {
                 )
             })
             .when(!self.is_overlay_video(), |page| {
-                page.when(self.has_video(), |page| {
+                page.when(self.shows_video(), |page| {
                     let bounds = self.inline_video_size(layout.content_width, window);
                     page.child(
                         document_width()
@@ -934,6 +934,7 @@ impl Workspace {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()

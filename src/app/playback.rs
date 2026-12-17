@@ -23,6 +23,7 @@ pub(super) struct VideoPlaybackFeedback {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) enum VideoSize {
+    Hidden,
     #[default]
     Small,
     Medium,
@@ -30,10 +31,11 @@ pub(in crate::app) enum VideoSize {
 }
 
 impl VideoSize {
-    pub(super) const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+    pub(super) const ALL: [Self; 4] = [Self::Hidden, Self::Small, Self::Medium, Self::Large];
 
     pub(super) const fn as_config(self) -> Option<&'static str> {
         match self {
+            Self::Hidden => Some("hidden"),
             Self::Small => Some("small"),
             Self::Medium => Some("medium"),
             Self::Large => None,
@@ -43,26 +45,33 @@ impl VideoSize {
     pub(super) fn from_config(raw: &str) -> Option<Self> {
         const LEGACY_OVERLAY_VIDEO_SIZE: &str = "large";
         match raw.trim() {
+            "hidden" => Some(Self::Hidden),
             "small" => Some(Self::Small),
             "medium" | LEGACY_OVERLAY_VIDEO_SIZE => Some(Self::Medium),
             _ => None,
         }
     }
 
+    pub(super) const fn shows_video(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
     pub(super) const fn is_overlay(self) -> bool {
         matches!(self, Self::Medium | Self::Large)
     }
 
-    const fn quality(self) -> video::Quality {
+    pub(super) const fn quality(self) -> Option<video::Quality> {
         match self {
-            Self::Small => video::Quality::Compact,
-            Self::Medium => video::Quality::Large,
-            Self::Large => video::Quality::Fullscreen,
+            Self::Hidden => None,
+            Self::Small => Some(video::Quality::Compact),
+            Self::Medium => Some(video::Quality::Large),
+            Self::Large => Some(video::Quality::Fullscreen),
         }
     }
 
     pub(super) const fn label(self) -> Text {
         match self {
+            Self::Hidden => Text::VideoSizeHidden,
             Self::Small => Text::VideoSizeSmall,
             Self::Medium => Text::VideoSizeMedium,
             Self::Large => Text::VideoSizeLarge,
@@ -71,6 +80,7 @@ impl VideoSize {
 
     pub(super) const fn tooltip(self) -> Text {
         match self {
+            Self::Hidden => Text::VideoSizeHiddenTip,
             Self::Small => Text::VideoSizeSmallTip,
             Self::Medium => Text::VideoSizeMediumTip,
             Self::Large => Text::VideoSizeLargeTip,
@@ -167,7 +177,8 @@ impl Workspace {
         };
         self.video_feedback = None;
         let path = &audio.path;
-        let show_video_feedback = target.is_none() && audio.video.is_some();
+        let show_video_feedback =
+            target.is_none() && audio.video.is_some() && self.video_size.shows_video();
         let was_playing = self.player.as_ref().is_some_and(Player::playing);
         let duration = self.playback_duration();
         let target = target.or_else(|| {
@@ -289,8 +300,10 @@ impl Workspace {
     fn spawn_video_decoder(&mut self, at: Duration, cx: &mut Context<Self>) {
         self.video_decoder = None;
         self.video_error = None;
-        if let Some(path) = self.audio.as_ref().and_then(|audio| audio.video.as_deref()) {
-            match video::Decoder::start(path, at, self.video_size.quality()) {
+        if let Some(quality) = self.video_size.quality()
+            && let Some(path) = self.audio.as_ref().and_then(|audio| audio.video.as_deref())
+        {
+            match video::Decoder::start(path, at, quality) {
                 Ok(decoder) => self.video_decoder = Some(decoder),
                 Err(error) => self.video_failed(&error),
             }
@@ -338,6 +351,10 @@ impl Workspace {
         self.audio
             .as_ref()
             .is_some_and(|audio| audio.video.is_some())
+    }
+
+    pub(super) fn shows_video(&self) -> bool {
+        self.has_video() && self.video_size.shows_video()
     }
 
     pub(super) fn is_overlay_video(&self) -> bool {
@@ -421,11 +438,21 @@ impl Workspace {
     }
 
     fn sync_video_quality(&mut self, cx: &mut Context<Self>) {
-        if !self.has_video()
-            || self
-                .video_decoder
-                .as_ref()
-                .is_some_and(|decoder| decoder.quality() == self.video_size.quality())
+        if !self.has_video() {
+            return;
+        }
+        let Some(quality) = self.video_size.quality() else {
+            self.video_decoder = None;
+            self.clear_video_frame(cx);
+            self.video_error = None;
+            self.video_feedback = None;
+            self.sync_activity_timer(cx);
+            return;
+        };
+        if self
+            .video_decoder
+            .as_ref()
+            .is_some_and(|decoder| decoder.quality() == quality)
         {
             return;
         }

@@ -2483,13 +2483,20 @@ mod tests {
 
     #[test]
     fn parses_saved_video_size_presets() {
+        assert_eq!(VideoSize::from_config("hidden\n"), Some(VideoSize::Hidden));
         assert_eq!(VideoSize::from_config("small\n"), Some(VideoSize::Small));
         assert_eq!(VideoSize::from_config("medium"), Some(VideoSize::Medium));
         assert_eq!(VideoSize::from_config("large "), Some(VideoSize::Medium));
         assert_eq!(VideoSize::from_config("invalid"), None);
+        assert_eq!(VideoSize::Hidden.as_config(), Some("hidden"));
         assert_eq!(VideoSize::Small.as_config(), Some("small"));
         assert_eq!(VideoSize::Medium.as_config(), Some("medium"));
         assert_eq!(VideoSize::Large.as_config(), None);
+        assert!(!VideoSize::Hidden.shows_video());
+        assert!(!VideoSize::Hidden.is_overlay());
+        assert!(VideoSize::Hidden.quality().is_none());
+        assert!(VideoSize::Small.shows_video());
+        assert!(VideoSize::Small.quality().is_some());
     }
 
     #[test]

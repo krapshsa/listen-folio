@@ -165,9 +165,9 @@ impl Render for Workspace {
             - document::DOCUMENT_PADDING_X * 2.)
             .max(200.);
         let min_single_row_player = if self.has_video() && !self.is_overlay_video() {
-            660.
+            720.
         } else if self.has_video() {
-            560.
+            620.
         } else {
             500.
         };
