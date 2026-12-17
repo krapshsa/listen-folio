@@ -216,6 +216,7 @@ impl Workspace {
                         view.transcript_scrollbar.hovered = true;
                         view.transcript_scrollbar.thumb_hovered = true;
                         view.word_copy_bubble = None;
+                        view.dismiss_phrase_popover(cx);
                         view.dismiss_word_radial(window, cx);
                         if !view.saving_document {
                             view.cancel_word_edit(window, cx);

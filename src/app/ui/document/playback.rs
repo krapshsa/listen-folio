@@ -162,6 +162,9 @@ impl Workspace {
                         if view.speed_menu_open {
                             view.export_menu_open = false;
                             view.document_menu_open = false;
+                            view.history_menu = None;
+                            view.word_menu = None;
+                            view.phrase_popover = None;
                             window.focus(&view.speed_menu_focus, cx);
                         } else {
                             window.focus(&view.speed_button_focus, cx);
@@ -192,9 +195,12 @@ impl Workspace {
                 .tab_index(0)
                 .tab_group()
                 .tab_stop(false)
-                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                     view.speed_menu_open = false;
                     view.speed_slider_dragging = false;
+                    if view.speed_menu_focus.contains_focused(window, cx) {
+                        window.focus(&view.focus, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }))

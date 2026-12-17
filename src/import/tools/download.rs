@@ -339,8 +339,13 @@ fn parse_github_release_asset(
         .into_iter()
         .find(|asset| matches_asset(&asset.name))
         .context(missing_message)?;
+    let parsed_url = url::Url::parse(&asset.browser_download_url)
+        .with_context(|| format!("Invalid {label} download URL"))?;
     ensure!(
-        asset.browser_download_url.starts_with(download_prefix),
+        parsed_url.scheme() == "https"
+            && parsed_url.username().is_empty()
+            && parsed_url.password().is_none()
+            && parsed_url.as_str().starts_with(download_prefix),
         "{label} download URL is not from the expected official source"
     );
     let digest = asset
@@ -350,7 +355,7 @@ fn parse_github_release_asset(
         .filter(|sha| mirror::is_sha256_hex(sha))
         .with_context(|| format!("Latest {label} release is missing a valid SHA-256 digest"))?
         .to_owned();
-    Ok((asset.browser_download_url, digest))
+    Ok((parsed_url.into(), digest))
 }
 
 fn parse_ffmpeg_release(json: &str) -> Result<(String, String)> {
@@ -479,5 +484,10 @@ mod tests {
             r#"{{"assets":[{{"name":"qjs-windows-x86_64.exe","browser_download_url":"https://evil.example/qjs.exe","digest":"sha256:{sha}"}}]}}"#
         );
         assert!(parse_quickjs_release(&json).is_err());
+
+        let traversal = format!(
+            r#"{{"assets":[{{"name":"qjs-windows-x86_64.exe","browser_download_url":"https://github.com/quickjs-ng/quickjs/releases/download/../../evil/repo/qjs.exe","digest":"sha256:{sha}"}}]}}"#
+        );
+        assert!(parse_quickjs_release(&traversal).is_err());
     }
 }

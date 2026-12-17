@@ -565,6 +565,7 @@ impl Workspace {
                         .h(px(28.))
                         .px_3()
                         .text_size(px(12.))
+                        .tab_stop(!exporting)
                         .when(exporting, |btn| btn.opacity(0.45))
                         .when(!exporting, |btn| {
                             btn.on_click(cx.listener(|view, _, window, cx| {
@@ -711,6 +712,7 @@ impl Workspace {
                         outline_button(palette, "anki-export-cancel", cancel_label)
                             .h(px(32.))
                             .px_3()
+                            .tab_stop(!modal.exporting)
                             .when(modal.exporting, |btn| btn.opacity(0.45))
                             .when(!modal.exporting, |btn| {
                                 btn.on_click(cx.listener(|view, _, window, cx| {

@@ -83,7 +83,7 @@ fn extract_video_text_with(
     );
 
     let workspace = tempfile::tempdir().context("Failed to create OCR temporary directory")?;
-    let logs = ChildLog::new("OCR", workspace.path())?;
+    let mut logs = ChildLog::new("OCR", workspace.path())?;
     configure_ffmpeg_ocr_command(&mut command, video, &filter)?;
     command.stdout(Stdio::piped()).stderr(logs.writer()?);
 
@@ -102,8 +102,10 @@ fn extract_video_text_with(
     let mut frame = vec![0u8; FRAME_BYTES];
     let mut lines = Vec::new();
     let mut frames_processed = 0usize;
+    let mut hit_eof = false;
 
     while frames_processed < MAX_SAMPLED_FRAMES && !control.cancelled() {
+        logs.poll_with(|_| true);
         match read_exact_or_eof(&mut stdout, &mut frame)? {
             true => {
                 frames_processed += 1;
@@ -114,11 +116,23 @@ fn extract_video_text_with(
                     }
                 }
             }
-            false => break,
+            false => {
+                hit_eof = true;
+                break;
+            }
         }
     }
 
     drop(stdout);
+    logs.poll_with(|_| true);
+    if hit_eof && !control.cancelled() {
+        let status = child
+            .0
+            .wait()
+            .context("Failed to wait for FFmpeg frame extraction")?;
+        logs.poll_with(|_| true);
+        ensure!(status.success(), "FFmpeg frame extraction exited with {status}");
+    }
     drop(child);
     Ok(lines)
 }

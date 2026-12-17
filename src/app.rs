@@ -1260,7 +1260,7 @@ impl Workspace {
     }
 
     fn start_transcription(&mut self, cx: &mut Context<Self>) {
-        if !self.can_import() || self.transcript.is_some() {
+        if !self.can_import() || self.transcript.is_some() || self.url_preview.is_some() {
             return;
         }
         let Some(source) = &self.source else {
@@ -1915,6 +1915,7 @@ impl Workspace {
                                 })
                                 .detach();
                         }
+                        self.source = None;
                         self.pending_user_context = None;
                         self.active_entry = Some(entry.clone());
                         if let Some(position) = resume_at {

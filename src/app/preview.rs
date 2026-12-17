@@ -422,6 +422,10 @@ impl Workspace {
         self.preview_context_input
             .update(cx, |area, cx| area.set_text(user_context, cx));
         self.preview_context_open = !user_context.trim().is_empty();
+        if self.transcript.is_none() {
+            self.source = None;
+            self.audio = None;
+        }
         self.preview_context_error = None;
         self.error = None;
         self.url_error = None;

@@ -189,8 +189,12 @@ pub(crate) fn save_auto_check(enabled: bool) -> io::Result<()> {
 }
 
 fn load_auto_check_from(directory: &Path) -> io::Result<bool> {
-    Ok(app_dirs::read_config_in(directory, AUTO_CHECK_CONFIG)?
-        .is_none_or(|raw| !matches!(raw.trim(), "false" | "0" | "off")))
+    Ok(app_dirs::read_config_in(directory, AUTO_CHECK_CONFIG)?.is_none_or(|raw| {
+        let trimmed = raw.trim();
+        !(trimmed.eq_ignore_ascii_case("false")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off"))
+    }))
 }
 
 fn save_auto_check_to(directory: &Path, enabled: bool) -> io::Result<()> {

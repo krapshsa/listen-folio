@@ -1894,20 +1894,23 @@ impl Workspace {
                             .border_color(rgb(palette.outline))
                             .child(self.url_input.clone()),
                     )
-                    .child(
+                    .child({
+                        let can_import = self.can_import();
                         button(
                             palette,
                             "submit-url",
                             self.locale.text(Text::ImportUrl),
                             true,
                         )
-                        .when(self.can_import(), |button| {
-                            button.on_click(cx.listener(|view, _, _, cx| view.accept_url(cx)))
+                        .tab_stop(can_import)
+                        .when(can_import, |button| {
+                            button
+                                .tab_index(0)
+                                .focus(move |style| style.border_1().border_color(rgb(palette.ink)))
+                                .on_click(cx.listener(|view, _, _, cx| view.accept_url(cx)))
                         })
-                        .when(!self.can_import(), |button| {
-                            button.opacity(0.5).cursor_default()
-                        }),
-                    ),
+                        .when(!can_import, |button| button.opacity(0.5).cursor_default())
+                    }),
             )
             .when_some(self.url_error.as_ref(), |bar, error| {
                 bar.child(error_banner(palette, self.locale.text(*error)))

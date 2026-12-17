@@ -199,7 +199,11 @@ pub fn prepare(
             prepare_remote_video(control, &on_stage, |dir| web.download(dir, control, &on_stage))?
         }
     };
-    audio.hints = source_hints;
+    if source.has_explicit_hints() || audio.hints.is_empty() {
+        audio.hints = source_hints;
+    } else if !source_hints.is_empty() {
+        audio.hints = merge_hints(source_hints, audio.hints);
+    }
     Ok(audio)
 }
 

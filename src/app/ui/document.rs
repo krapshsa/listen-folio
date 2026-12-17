@@ -482,8 +482,10 @@ impl Workspace {
                         view.export_menu_open = !view.export_menu_open;
                         if view.export_menu_open {
                             view.document_menu_open = false;
+                            view.history_menu = None;
                             view.speed_menu_open = false;
                             view.speed_slider_dragging = false;
+                            view.word_menu = None;
                             view.phrase_popover = None;
                             window.focus(&view.export_menu_focus, cx);
                         } else {
@@ -505,8 +507,11 @@ impl Workspace {
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
-                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                        .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                             view.export_menu_open = false;
+                            if view.export_menu_focus.contains_focused(window, cx) {
+                                window.focus(&view.focus, cx);
+                            }
                             cx.stop_propagation();
                             cx.notify();
                         }))
@@ -641,6 +646,7 @@ impl Workspace {
                                     view.history_menu = None;
                                     view.speed_menu_open = false;
                                     view.speed_slider_dragging = false;
+                                    view.word_menu = None;
                                     view.phrase_popover = None;
                                     window.focus(&view.document_more_menu_focus, cx);
                                 } else {
@@ -662,8 +668,11 @@ impl Workspace {
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
-                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                        .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                             view.document_menu_open = false;
+                            if view.document_more_menu_focus.contains_focused(window, cx) {
+                                window.focus(&view.focus, cx);
+                            }
                             cx.stop_propagation();
                             cx.notify();
                         }))

@@ -504,6 +504,12 @@ impl Workspace {
         let direction =
             gesture.direction_at(position, window.viewport_size(), self.radial_geometry());
         if direction == WordDirection::Center && gesture.button == MouseButton::Right {
+            self.export_menu_open = false;
+            self.document_menu_open = false;
+            self.history_menu = None;
+            self.speed_menu_open = false;
+            self.speed_slider_dragging = false;
+            self.phrase_popover = None;
             self.word_menu = Some(gesture.target);
             window.focus(&self.word_menu_focus, cx);
         } else {
