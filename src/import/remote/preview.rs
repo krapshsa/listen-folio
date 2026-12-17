@@ -256,7 +256,6 @@ fn resolve_preview_items(
             SourcePlatform::Web => bail!(Text::WebNoMedia),
         }
     }
-    // Keep only the first item on YouTube even if metadata unexpectedly includes entries.
     if platform == SourcePlatform::YouTube && items.len() > 1 {
         items.truncate(1);
     }
@@ -487,6 +486,18 @@ fn detect_original_language(info: &YtDlpInfo) -> Option<String> {
     detect_language_from_audio_formats(&info.formats)
 }
 
+fn has_multiple_base_languages(tracks: &[SubtitleTrack]) -> bool {
+    let mut first_base: Option<String> = None;
+    for base in tracks.iter().filter_map(|track| base_language(&track.lang)) {
+        match &first_base {
+            None => first_base = Some(base),
+            Some(existing) if existing != &base => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 fn has_orig_suffix(lang: &str) -> bool {
     lang.len() >= 5 && lang[lang.len() - 5..].eq_ignore_ascii_case("-orig")
 }
@@ -573,16 +584,10 @@ fn extract_eligible_subtitles(
 
     if let Some(video_lang) = detected_language {
         candidates.retain(|track| base_language(&track.lang).as_deref() == Some(video_lang));
-    } else if matches!(platform, SourcePlatform::YouTube | SourcePlatform::Web) {
-        // Without a detected spoken language, only trust manual subtitles when every
-        // manual track belongs to a single base language (no multi-language translations).
-        let bases: HashSet<String> = candidates
-            .iter()
-            .filter_map(|track| base_language(&track.lang))
-            .collect();
-        if bases.len() > 1 {
-            return Vec::new();
-        }
+    } else if matches!(platform, SourcePlatform::YouTube | SourcePlatform::Web)
+        && has_multiple_base_languages(&candidates)
+    {
+        return Vec::new();
     }
 
     candidates.sort_by(|left, right| {
@@ -676,7 +681,6 @@ fn choose_thumbnail_url(info: &YtDlpInfo) -> Option<String> {
                 return None;
             }
             let width = thumb.width.unwrap_or(0);
-            // Prefer medium-high thumbnails (480..=1280px) for sharp, fast preview rendering.
             let size_score = match width {
                 480..=1280 => 3,
                 240..=479 => 2,

@@ -28,7 +28,6 @@ const DEFAULT_OOV_LOG10: f32 = -8.0;
 #[derive(Clone, Copy, Debug)]
 struct ContextScore {
     log10_prob: f32,
-    /// Number of scored terms that matched an explicit 2-gram or 3-gram entry.
     context_hits: usize,
 }
 
@@ -378,10 +377,6 @@ impl NgramScorer {
         self.word_id(word).is_some()
     }
 
-    /// Scores `candidate` words surrounded by up to 2 `left` and 2 `right` context words.
-    ///
-    /// Both `candidate` terms and the immediately following `right` context words
-    /// (whose conditioning history depends on `candidate`) are included in the sum.
     fn score_candidate(&self, left: &[&str], candidate: &[&str], right: &[&str]) -> ContextScore {
         let left_tail = &left[left.len().saturating_sub(2)..];
         let right_head = &right[..right.len().min(2)];
@@ -428,8 +423,6 @@ impl NgramScorer {
         }
     }
 
-    /// Returns the log10 gain from a direct content-word bigram collocation
-    /// (e.g. `biking accident` where `viking accident` misses) over backoff.
     fn content_collocation_gain(&self, query: CollocationQuery<'_>) -> f32 {
         let (Some(orig_id), Some(cand_id)) = (self.word_id(query.orig), self.word_id(query.cand))
         else {
@@ -642,9 +635,6 @@ enum MinimalPairTrigger {
     RightContextDrop,
 }
 
-/// Refines English words whose 1-consonant phonetic minimal pair (e.g. `b↔v` lenition
-/// in `Viking accident` -> `biking accident`) is overwhelmingly more probable in the
-/// surrounding 3-gram sentence context.
 pub(super) fn refine_minimal_pairs(
     transcript: &mut Transcript,
     hints: &TranscriptionHints,

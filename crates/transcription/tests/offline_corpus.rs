@@ -301,16 +301,6 @@ fn discover_case_dirs(cases_root: &Path, filter: Option<&str>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Replays every offline audio-aligned transcript saved under `testdata/cases/`
-/// (or `$LISTENFOLIO_CORPUS_DIR/cases/`).
-///
-/// Usage:
-/// - Run regression check:
-///   `cargo test -p listenfolio-transcription --test offline_corpus -- --ignored --nocapture`
-/// - Run a single case:
-///   `$env:LISTENFOLIO_CORPUS_CASE="fancyrys"; cargo test -p listenfolio-transcription --test offline_corpus -- --ignored --nocapture`
-/// - Update snapshots after reviewing diffs:
-///   `$env:LISTENFOLIO_UPDATE_CORPUS="1"; cargo test -p listenfolio-transcription --test offline_corpus -- --ignored --nocapture`
 #[test]
 #[ignore = "offline real-audio corpus; run explicitly with -- --ignored --nocapture"]
 fn replay_offline_corpus() {

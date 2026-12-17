@@ -217,7 +217,6 @@ impl CandidatePool {
                 pool.phrases.push(candidate);
             }
         }
-        // High-confidence proper nouns repeated in the same transcript repair mumbled occurrences.
         for term in extract_self_consistent_entities(transcript) {
             pool.insert_entity(term, CandidateSource::SelfConsistency, &mut seen_entities);
         }
@@ -656,19 +655,8 @@ fn matches_single_or_split_entity(span: &[Word], entity: &EntityCandidate) -> bo
         word_norms.push(norm);
     }
 
-    // Never swallow an adjacent word when one of the words already matches the entity itself
-    // (e.g. "the Stanford" -> "Stanford", "an American" -> "American").
-    if span.len() > 1 && word_norms.iter().any(|norm| norm == &entity.joined_norm) {
-        return false;
-    }
-    // Never merge a leading lowercase common function word ("the", "an", "you") into a following entity.
-    if span.len() > 1
-        && is_common_english_word(&word_norms[0])
-        && !span[0]
-            .text
-            .chars()
-            .find(|ch| ch.is_alphanumeric())
-            .is_some_and(char::is_uppercase)
+    if swallows_already_matching_word(span, &word_norms, &entity.joined_norm)
+        || starts_with_lowercase_common_word(span, &word_norms)
     {
         return false;
     }
@@ -707,6 +695,20 @@ fn matches_single_or_split_entity(span: &[Word], entity: &EntityCandidate) -> bo
         && entity.joined_phonetic.len() >= 4
         && char_sim >= 0.68
         && (min_conf < 0.75 || (!all_common && any_capitalized))
+}
+
+fn swallows_already_matching_word(span: &[Word], word_norms: &[String], entity_norm: &str) -> bool {
+    span.len() > 1 && word_norms.iter().any(|norm| norm == entity_norm)
+}
+
+fn starts_with_lowercase_common_word(span: &[Word], word_norms: &[String]) -> bool {
+    span.len() > 1
+        && is_common_english_word(&word_norms[0])
+        && !span[0]
+            .text
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .is_some_and(char::is_uppercase)
 }
 
 fn refine_honorific_surnames(

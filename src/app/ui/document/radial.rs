@@ -111,20 +111,29 @@ impl RadialGeometry {
             return WordDirection::Center;
         }
 
-        // The larger center must not swallow flicks. Use the drawn sectors for direct targeting
-        // when the menu has shifted far enough for its geometry to differ from the press origin.
         let center = self.clamp_center(origin, viewport);
-        if delta.x.abs().max(delta.y.abs()) > SHORT_DRAG && (center - origin).magnitude() > 1. {
-            let hit = self.hit(pointer - center);
-            if hit != WordDirection::Outside
-                && (hit != WordDirection::Center
-                    || self.hit(origin - center) != WordDirection::Center)
-            {
-                return hit;
-            }
+        if let Some(hit) = self.direct_sector_on_shifted_disk(origin, pointer, delta, center) {
+            return hit;
         }
 
         WordDirection::from_drag(delta, previous)
+    }
+
+    fn direct_sector_on_shifted_disk(
+        self,
+        origin: Point<Pixels>,
+        pointer: Point<Pixels>,
+        delta: Point<Pixels>,
+        center: Point<Pixels>,
+    ) -> Option<WordDirection> {
+        if delta.x.abs().max(delta.y.abs()) <= SHORT_DRAG || (center - origin).magnitude() <= 1. {
+            return None;
+        }
+        let hit = self.hit(pointer - center);
+        (hit != WordDirection::Outside
+            && (hit != WordDirection::Center
+                || self.hit(origin - center) != WordDirection::Center))
+            .then_some(hit)
     }
 
     fn center_hub_bounds(self, center: Point<Pixels>) -> Bounds<Pixels> {

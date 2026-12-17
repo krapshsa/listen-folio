@@ -107,11 +107,10 @@ impl Tool {
     }
 
     fn command_at(path: &Path) -> Result<Command> {
-        // Resolve relative paths before yt-dlp changes its working directory.
         let mut command = Command::new(std::path::absolute(path)?);
         command.stdin(Stdio::null());
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         Ok(command)
     }
 

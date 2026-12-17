@@ -1456,7 +1456,6 @@ fn split_ocr_segments(line: &str) -> Vec<String> {
 }
 
 fn clean_ocr_segment(segment: &str) -> String {
-    // Separate fused honorifics like "MR.JENSEN" -> "MR. JENSEN" and drop leading honorifics.
     let mut expanded = String::with_capacity(segment.len() + 4);
     let chars: Vec<char> = segment.chars().collect();
     for (idx, &ch) in chars.iter().enumerate() {
@@ -1492,7 +1491,6 @@ fn is_clean_ocr_term(term: &str) -> bool {
     if words.is_empty() {
         return false;
     }
-    // Reject repeated-word watermark artifacts like "ET ET ET".
     if words.len() >= 2
         && words
             .iter()
@@ -1513,27 +1511,23 @@ fn is_clean_ocr_word(word: &str) -> bool {
         return false;
     }
     let alpha: Vec<char> = word.chars().filter(|ch| ch.is_alphabetic()).collect();
-    if alpha.is_empty() {
-        return false;
-    }
-    // Reject garbled OCR glyphs with non-ASCII diacritics mixed with ASCII or weird casing
-    // like "CuSPAN" (lowercase before multiple uppercase) or "qGPt" (lowercase start + uppercase).
-    let has_ascii = alpha.iter().any(char::is_ascii_alphabetic);
-    let has_non_ascii = alpha.iter().any(|ch| !ch.is_ascii_alphabetic());
-    if has_ascii && has_non_ascii {
-        return false;
-    }
-    if alpha.len() >= 3 && alpha[0].is_ascii_lowercase() && alpha[1..].iter().any(|c| c.is_ascii_uppercase()) {
-        return false;
-    }
-    if alpha.len() >= 4
-        && alpha[0].is_ascii_uppercase()
-        && alpha[1].is_ascii_lowercase()
-        && alpha[2..].iter().filter(|c| c.is_ascii_uppercase()).count() >= 2
-    {
-        return false;
-    }
-    true
+    !alpha.is_empty()
+        && !has_mixed_ascii_and_non_ascii_letters(&alpha)
+        && !has_garbled_ocr_casing(&alpha)
+}
+
+fn has_mixed_ascii_and_non_ascii_letters(alpha: &[char]) -> bool {
+    alpha.iter().any(char::is_ascii_alphabetic) && alpha.iter().any(|ch| !ch.is_ascii_alphabetic())
+}
+
+fn has_garbled_ocr_casing(alpha: &[char]) -> bool {
+    (alpha.len() >= 3
+        && alpha[0].is_ascii_lowercase()
+        && alpha[1..].iter().any(char::is_ascii_uppercase))
+        || (alpha.len() >= 4
+            && alpha[0].is_ascii_uppercase()
+            && alpha[1].is_ascii_lowercase()
+            && alpha[2..].iter().filter(|c| c.is_ascii_uppercase()).count() >= 2)
 }
 
 fn looks_like_ocr_noise(segment: &str) -> bool {
@@ -1547,11 +1541,9 @@ fn looks_like_ocr_noise(segment: &str) -> bool {
     if words.is_empty() {
         return true;
     }
-    // Reject spaced single-letter OCR artifacts such as "S N L" or "E T".
     if words.len() >= 2 && words.iter().all(|word| word.chars().count() == 1) {
         return true;
     }
-    // Reject timestamps or mostly-numeric overlays like "12:34" or "2026-12-10".
     let alpha = segment.chars().filter(|ch| ch.is_alphabetic()).count();
     if alpha < 2 {
         return true;

@@ -230,7 +230,7 @@ pub fn transcribe(
 
     let mut command = Command::new(options.executable);
     use std::os::windows::process::CommandExt;
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     // In-place KV cache view accelerates Vulkan decoding ~11.5x with byte-identical output.
     command.env("CRISPASR_COHERE_V2_VIEW_KV", "1");
     command

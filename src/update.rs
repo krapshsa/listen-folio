@@ -349,7 +349,7 @@ pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), U
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     command
         .spawn()
