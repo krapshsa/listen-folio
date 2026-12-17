@@ -2,7 +2,7 @@ use super::{Workspace, motion, video};
 use crate::{i18n::Text, import};
 use gpui::{Context, Pixels, Size, Window, px, size};
 use listenfolio_transcription::audio::{
-    MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, Player,
+    MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, OutputSync, PLAYBACK_SPEED_STEP, Player, SwitchReason,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -156,11 +156,90 @@ pub(super) fn release_media_before_audio_swap<P, V>(
     (previous_audio, resume_at, had_video)
 }
 
+pub(super) fn apply_output_sync<P>(
+    outcome: OutputSync,
+    player: &mut Option<P>,
+    playing: &mut bool,
+    position: &mut Duration,
+    duration: Option<Duration>,
+    playback_error: &mut Option<Text>,
+    current_position: impl FnOnce(&P) -> Duration,
+) -> bool {
+    match outcome {
+        OutputSync::Unchanged | OutputSync::Recovering => false,
+        OutputSync::Switched { reason } => {
+            match reason {
+                SwitchReason::DefaultDeviceChanged => {
+                    log::info!(
+                        target: "Playback",
+                        "Switched audio playback to the new default output device"
+                    );
+                }
+                SwitchReason::StreamRecovered => {
+                    log::info!(
+                        target: "Playback",
+                        "Recovered audio playback on the default output device"
+                    );
+                }
+            }
+            true
+        }
+        OutputSync::SwitchDeferred(error) => {
+            log::warn!(
+                target: "Playback",
+                "Deferred switching to new default audio output device: {error:#}"
+            );
+            false
+        }
+        OutputSync::Lost(error) => {
+            if let Some(failed) = player.take() {
+                let pos = current_position(&failed);
+                *position = duration.map_or(pos, |limit| pos.min(limit));
+            }
+            *playing = false;
+            log::error!(target: "Playback", "{error:#}");
+            *playback_error = Some(Text::PlaybackFailed);
+            true
+        }
+    }
+}
+
 impl Workspace {
+    fn drop_failed_player(&mut self) {
+        let duration = self.playback_duration();
+        if let Some(player) = self.player.take() {
+            let pos = player.position();
+            self.position = duration.map_or(pos, |limit| pos.min(limit));
+        }
+        self.playing = false;
+    }
+
+    pub(super) fn sync_playback_output(&mut self) -> bool {
+        let Some(audio) = &self.audio else {
+            return false;
+        };
+        let Some(player) = &mut self.player else {
+            return false;
+        };
+        let outcome = player.sync_output(&audio.path);
+        let duration = self.playback_duration();
+        apply_output_sync(
+            outcome,
+            &mut self.player,
+            &mut self.playing,
+            &mut self.position,
+            duration,
+            &mut self.playback_error,
+            Player::position,
+        )
+    }
+
     pub(super) fn pause_playback(&mut self, cx: &mut Context<Self>) {
         if self.player.is_some() {
             self.refresh_playhead();
-            if let Some(player) = &self.player {
+            if self.player.as_ref().is_some_and(Player::stream_failed) {
+                self.player = None;
+            } else if let Some(player) = &self.player {
                 player.pause();
             }
         }
@@ -179,7 +258,15 @@ impl Workspace {
         let path = &audio.path;
         let show_video_feedback =
             target.is_none() && audio.video.is_some() && self.video_size.shows_video();
-        let was_playing = self.player.as_ref().is_some_and(Player::playing);
+        let was_playing = self.playing;
+        if target.is_none()
+            && self.playing
+            && self.player.as_ref().is_some_and(Player::stream_failed)
+        {
+            self.pause_playback(cx);
+            cx.notify();
+            return;
+        }
         let duration = self.playback_duration();
         let target = target.or_else(|| {
             (self.player.is_none()
@@ -209,6 +296,9 @@ impl Workspace {
             }
         })();
         if let Err(error) = result {
+            if self.player.as_ref().is_some_and(Player::stream_failed) {
+                self.drop_failed_player();
+            }
             log::error!(target: "Playback", "{error:#}");
             self.playback_error = Some(Text::PlaybackFailed);
         } else if let Some(start) = restart {

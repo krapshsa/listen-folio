@@ -5,7 +5,9 @@ use std::{fs::File, io::BufReader, path::Path, time::Duration};
 #[cfg(feature = "playback")]
 mod playback;
 #[cfg(feature = "playback")]
-pub use playback::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, PLAYBACK_SPEED_STEP, Player};
+pub use playback::{
+    MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, OutputSync, PLAYBACK_SPEED_STEP, Player, SwitchReason,
+};
 
 fn open(path: &Path) -> Result<Decoder<BufReader<File>>> {
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;

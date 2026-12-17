@@ -1598,6 +1598,7 @@ impl Workspace {
     fn tick_active(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
         let mut changed = false;
         if self.playing {
+            changed |= self.sync_playback_output();
             changed |= self.refresh_playhead();
         }
         changed |= self.refresh_video(cx);
@@ -2716,5 +2717,73 @@ mod tests {
         assert_eq!(popover.anchor, gpui::point(px(220.), px(140.)));
         assert!(popover.sync_anchor((1, 2), gpui::point(px(220.), px(140.)), px(28.)));
         assert_eq!(popover.line_height, px(28.));
+    }
+
+    #[test]
+    fn apply_output_sync_updates_playback_state_and_clamps_lost_position() {
+        use super::playback::apply_output_sync;
+        use listenfolio_transcription::audio::{OutputSync, SwitchReason};
+
+        let mut player = Some(Duration::from_secs(125));
+        let mut playing = true;
+        let mut position = Duration::from_secs(10);
+        let mut playback_error = None;
+        let duration = Some(Duration::from_secs(120));
+
+        assert!(!apply_output_sync(
+            OutputSync::Unchanged,
+            &mut player,
+            &mut playing,
+            &mut position,
+            duration,
+            &mut playback_error,
+            |pos| *pos,
+        ));
+        assert!(!apply_output_sync(
+            OutputSync::Recovering,
+            &mut player,
+            &mut playing,
+            &mut position,
+            duration,
+            &mut playback_error,
+            |pos| *pos,
+        ));
+        assert!(apply_output_sync(
+            OutputSync::Switched {
+                reason: SwitchReason::DefaultDeviceChanged,
+            },
+            &mut player,
+            &mut playing,
+            &mut position,
+            duration,
+            &mut playback_error,
+            |pos| *pos,
+        ));
+        assert!(!apply_output_sync(
+            OutputSync::SwitchDeferred(anyhow::anyhow!("busy")),
+            &mut player,
+            &mut playing,
+            &mut position,
+            duration,
+            &mut playback_error,
+            |pos| *pos,
+        ));
+        assert!(player.is_some());
+        assert!(playing);
+        assert!(playback_error.is_none());
+
+        assert!(apply_output_sync(
+            OutputSync::Lost(anyhow::anyhow!("no device")),
+            &mut player,
+            &mut playing,
+            &mut position,
+            duration,
+            &mut playback_error,
+            |pos| *pos,
+        ));
+        assert!(player.is_none());
+        assert!(!playing);
+        assert_eq!(position, Duration::from_secs(120));
+        assert_eq!(playback_error, Some(Text::PlaybackFailed));
     }
 }
