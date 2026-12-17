@@ -8,12 +8,23 @@ pub(super) struct Title(pub(super) String);
 impl Title {
     pub(super) fn normalize(input: &str) -> Result<Self> {
         let input = ComposingNormalizer::new_nfc().normalize(input);
-        let cleaned = input.replace(
-            |ch: char| ch.is_control() || "<>:\"/\\|?*".contains(ch),
-            " ",
-        );
-        let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        let name = name.trim_matches([' ', '.']);
+        let mut collapsed = String::with_capacity(input.len());
+        let mut pending_space = false;
+        for ch in input.chars() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                pending_space = !collapsed.is_empty();
+            } else {
+                if pending_space {
+                    collapsed.push(' ');
+                    pending_space = false;
+                }
+                collapsed.push(ch);
+            }
+        }
+        let name = collapsed.trim_matches([' ', '.']);
         ensure!(!name.is_empty(), Text::InvalidName);
         let name = if reserved_device_name(name) {
             format!("_{name}")
@@ -53,9 +64,22 @@ pub(super) fn move_folder(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
-    let wide = |path: &OsStr| path.encode_wide().chain([0]).collect::<Vec<_>>();
-    let source = wide(source.as_os_str());
-    let destination = wide(destination.as_os_str());
+    let encode_wide = |path: &OsStr| -> io::Result<Vec<u16>> {
+        let mut wide = Vec::with_capacity(path.len() + 1);
+        for unit in path.encode_wide() {
+            if unit == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains interior NUL",
+                ));
+            }
+            wide.push(unit);
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let source = encode_wide(source.as_os_str())?;
+    let destination = encode_wide(destination.as_os_str())?;
     // SAFETY: Both paths are NUL-terminated UTF-16 buffers valid for the call.
     if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());

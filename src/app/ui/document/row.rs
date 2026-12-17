@@ -261,7 +261,7 @@ fn lookup_mark_for_span(
         range,
         number,
         show_number: span.start_column >= column_offset,
-        underline: span.is_phrase(),
+        underline: span.is_multi_word(),
     })
 }
 

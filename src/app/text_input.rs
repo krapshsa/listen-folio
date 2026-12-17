@@ -113,18 +113,18 @@ impl TextBuffer {
         &self,
         range: Range<usize>,
         actual: &mut Option<Range<usize>>,
-    ) -> Option<String> {
+    ) -> String {
         let bytes = self.bytes(range);
         *actual = Some(self.utf16(bytes.start)..self.utf16(bytes.end));
-        Some(self.text[bytes].to_owned())
+        self.text[bytes].to_owned()
     }
 
-    pub(super) fn selected_text_range(&self) -> Option<UTF16Selection> {
+    pub(super) fn selected_text_range(&self) -> UTF16Selection {
         let range = self.selected();
-        Some(UTF16Selection {
+        UTF16Selection {
             range: self.utf16(range.start)..self.utf16(range.end),
             reversed: self.cursor < self.anchor,
-        })
+        }
     }
 
     pub(super) fn marked_text_range(&self) -> Option<Range<usize>> {
@@ -161,7 +161,7 @@ impl TextInput {
     pub(super) fn with_placeholder(
         placeholder: &'static str,
         palette: super::theme::Palette,
-        cx: &mut Context<Self>,
+        cx: &gpui::App,
     ) -> Self {
         Self {
             focus: cx.focus_handle(),
@@ -328,7 +328,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        self.buf.text_for_range(range, actual)
+        Some(self.buf.text_for_range(range, actual))
     }
 
     fn selected_text_range(
@@ -337,7 +337,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        self.buf.selected_text_range()
+        Some(self.buf.selected_text_range())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {

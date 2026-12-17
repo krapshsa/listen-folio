@@ -196,14 +196,6 @@ impl DictionaryPack {
     pub(super) fn load(self) -> Result<PackIndex> {
         PackIndex::load(self)
     }
-
-    pub(super) fn download(self, progress: impl FnMut(PackProgress)) -> Result<()> {
-        download::install(self, progress)
-    }
-
-    pub(super) fn remove(self) -> Result<()> {
-        store::remove(self)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,23 +406,32 @@ impl Entry {
 
 pub(super) fn normalize_term(text: &str) -> Option<String> {
     let trimmed = text.trim_matches(|ch: char| !ch.is_alphanumeric());
-    let normalized = trimmed.replace('’', "'").replace(['‐', '‑', '–'], "-");
-    if !normalized.bytes().any(|byte| byte.is_ascii_alphabetic())
-        || !normalized.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || ch.is_ascii_whitespace()
-                || matches!(ch, '\'' | '-' | '.')
-        })
-    {
-        return None;
+    let mut out = String::with_capacity(trimmed.len());
+    let mut has_alpha = false;
+    let mut pending_space = false;
+    for ch in trimmed.chars() {
+        let mapped = match ch {
+            '’' => '\'',
+            '‐' | '‑' | '–' => '-',
+            _ => ch,
+        };
+        if mapped.is_ascii_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if !(mapped.is_ascii_alphanumeric() || matches!(mapped, '\'' | '-' | '.')) {
+            return None;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if mapped.is_ascii_alphabetic() {
+            has_alpha = true;
+        }
+        out.push(mapped.to_ascii_lowercase());
     }
-    Some(
-        normalized
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase(),
-    )
+    has_alpha.then_some(out)
 }
 
 fn lookup_with_fallback<'a, T>(
@@ -865,7 +866,7 @@ pub(super) fn suggest_phrases(
         return Vec::new();
     }
 
-    let current_headword = if current_span.is_phrase() {
+    let current_headword = if current_span.is_multi_word() {
         let current_surface =
             surface_from_words(&words[current_span.start_column..=current_span.end_column]);
         normalize_term(&current_surface)
@@ -927,7 +928,7 @@ pub(super) fn suggest_phrases(
         }
     }
 
-    if !current_span.is_phrase() {
+    if !current_span.is_multi_word() {
         let col = current_span.start_column;
         let mut separable_ranges = Vec::new();
         if col + 2 < words.len() {
@@ -1215,7 +1216,7 @@ impl Workspace {
         let sender = self.sender.clone();
         cx.background_executor()
             .spawn(async move {
-                let result = pack.download(|progress| {
+                let result = download::install(pack, |progress| {
                     let _ = sender.try_send(Message::DictionaryPackProgress(pack, progress));
                 });
                 let _ = sender.try_send(Message::DictionaryPackDownloaded(pack, result));
@@ -1229,7 +1230,7 @@ impl Workspace {
         if !self.dictionary_packs[slot].is_ready() {
             return;
         }
-        match pack.remove() {
+        match store::remove(pack) {
             Ok(()) => {
                 self.dictionary_pack_remove_error = None;
                 self.dictionary_packs[slot] = PackStatus::Missing;

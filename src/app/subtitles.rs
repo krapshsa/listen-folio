@@ -1,4 +1,4 @@
-use super::document::{Document, next_cue_len};
+use super::document::{Document, SubtitleCue};
 use crate::{app_dirs, i18n::Text};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -68,7 +68,7 @@ pub(super) fn save(
 ) -> Result<SavedExport> {
     let content = match format {
         ExportFormat::Txt => document.plain_text(),
-        ExportFormat::Srt => srt(&document.transcript),
+        ExportFormat::Srt => srt(&document.cues),
     };
     match replace {
         Replace::Never => app_dirs::write_atomic_noclobber(&path, content.as_bytes())?,
@@ -99,33 +99,17 @@ fn file_digest(path: &Path) -> Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
-fn srt(transcript: &listenfolio_transcription::transcript::Transcript) -> String {
+fn srt(cues: &[SubtitleCue]) -> String {
     let mut output = String::new();
-    let mut index = 1;
-    for segment in &transcript.segments {
-        let mut words = segment.words.as_slice();
-        while let Some(first) = words.first() {
-            let count = next_cue_len(words);
-            let (cue, remaining) = words.split_at(count);
-            words = remaining;
-            let end = cue[count - 1]
-                .end
-                .max(first.start + Duration::from_millis(1));
-            let _ = write!(
-                output,
-                "{index}\r\n{} --> {}\r\n",
-                timestamp(first.start),
-                timestamp(end)
-            );
-            for (column, word) in cue.iter().enumerate() {
-                if column > 0 && word.space_before {
-                    output.push(' ');
-                }
-                output.push_str(&word.text);
-            }
-            output.push_str("\r\n\r\n");
-            index += 1;
-        }
+    for (index, cue) in cues.iter().enumerate() {
+        let _ = write!(
+            output,
+            "{}\r\n{} --> {}\r\n{}\r\n\r\n",
+            index + 1,
+            timestamp(cue.start),
+            timestamp(cue.end),
+            cue.text
+        );
     }
     output
 }

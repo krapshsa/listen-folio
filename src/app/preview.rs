@@ -74,7 +74,7 @@ pub(super) struct RetranscribeConfirmFocus {
 }
 
 impl RetranscribeConfirmFocus {
-    pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(cx: &gpui::App) -> Self {
         Self {
             trigger: cx.focus_handle(),
             cancel: cx.focus_handle(),
@@ -97,6 +97,7 @@ pub(super) struct RetranscribePreview {
     pub(super) hints: EditableHints,
     pub(super) vocabulary_count: usize,
     pub(super) return_focus: FocusHandle,
+    pub(super) confirming: bool,
 }
 
 pub(super) enum UrlPreview {
@@ -228,7 +229,7 @@ impl Workspace {
             .file_stem()
             .and_then(|name| name.to_str())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or(self.locale.text(Text::MediaFile))
+            .unwrap_or_else(|| self.locale.text(Text::MediaFile))
             .to_owned();
         let hints = EditableHints::new(TranscriptionHints::from_metadata(&MediaMetadata {
             title: Some(&default_title),
@@ -326,7 +327,7 @@ impl Workspace {
             .and_then(|stem| stem.to_str())
             .map(str::trim)
             .filter(|stem| !stem.is_empty())
-            .unwrap_or(self.locale.text(Text::MediaFile))
+            .unwrap_or_else(|| self.locale.text(Text::MediaFile))
             .to_owned();
         let hints = EditableHints::new(TranscriptionHints::from_metadata(&MediaMetadata {
             title: Some(&default_title),
@@ -362,7 +363,6 @@ impl Workspace {
         if let Some(UrlPreview::Loading { control, .. }) = self.url_preview.take() {
             control.cancel();
         }
-        self.retranscribe_confirm = false;
         self.preview_request = self.preview_request.wrapping_add(1);
     }
 
@@ -380,6 +380,13 @@ impl Workspace {
 
     pub(super) fn is_retranscribe_preview_open(&self) -> bool {
         matches!(self.url_preview, Some(UrlPreview::Retranscribe(_)))
+    }
+
+    pub(in crate::app) fn is_retranscribe_confirming(&self) -> bool {
+        matches!(
+            &self.url_preview,
+            Some(UrlPreview::Retranscribe(preview)) if preview.confirming
+        )
     }
 
     pub(super) fn open_retranscribe(
@@ -407,7 +414,7 @@ impl Workspace {
         let vocabulary_count = if self.is_active_history(&entry.folder) {
             self.vocabulary.len()
         } else {
-            entry.load_vocabulary().map(|v| v.len()).unwrap_or(0)
+            entry.load_vocabulary().map_or(0, |v| v.len())
         };
         let has_video = entry.has_video();
         let hints = EditableHints::new(entry.hints().clone());
@@ -420,7 +427,6 @@ impl Workspace {
         self.url_error = None;
         self.stopped = false;
         self.save_errors.video_ocr = false;
-        self.retranscribe_confirm = false;
         self.cancel_url_preview_inner();
         self.url_preview = Some(UrlPreview::Retranscribe(Box::new(RetranscribePreview {
             entry,
@@ -428,6 +434,7 @@ impl Workspace {
             hints,
             vocabulary_count,
             return_focus,
+            confirming: false,
         })));
         window.focus(&self.focus, cx);
         cx.notify();
@@ -445,7 +452,6 @@ impl Workspace {
             Some(UrlPreview::Retranscribe(preview)) => Some(preview.return_focus),
             _ => None,
         };
-        self.retranscribe_confirm = false;
         self.error = None;
         self.url_error = None;
         self.stopped = false;
@@ -468,11 +474,11 @@ impl Workspace {
         if !self.can_manage_history() || self.effective_selected_model().is_none() {
             return;
         }
-        let Some(UrlPreview::Retranscribe(preview)) = &self.url_preview else {
+        let Some(UrlPreview::Retranscribe(preview)) = &mut self.url_preview else {
             return;
         };
         if preview.vocabulary_count > 0 {
-            self.retranscribe_confirm = true;
+            preview.confirming = true;
             window.focus(&self.retranscribe_confirm_focus.cancel, cx);
             cx.notify();
         } else {
@@ -485,16 +491,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.retranscribe_confirm {
-            self.retranscribe_confirm = false;
+        if let Some(UrlPreview::Retranscribe(preview)) = &mut self.url_preview
+            && preview.confirming
+        {
+            preview.confirming = false;
             window.focus(&self.retranscribe_confirm_focus.trigger, cx);
             cx.notify();
         }
     }
 
     pub(super) fn accept_retranscribe_confirm(&mut self, cx: &mut Context<Self>) {
-        if take_retranscribe_confirm(&mut self.retranscribe_confirm, self.vocabulary_sync.in_flight)
-        {
+        let should_begin = match &mut self.url_preview {
+            Some(UrlPreview::Retranscribe(preview)) => {
+                take_retranscribe_confirm(&mut preview.confirming, self.vocabulary_sync.in_flight)
+            }
+            _ => false,
+        };
+        if should_begin {
             self.begin_retranscription(cx);
         }
     }

@@ -602,12 +602,12 @@ impl Workspace {
     }
 
     pub(super) fn retranscribe_confirm_modal(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        if !self.retranscribe_confirm {
-            return None;
-        }
         let Some(UrlPreview::Retranscribe(preview)) = &self.url_preview else {
             return None;
         };
+        if !preview.confirming {
+            return None;
+        }
         let palette = self.palette();
         let title = self
             .locale

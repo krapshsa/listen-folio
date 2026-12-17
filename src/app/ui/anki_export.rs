@@ -37,7 +37,7 @@ impl AnkiExportModal {
         default_scope: AnkiExportScope,
         include_unsaved_current: bool,
         return_focus: Option<FocusHandle>,
-        cx: &mut Context<Workspace>,
+        cx: &gpui::App,
     ) -> Self {
         Self {
             scope: default_scope,

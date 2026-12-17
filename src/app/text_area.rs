@@ -44,7 +44,7 @@ impl TextArea {
     pub(super) fn with_placeholder(
         placeholder: &'static str,
         palette: super::theme::Palette,
-        cx: &mut Context<Self>,
+        cx: &gpui::App,
     ) -> Self {
         Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -232,7 +232,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        self.buf.text_for_range(range, actual)
+        Some(self.buf.text_for_range(range, actual))
     }
 
     fn selected_text_range(
@@ -241,7 +241,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        self.buf.selected_text_range()
+        Some(self.buf.selected_text_range())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {

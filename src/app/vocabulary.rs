@@ -3,7 +3,7 @@ use super::{
     document::{self, WordSpan},
 };
 use gpui::{Context, Window};
-use listenfolio_transcription::transcript::{SegmentSplitMap, Word};
+use listenfolio_transcription::transcript::SegmentSplitMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -117,7 +117,7 @@ pub(super) fn remap_position_after_merge(
     position: (usize, usize),
     span: WordSpan,
 ) -> Option<(usize, usize)> {
-    if !span.is_merged() || position.0 != span.row || position.1 < span.start_column {
+    if !span.is_multi_word() || position.0 != span.row || position.1 < span.start_column {
         return Some(position);
     }
     if position.1 <= span.end_column {
@@ -127,7 +127,7 @@ pub(super) fn remap_position_after_merge(
 }
 
 pub(super) fn remap_span_after_merge(target: WordSpan, merge_span: WordSpan) -> Option<WordSpan> {
-    if !merge_span.is_merged()
+    if !merge_span.is_multi_word()
         || target.row != merge_span.row
         || target.end_column < merge_span.start_column
     {
@@ -145,7 +145,7 @@ pub(super) fn remap_span_after_merge(target: WordSpan, merge_span: WordSpan) -> 
 }
 
 pub(super) fn adjust_lookups_after_merge(lookups: &mut Vec<Lookup>, span: WordSpan) -> bool {
-    if !span.is_merged() {
+    if !span.is_multi_word() {
         return false;
     }
     let mut changed = false;
@@ -202,12 +202,6 @@ pub(super) fn remap_lookups_after_split(
         true
     });
     changed
-}
-
-impl Document {
-    pub(super) fn word_at(&self, row: usize, column: usize) -> Option<&Word> {
-        self.transcript.segments.get(row)?.words.get(column)
-    }
 }
 
 struct SyncRequest {
@@ -537,7 +531,7 @@ impl Workspace {
         saved_vocabulary: Option<Vec<Lookup>>,
     ) {
         self.phrase_popover = None;
-        if !span.is_merged() {
+        if !span.is_multi_word() {
             self.refresh_vocabulary_suggestions();
             return;
         }

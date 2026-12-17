@@ -67,7 +67,7 @@ pub(super) struct HistoryDeleteFocus {
 }
 
 impl HistoryDeleteFocus {
-    pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(cx: &gpui::App) -> Self {
         Self {
             cancel: cx.focus_handle(),
             confirm: cx.focus_handle(),
@@ -314,11 +314,9 @@ impl Entry {
     }
 
     pub(super) fn load_document_and_vocabulary(&self) -> Result<(Vec<Lookup>, Option<Document>)> {
-        let root = self
-            .folder
-            .parent()
-            .context("Missing parent directory for transcript")?;
-        let _lock = lock_history(root)?;
+        let (_lock, _) = self.lock_history_verified(
+            "Transcript changed on disk; reopen ListenFolio and try again.",
+        )?;
         let mut lookups = self.load_vocabulary()?;
         if lookups.is_empty() {
             return Ok((lookups, None));
@@ -349,7 +347,7 @@ impl Entry {
         let (_lock, _) = self.lock_history_verified(
             "Transcript changed on disk; reopen ListenFolio and try again.",
         )?;
-        let merged_vocabulary = if span.is_merged() {
+        let merged_vocabulary = if span.is_multi_word() {
             let mut saved = self.load_vocabulary()?;
             let changed = vocabulary::adjust_lookups_after_merge(&mut saved, span);
             Some((saved, changed))
@@ -1176,15 +1174,11 @@ impl Workspace {
             }
             self.audio = Some(Arc::new(entry.media()));
         }
-        self.update_history(vec![entry]);
+        self.update_history([entry]);
     }
 
-    pub(super) fn update_history(&mut self, entries: Vec<Entry>) {
+    pub(super) fn update_history(&mut self, entries: impl IntoIterator<Item = Entry>) {
         merge_history(&mut self.history, entries);
-    }
-
-    pub(super) fn replace_history_entry(&mut self, updated: Entry) {
-        replace_entry_in_history(&mut self.history, updated);
     }
 
     pub(super) fn open_history(&mut self, entry: Entry, cx: &mut Context<Self>) {
@@ -1333,7 +1327,7 @@ impl Workspace {
     }
 }
 
-fn merge_history(history: &mut Vec<Entry>, entries: Vec<Entry>) {
+fn merge_history(history: &mut Vec<Entry>, entries: impl IntoIterator<Item = Entry>) {
     history.extend(entries);
     history.sort_unstable_by(|left, right| {
         right
@@ -1344,9 +1338,9 @@ fn merge_history(history: &mut Vec<Entry>, entries: Vec<Entry>) {
     history.dedup_by(|left, right| left.folder == right.folder);
 }
 
-fn replace_entry_in_history(history: &mut Vec<Entry>, updated: Entry) {
+pub(super) fn replace_entry_in_history(history: &mut Vec<Entry>, updated: Entry) {
     history.retain(|entry| entry.folder != updated.folder);
-    merge_history(history, vec![updated]);
+    merge_history(history, [updated]);
 }
 
 fn take_confirming_delete<T>(

@@ -56,7 +56,7 @@ mod ui;
 mod video;
 mod vocabulary;
 
-pub(crate) use ui::bind_keys;
+pub(super) use ui::bind_keys;
 
 const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const TRANSCRIPTION_TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -219,7 +219,7 @@ struct StoredRetranscription {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::app) enum WordEditExpand {
+enum WordEditExpand {
     Previous,
     Next,
 }
@@ -305,7 +305,7 @@ impl PhrasePopover {
     }
 }
 
-pub struct Workspace {
+pub(super) struct Workspace {
     focus: FocusHandle,
     hardware: Hardware,
     selected_model: ModelKind,
@@ -381,7 +381,6 @@ pub struct Workspace {
     history_delete_focus: HistoryDeleteFocus,
     saving_document: bool,
     saving_retranscription: Option<Box<RetranscribePreview>>,
-    retranscribe_confirm: bool,
     retranscribe_confirm_focus: RetranscribeConfirmFocus,
     storage_error: Option<Text>,
     url_error: Option<Text>,
@@ -437,7 +436,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hardware = Hardware::detect();
         let vulkan_supported = hardware.vulkan_supported();
         let selected_model = model::load_preferred(hardware.recommended_model(vulkan_supported));
@@ -461,13 +460,8 @@ impl Workspace {
             .detach();
         executor
             .spawn(async move {
-                let mut order = Vec::with_capacity(ModelKind::ALL.len());
-                order.push(selected_model);
-                for kind in ModelKind::ALL {
-                    if kind != selected_model {
-                        order.push(kind);
-                    }
-                }
+                let order = std::iter::once(selected_model)
+                    .chain(ModelKind::ALL.into_iter().filter(|&kind| kind != selected_model));
                 for kind in order {
                     let _ = check_sender.try_send(Message::Checked(
                         kind,
@@ -748,7 +742,7 @@ impl Workspace {
             dictionary_packs: [dictionary::PackStatus::Checking;
                 dictionary::DictionaryPack::ALL.len()],
             dictionary_pack_remove_error: None,
-            dictionary_indices: [None, None, None],
+            dictionary_indices: std::array::from_fn(|_| None),
             dictionary_loading: [false; dictionary::DictionaryPack::ALL.len()],
             dictionary_load_generation: [0; dictionary::DictionaryPack::ALL.len()],
             saved_subtitle: None,
@@ -769,7 +763,6 @@ impl Workspace {
             history_delete_focus: HistoryDeleteFocus::new(cx),
             saving_document: false,
             saving_retranscription: None,
-            retranscribe_confirm: false,
             retranscribe_confirm_focus: RetranscribeConfirmFocus::new(cx),
             storage_error: None,
             url_error: None,
@@ -847,7 +840,12 @@ impl Workspace {
         self.sync_input_palettes(self.palette(), cx);
         cx.notify();
         if self.theme_motion.is_animating() {
-            self.schedule_theme_frame(window, cx);
+            Self::schedule_animator_frame(
+                &mut self.theme_motion,
+                window,
+                cx,
+                Self::advance_theme_transition,
+            );
         }
     }
 
@@ -875,10 +873,6 @@ impl Workspace {
         if self.theme_motion.is_animating() {
             Self::schedule_animator_frame(&mut self.theme_motion, window, cx, Self::advance_theme_transition);
         }
-    }
-
-    fn schedule_theme_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        Self::schedule_animator_frame(&mut self.theme_motion, window, cx, Self::advance_theme_transition);
     }
 
     fn toggle_vocabulary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -941,7 +935,7 @@ impl Workspace {
         self.transcribing.is_none()
             && self.history_rename.is_none()
             && self.history_deletion.is_none()
-            && !self.retranscribe_confirm
+            && !self.is_retranscribe_confirming()
             && self.saving_retranscription.is_none()
             && !self.picker_open
             && !self.exporting
@@ -1096,7 +1090,6 @@ impl Workspace {
         self.transcript_search.reset();
         self.search_input.update(cx, |input, cx| input.clear(cx));
         self.document_menu_open = false;
-        self.retranscribe_confirm = false;
         self.speed_menu_open = false;
         self.speed_slider_dragging = false;
         self.export_notice = None;
@@ -1133,7 +1126,7 @@ impl Workspace {
         }
     }
 
-    pub(in crate::app) fn aggregate_model_status(&self) -> &Model {
+    fn aggregate_model_status(&self) -> &Model {
         if let Some(downloading) = self
             .models
             .iter()
@@ -1172,13 +1165,13 @@ impl Workspace {
         &Model::Missing
     }
 
-    pub(in crate::app) fn ready_models(&self) -> impl Iterator<Item = ModelKind> + '_ {
+    fn ready_models(&self) -> impl Iterator<Item = ModelKind> + '_ {
         ModelKind::ALL
             .into_iter()
             .filter(|&kind| matches!(self.models[kind as usize], Model::Ready(_)))
     }
 
-    pub(in crate::app) fn effective_selected_model(&self) -> Option<ModelKind> {
+    fn effective_selected_model(&self) -> Option<ModelKind> {
         if matches!(self.models[self.selected_model as usize], Model::Ready(_)) {
             return Some(self.selected_model);
         }
@@ -1942,7 +1935,7 @@ impl Workspace {
                         if let Some(modal) = &mut self.anki_export_modal {
                             modal.reconcile_stored_current(entry.clone(), self.vocabulary.len());
                         }
-                        self.update_history(vec![entry]);
+                        self.update_history([entry]);
                     }
                     Err(error) => {
                         log::error!(target: "History", "Failed to save transcript: {error:#}");
@@ -1955,15 +1948,10 @@ impl Workspace {
                 let preview = self.saving_retranscription.take();
                 match result {
                     Ok(StoredRetranscription { entry, document }) => {
-                        let (previous_audio, _, _) = release_media_before_audio_swap(
-                            &mut self.player,
-                            &mut self.video_decoder,
-                            &mut self.playing,
-                            Duration::ZERO,
-                            &mut self.audio,
-                            entry.media(),
-                        );
-                        if let Some(previous_audio) = previous_audio {
+                        self.player = None;
+                        self.video_decoder = None;
+                        self.playing = false;
+                        if let Some(previous_audio) = self.audio.take() {
                             cx.background_executor()
                                 .spawn(async move {
                                     drop(previous_audio);
@@ -1975,7 +1963,7 @@ impl Workspace {
                         self.active_entry = Some(entry.clone());
                         self.list.reset(document.paragraphs.len());
                         self.transcript = Some(Arc::new(document));
-                        self.replace_history_entry(entry);
+                        history::replace_entry_in_history(&mut self.history, entry);
                         self.start_video(Duration::ZERO, cx);
                         self.refresh_playhead();
                         self.ensure_dictionaries_loaded(cx);
@@ -2019,11 +2007,12 @@ impl Workspace {
                 self.exporting = false;
                 match result {
                     Ok(Some(saved)) => {
-                        let label = saved.path.display();
-                        log::info!(target: "Export", "Saved {label}.");
-                        self.export_notice = Some(saved.path.clone());
+                        log::info!(target: "Export", "Saved {}.", saved.path.display());
                         if saved.is_subtitle() {
+                            self.export_notice = Some(saved.path.clone());
                             self.saved_subtitle = Some(saved);
+                        } else {
+                            self.export_notice = Some(saved.path);
                         }
                     }
                     Ok(None) => {}
@@ -2401,7 +2390,10 @@ impl Workspace {
     }
 
     fn save_transcript(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
-        let Some(document) = self.transcript.clone().filter(|_| self.can_import()) else {
+        if !self.can_import() {
+            return;
+        }
+        let Some(document) = self.transcript.clone() else {
             return;
         };
         self.exporting = true;
@@ -2450,9 +2442,10 @@ impl Workspace {
             || {
                 self.source
                     .as_ref()
-                    .map_or(self.locale.text(Text::Transcript), |source| {
-                        source.stem(self.locale)
-                    })
+                    .map_or_else(
+                        || self.locale.text(Text::Transcript),
+                        |source| source.stem(self.locale),
+                    )
             },
             Entry::title,
         )
@@ -2492,19 +2485,21 @@ fn sanitize_filename(raw: &str) -> String {
             }
         })
         .collect();
-    let trimmed: String = cleaned
-        .trim()
-        .trim_matches('.')
-        .chars()
-        .take(MAX_STEM_CHARS)
-        .collect();
-    let trimmed = trimmed.trim().trim_matches('.');
-    if trimmed.is_empty() {
+    let trimmed = cleaned.trim().trim_matches('.');
+    let bounded = match trimmed.char_indices().nth(MAX_STEM_CHARS) {
+        Some((end, _)) => &trimmed[..end],
+        None => trimmed,
+    }
+    .trim()
+    .trim_matches('.');
+    if bounded.is_empty() {
         "ListenFolio".to_owned()
-    } else if history::reserved_device_name(trimmed) {
-        format!("_{trimmed}")
+    } else if history::reserved_device_name(bounded) {
+        format!("_{bounded}")
+    } else if bounded.len() == cleaned.len() {
+        cleaned
     } else {
-        trimmed.to_owned()
+        bounded.to_owned()
     }
 }
 

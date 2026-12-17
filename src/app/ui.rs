@@ -72,7 +72,7 @@ impl Render for Workspace {
             .id("workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &FocusNext, window, cx| {
-                if view.retranscribe_confirm {
+                if view.is_retranscribe_confirming() {
                     view.focus_next_retranscribe_confirm_action(window, cx);
                 } else if view.is_confirming_history_delete() {
                     view.focus_next_history_delete_action(window, cx);
@@ -86,7 +86,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|view, _: &FocusPrevious, window, cx| {
-                if view.retranscribe_confirm {
+                if view.is_retranscribe_confirming() {
                     view.focus_previous_retranscribe_confirm_action(window, cx);
                 } else if view.is_confirming_history_delete() {
                     view.focus_previous_history_delete_action(window, cx);
@@ -119,7 +119,7 @@ impl Render for Workspace {
             })
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    if view.retranscribe_confirm {
+                    if view.is_retranscribe_confirming() {
                         view.cancel_retranscribe_confirm(window, cx);
                         cx.stop_propagation();
                     } else if view.is_confirming_history_delete() {

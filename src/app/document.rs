@@ -22,11 +22,7 @@ impl WordSpan {
         }
     }
 
-    pub(super) const fn is_merged(self) -> bool {
-        self.end_column > self.start_column
-    }
-
-    pub(super) const fn is_phrase(self) -> bool {
+    pub(super) const fn is_multi_word(self) -> bool {
         self.end_column > self.start_column
     }
 
@@ -175,7 +171,7 @@ impl SubtitleCue {
     }
 }
 
-pub(super) fn next_cue_len(words: &[Word]) -> usize {
+fn next_cue_len(words: &[Word]) -> usize {
     let Some(first) = words.first() else {
         return 0;
     };
@@ -226,6 +222,10 @@ impl Document {
             paragraphs,
             cues,
         }
+    }
+
+    pub(super) fn word_at(&self, row: usize, column: usize) -> Option<&Word> {
+        self.transcript.segments.get(row)?.words.get(column)
     }
 
     pub(super) fn cue_at(&self, position: Duration) -> Option<&SubtitleCue> {
@@ -322,21 +322,19 @@ impl Document {
         let Some(paragraph) = self.paragraphs.get_mut(span.row) else {
             return false;
         };
-        // Clear any multi-word disagreement metadata overlapping the edited range so no stale
-        // sibling span_offset/span_len survives a partial edit.
-        let mut clear_ranges = Vec::new();
-        for col in span.start_column..=span.end_column {
+        let mut col = span.start_column;
+        while col <= span.end_column {
             if let Some(alt) = &segment.words[col].alternative {
                 let start = col.saturating_sub(alt.span_offset);
                 let end = start
                     .saturating_add(alt.span_len.max(1) - 1)
                     .min(segment.words.len() - 1);
-                clear_ranges.push(start..=end);
-            }
-        }
-        for range in clear_ranges {
-            for col in range {
-                segment.words[col].alternative = None;
+                for word in &mut segment.words[start..=end] {
+                    word.alternative = None;
+                }
+                col = end + 1;
+            } else {
+                col += 1;
             }
         }
         let first_start = segment.words[span.start_column].start;
@@ -346,7 +344,7 @@ impl Document {
         merged.end = last_end;
         merged.confidence = None;
         merged.alternative = None;
-        if span.is_merged() {
+        if span.is_multi_word() {
             segment
                 .words
                 .drain((span.start_column + 1)..=span.end_column);

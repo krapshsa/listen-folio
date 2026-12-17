@@ -66,15 +66,12 @@ impl PackIndex {
 }
 
 pub(super) fn is_installed(pack: DictionaryPack) -> bool {
-    app_dirs::dictionaries_dir()
-        .map(|dir| is_installed_in(pack, &dir))
-        .unwrap_or(false)
+    app_dirs::dictionaries_dir().is_ok_and(|dir| is_installed_in(pack, &dir))
 }
 
 fn is_installed_in(pack: DictionaryPack, dir: &Path) -> bool {
     let meta_ok = fs::read_to_string(meta_path(pack, dir))
-        .map(|content| content.trim() == INDEX_VERSION)
-        .unwrap_or(false);
+        .is_ok_and(|content| content.trim() == INDEX_VERSION);
     if !meta_ok {
         return false;
     }

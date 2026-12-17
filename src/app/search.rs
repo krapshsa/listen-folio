@@ -173,7 +173,7 @@ impl Workspace {
             && !self.is_fullscreen_video()
             && self.active_modal_focus().is_none()
             && !self.is_confirming_history_delete()
-            && !self.retranscribe_confirm
+            && !self.is_retranscribe_confirming()
             && self.editing_word.is_none()
             && self.history_rename.is_none()
     }

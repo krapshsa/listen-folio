@@ -1,4 +1,4 @@
-use super::{Message, Model, Workspace, dictionary};
+use super::{Message, Model, Workspace};
 use crate::update;
 use gpui::Context;
 
@@ -67,12 +67,7 @@ impl Workspace {
                 .iter()
                 .any(|state| matches!(state, Model::Downloading(_)))
             && !self.import_tools.iter().any(|status| status.is_downloading())
-            && !self.dictionary_packs.iter().any(|status| {
-                matches!(
-                    status,
-                    dictionary::PackStatus::Downloading(..) | dictionary::PackStatus::Indexing
-                )
-            })
+            && !self.dictionary_packs.iter().any(|status| status.is_busy())
     }
 
     pub(super) fn check_app_updates(&mut self, cx: &mut Context<Self>) {

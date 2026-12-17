@@ -500,10 +500,16 @@ async fn read_zip_entry(
 }
 
 fn clean_gloss(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('’', "'")
+    let mut out = String::with_capacity(text.len());
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(if ch == '’' { '\'' } else { ch });
+        }
+    }
+    out
 }
 
 fn push_unique(map: &mut BTreeMap<String, Vec<String>>, key: &str, value: String, limit: usize) {

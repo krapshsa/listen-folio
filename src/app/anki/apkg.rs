@@ -395,14 +395,17 @@ fn build_dconf_json(now_secs: i64) -> Result<String> {
 }
 
 fn format_note_fields(card: &ExportCard, settings: &AnkiSettings) -> String {
+    use std::fmt::Write as _;
     let word = escape_html(&card.word);
     let headword = card.headword.as_deref().map(escape_html).unwrap_or_default();
-    let definition = card
-        .senses
-        .iter()
-        .map(|sense| format!("<div class=\"lf-sense\">{}</div>", escape_html(sense)))
-        .collect::<Vec<_>>()
-        .join("");
+    let mut definition = String::new();
+    for sense in &card.senses {
+        let _ = write!(
+            definition,
+            "<div class=\"lf-sense\">{}</div>",
+            escape_html(sense)
+        );
+    }
     let dictionary_source = card
         .dictionary_source
         .map(escape_html)
