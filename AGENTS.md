@@ -12,5 +12,5 @@
 ## Git Workflow
 
 - Commit after every completed change. If follow-up discussion reveals a fix needs further improvement, commit the follow-up revision as a new commit instead of amending or overwriting the previous commit.
-- After making a series of related commits (e.g. an initial change plus follow-up fixes), ask the user whether to squash those commits together.
+- Keep related commits separate instead of squashing them together, and do not prompt to squash commits.
 - When pushing, by default finish committing all pending changes first, run `git pull origin <current-branch> --rebase`, and then `git push`.
