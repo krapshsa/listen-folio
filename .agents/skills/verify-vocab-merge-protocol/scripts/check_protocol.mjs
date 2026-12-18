@@ -26,7 +26,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 
-const SYNC_COMMIT = "a8ee0f7";
+const SYNC_COMMIT = "415cea0";
 const COVERED_FILES = [
   "src/app.rs",
   "src/app/vocabulary.rs",
