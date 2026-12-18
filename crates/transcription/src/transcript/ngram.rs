@@ -1,4 +1,7 @@
-use super::{RefineChange, Segment, Transcript, TranscriptionHints, Word, strip_possessive};
+use super::{
+    RefineChange, Segment, Transcript, TranscriptionHints, Word, paragraphs::ends_sentence,
+    strip_possessive,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     cell::RefCell,
@@ -894,17 +897,6 @@ fn is_mid_sentence_capitalized(segment: &Segment, idx: usize, core: &str) -> boo
         return false;
     }
     !ends_sentence(&segment.words[idx - 1].text)
-}
-
-fn ends_sentence(text: &str) -> bool {
-    let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st."
-    ) {
-        return false;
-    }
-    trimmed.ends_with(['.', '?', '!'])
 }
 
 fn starts_dialogue_turn(text: &str) -> bool {

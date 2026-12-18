@@ -529,7 +529,7 @@ fn is_non_breaking_prev(token: &str) -> bool {
     )
 }
 
-fn ends_sentence(text: &str) -> bool {
+pub(super) fn ends_sentence(text: &str) -> bool {
     let text = text.trim_end_matches(['"', '\'', '”', '’', '」', '』', ')', '）', ']', '】']);
     if text.ends_with(['?', '!', '。', '！', '？']) {
         return true;
@@ -547,6 +547,9 @@ fn ends_sentence(text: &str) -> bool {
             | "ms"
             | "dr"
             | "prof"
+            | "sen"
+            | "gov"
+            | "rep"
             | "sr"
             | "jr"
             | "st"
@@ -805,5 +808,24 @@ mod tests {
         assert!(map.remap(0, 159).is_some());
         assert_eq!(map.remap(0, 160), None);
         assert_eq!(map.remap(1, 0), None);
+    }
+
+    #[test]
+    fn ends_sentence_handles_quoted_abbreviations_initialisms_and_ellipses() {
+        for non_terminal in [
+            "Dr.", "\"Dr.", "(vs.", "U.S.", "\"U.S.", "Jr.", "Sr.", "St.", "Sen.", "Gov.",
+            "Rep.", "e.g.", "wait...", ".",
+        ] {
+            assert!(
+                !ends_sentence(non_terminal),
+                "expected {non_terminal:?} not to end a sentence"
+            );
+        }
+        for terminal in ["world.", "\"Hello.\"", "(done.)", "really?", "stop!", "結束。"] {
+            assert!(
+                ends_sentence(terminal),
+                "expected {terminal:?} to end a sentence"
+            );
+        }
     }
 }

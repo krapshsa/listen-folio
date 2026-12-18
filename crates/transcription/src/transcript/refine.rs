@@ -1,6 +1,7 @@
 use super::{
     Segment, Transcript, TranscriptionHints, Word, levenshtein_slice,
     ngram::{self, NgramScorer},
+    paragraphs::ends_sentence,
     split_word_affixes, strip_possessive,
 };
 use serde::Serialize;
@@ -1507,11 +1508,6 @@ fn normalized_letters(text: &str) -> String {
         .filter(|ch| ch.is_ascii_alphanumeric())
         .map(|ch| ch.to_ascii_lowercase())
         .collect()
-}
-
-fn ends_sentence(text: &str) -> bool {
-    let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
-    trimmed.ends_with(['.', '!', '?']) && !is_honorific(trimmed)
 }
 
 fn has_internal_uppercase(text: &str) -> bool {

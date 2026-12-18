@@ -368,20 +368,7 @@ fn build_preview_items(
         .as_ref()
         .and_then(|_| root.title.take().or_else(|| root.description.take()));
     let entries = entries.unwrap_or_else(|| vec![Some(root)]);
-    let thumbnail_config = ureq::Agent::config_builder()
-        .tls_config(crate::mirror::tls_config())
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .timeout_recv_response(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(15)))
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .build();
-    let thumbnail_agent = ureq::Agent::with_parts(
-        thumbnail_config,
-        ureq::unversioned::transport::DefaultConnector::default(),
-        PublicIpResolver,
-    );
+    let thumbnail_agent = build_thumbnail_agent();
     let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         ensure!(!control.cancelled(), "Preview cancelled");
@@ -815,6 +802,24 @@ impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
     }
 }
 
+fn build_thumbnail_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .tls_config(crate::mirror::tls_config())
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicIpResolver,
+    )
+}
+
 fn fetch_thumbnail(
     agent: &ureq::Agent,
     url: &str,
@@ -1219,5 +1224,13 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         let ok = PublicIpResolver::resolve_netloc("1.1.1.1:443").unwrap();
         assert_eq!(ok.len(), 1);
+
+        let agent = build_thumbnail_agent();
+        assert!(agent.config().proxy().is_none());
+        let err = agent.get("http://127.0.0.1:9/thumb.jpg").call().unwrap_err();
+        assert!(
+            matches!(err, ureq::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PublicIpResolver PermissionDenied, got {err:?}"
+        );
     }
 }
