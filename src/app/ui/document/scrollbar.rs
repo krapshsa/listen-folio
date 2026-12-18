@@ -311,7 +311,6 @@ mod tests {
     #[test]
     fn computes_proportional_and_clamped_thumb_metrics() {
         let bounds = Bounds::new(point(px(700.), px(100.)), size(px(14.), px(508.)));
-        // viewport = 500, max_scroll = 500 -> content = 1000 -> half track height (250px)
         let top = compute_thumb_metrics(bounds, px(500.), px(500.), px(0.)).unwrap();
         assert_eq!(top.track_top, px(100. + TRACK_PADDING_Y));
         assert_eq!(top.track_height, px(500.));
@@ -324,7 +323,6 @@ mod tests {
         let bottom = compute_thumb_metrics(bounds, px(500.), px(500.), px(500.)).unwrap();
         assert_eq!(bottom.thumb_top, top.track_top + px(250.));
 
-        // Very long document clamps thumb height to MIN_THUMB_HEIGHT.
         let huge = compute_thumb_metrics(bounds, px(500.), px(50_000.), px(25_000.)).unwrap();
         assert_eq!(huge.thumb_height, px(MIN_THUMB_HEIGHT));
     }

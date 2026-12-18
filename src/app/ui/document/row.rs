@@ -1088,7 +1088,6 @@ mod tests {
             background_color: Some(rgb(0xe5e5e5).into()),
             ..Default::default()
         };
-        // High-priority search match "der" (9..12) inside low-priority active word "wonderful" (6..15).
         let merged = merge_highlights(text, vec![(9..12, high), (6..15, low)]);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].0, 6..9);
@@ -1098,7 +1097,6 @@ mod tests {
         assert_eq!(merged[2].0, 12..15);
         assert_eq!(merged[2].1.background_color, low.background_color);
 
-        // Drops out-of-bounds or inverted ranges defensively.
         let safe = merge_highlights(text, vec![(5..5, high), (0..999, high)]);
         assert!(safe.is_empty());
     }

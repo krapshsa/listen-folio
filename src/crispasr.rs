@@ -947,7 +947,6 @@ mod tests {
         assert!(!words[2].space_before);
         assert!(!words[6].space_before);
         assert!(words[7].space_before);
-        // Byte-fallback kanji 焦 (<0xE7><0x84><0xA6>) preserves its 0.40 low confidence.
         assert_eq!(words[3].confidence, Some(0.40));
         assert_eq!(words[6].confidence, Some(0.81));
         assert!(words[1].start == Duration::from_millis(8560));
@@ -1031,7 +1030,6 @@ mod tests {
         assert_eq!((how.start, how.end), (Duration::from_millis(1000), Duration::from_millis(1300)));
         assert_eq!(how.confidence, Some(0.47));
 
-        // Dropped `?` must not stretch `doing?` across the 1.6s pause before `It's`.
         let doing = words.iter().find(|w| w.text == "doing?").unwrap();
         assert_eq!(doing.end, Duration::from_millis(2000));
         assert_eq!(doing.confidence, Some(0.99));
@@ -1039,7 +1037,6 @@ mod tests {
         let its = words.iter().find(|w| w.text == "It's").unwrap();
         assert_eq!((its.start, its.end), (Duration::from_millis(3600), Duration::from_millis(3900)));
 
-        // Dropped byte-fallback kanji `枠` is recovered with interpolated timing and decoded confidence.
         let waku = words.iter().find(|w| w.text == "枠").unwrap();
         assert_eq!((waku.start, waku.end), (Duration::from_millis(4500), Duration::from_millis(4900)));
         assert_eq!(waku.confidence, Some(0.92));

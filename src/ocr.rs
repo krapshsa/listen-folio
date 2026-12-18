@@ -56,8 +56,6 @@ fn save_enabled_to(directory: &Path, enabled: bool) -> io::Result<()> {
     app_dirs::write_atomic(&directory.join(VIDEO_OCR_CONFIG), value.as_bytes())
 }
 
-/// Extracts on-screen text lines from evenly sampled keyframes of a video using
-/// FFmpeg keyframe decoding and Windows' built-in `Windows.Media.Ocr` engine.
 pub fn extract_video_text(
     video: &Path,
     duration: Duration,

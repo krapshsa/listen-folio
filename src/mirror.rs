@@ -235,8 +235,6 @@ struct ProbeOutcome {
     result: Result<(u64, Duration)>,
 }
 
-/// Probes candidates concurrently with a small Range request and places the
-/// fastest reachable candidate first without waiting for slow or stalled mirrors.
 pub fn order_by_speed(candidates: &[MirrorCandidate<'_>], log_target: &str) -> Vec<usize> {
     let default_order: Vec<usize> = (0..candidates.len()).collect();
     if candidates.len() <= 1 {
@@ -440,8 +438,6 @@ struct ResumeRequest<'a> {
     log_target: &'a str,
 }
 
-/// Downloads a file with automatic HTTP Range resume on transient mid-stream
-/// disconnects and verifies exact byte length and SHA-256.
 pub fn download_verified_file(
     spec: VerifiedDownload<'_>,
     output: &mut File,
@@ -459,8 +455,6 @@ pub fn download_verified_file(
     )
 }
 
-/// Downloads a file whose exact length is discovered from `Content-Length`
-/// (bounded by `byte_limit`), with automatic HTTP Range resume and SHA-256 verification.
 pub fn download_verified_bounded(
     spec: VerifiedBoundedDownload<'_>,
     output: &mut File,
@@ -478,8 +472,6 @@ pub fn download_verified_bounded(
     )
 }
 
-/// Streams a single HTTP response (allowing HTTP gzip) into `output`,
-/// enforcing `byte_limit` and optionally verifying the decompressed SHA-256.
 pub fn download_stream(
     spec: StreamDownload<'_>,
     output: &mut File,

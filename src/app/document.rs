@@ -66,10 +66,6 @@ pub(super) fn column_at(
         .map(|local| column_offset + local)
 }
 
-/// Splits a word or merged span into `(leading_punct, core, trailing_punct)`.
-///
-/// Inner marks (`don't`, `red-headed`, or punctuation between merged words) stay
-/// inside `core`. Pure-punctuation tokens keep the full text as `core`.
 pub(super) fn split_outer_punctuation(text: &str) -> (&str, &str, &str) {
     let Some(first_alnum) = text.find(char::is_alphanumeric) else {
         return ("", text, "");
@@ -86,8 +82,6 @@ pub(super) fn split_outer_punctuation(text: &str) -> (&str, &str, &str) {
     )
 }
 
-/// Re-attaches preserved outer punctuation around `replacement` without
-/// duplicating punctuation the user explicitly typed at the corresponding edge.
 pub(super) fn apply_outer_punctuation(original: &str, replacement: &str) -> String {
     if !replacement.chars().any(char::is_alphanumeric) {
         return replacement.to_owned();

@@ -272,7 +272,6 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 
 fn strip_non_spoken_line_prefixes(line: &str) -> String {
     let mut current = line.trim();
-    // Strip markdown heading markers, blockquotes, and bullet prefixes.
     loop {
         if let Some(rest) = current.strip_prefix('#') {
             current = rest.trim_start_matches('#').trim_start();
@@ -299,8 +298,6 @@ fn strip_non_spoken_line_prefixes(line: &str) -> String {
         break;
     }
 
-    // Strip short speaker prefixes like "Host:", "Speaker 1:", "Sarah Lane:"
-    // while keeping lines like "source: 9to5Mac" or normal sentences intact.
     if let Some(rest) = strip_speaker_prefix(current) {
         current = rest;
     }
@@ -472,15 +469,11 @@ fn collect_ngram_anchors<const N: usize>(
     anchors
 }
 
-/// Finds a high-weight non-overlapping strictly monotonic chain of anchors in O(K log K)
-/// using a Fenwick tree over compressed `ref_start` coordinates, with a diagonal-continuity
-/// bonus so coherent contiguous spans beat scattered coincidence matches.
 fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
     if candidates.is_empty() {
         return Vec::new();
     }
 
-    // Coordinate-compress all ref positions (starts and ends).
     let mut ref_coords: Vec<usize> = candidates
         .iter()
         .flat_map(|a| [a.ref_start, a.ref_start + a.len])
@@ -489,24 +482,17 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
     ref_coords.dedup();
     let coord_index = |val: usize| -> usize { ref_coords.binary_search(&val).unwrap_or(0) + 1 };
 
-    // Fenwick tree storing best (score, candidate_index) for prefix of ref_end <= ref_start.
     let tree_len = ref_coords.len() + 2;
     let mut bit: Vec<(i64, Option<usize>)> = vec![(0, None); tree_len];
     let mut dp_score = vec![0i64; candidates.len()];
     let mut dp_prev: Vec<Option<usize>> = vec![None; candidates.len()];
 
-    // Pending updates indexed by asr_end so we only insert an anchor into the BIT once
-    // current asr_start >= prev.asr_end (strictly non-overlapping in ASR).
     let mut pending: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(candidates.len());
-
-    // Also allow consecutive overlapping anchors on the exact same diagonal (a+1, r+1)
-    // to extend seamlessly by looking up exact previous diagonal match.
     let mut diag_last: HashMap<(usize, usize), usize> = HashMap::with_capacity(candidates.len());
 
     let mut best_overall: (i64, Option<usize>) = (0, None);
 
     for (idx, anchor) in candidates.iter().enumerate() {
-        // Flush all anchors whose asr_end <= anchor.asr_start.
         while let Some(&Reverse((asr_end, prev_idx))) = pending.peek() {
             if asr_end > anchor.asr_start {
                 break;
@@ -519,7 +505,6 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
         let start_pos = coord_index(anchor.ref_start);
         let (mut best_prev_score, best_prev_idx) = bit_query(&bit, start_pos);
 
-        // Prefer seamless 1-step diagonal extension (sliding n-gram window).
         if anchor.asr_start > 0
             && anchor.ref_start > 0
             && let Some(&prev_idx) = diag_last.get(&(anchor.asr_start - 1, anchor.ref_start - 1))
@@ -537,7 +522,6 @@ fn weighted_monotonic_chain(candidates: &[Anchor]) -> Vec<Anchor> {
             }
         }
 
-        // Small proximity bonus when ref gap closely tracks asr gap.
         if let Some(prev_idx) = best_prev_idx {
             let prev = candidates[prev_idx];
             let da = anchor.asr_start.saturating_sub(prev.asr_start + prev.len);
@@ -601,7 +585,6 @@ fn merge_overlapping_anchors(anchors: Vec<Anchor>) -> Vec<Anchor> {
                 continue;
             }
             if anchor.asr_start < last_asr_end || anchor.ref_start < last_ref_end {
-                // Trim overlap from the incoming anchor.
                 let skip_a = last_asr_end.saturating_sub(anchor.asr_start);
                 let skip_r = last_ref_end.saturating_sub(anchor.ref_start);
                 let skip = skip_a.max(skip_r);
@@ -698,7 +681,6 @@ fn build_alignment_plan(
 
     let mut builder = PlanBuilder::new();
 
-    // Leading edge before first anchor: try aligning a bounded window immediately before first_ref.
     let first = anchors[0];
     if first.asr_start > 0 {
         let asr_slice = &asr[..first.asr_start];
@@ -722,7 +704,6 @@ fn build_alignment_plan(
     }
 
     for (idx, &anchor) in anchors.iter().enumerate() {
-        // Emit exact anchor words with ASR timestamps.
         let mut anchor_words = Vec::with_capacity(anchor.len);
         let mut cursor_ms = builder.prev_end_ms;
         for k in 0..anchor.len {
@@ -745,7 +726,6 @@ fn build_alignment_plan(
         }
         builder.push_aligned(anchor_words, anchor.len);
 
-        // Handle internal gap before the next anchor.
         let Some(&next) = anchors.get(idx + 1) else {
             continue;
         };
@@ -755,7 +735,6 @@ fn build_alignment_plan(
         let ref_gap_end = next.ref_start;
 
         if asr_gap_start == asr_gap_end {
-            // ASR has 0 words between anchors; ignore inserted editorial notes in reference text.
             continue;
         }
         let asr_slice = &asr[asr_gap_start..asr_gap_end];
@@ -775,7 +754,6 @@ fn build_alignment_plan(
         }
     }
 
-    // Trailing edge after last anchor.
     if let Some(&last) = anchors.last() {
         let tail_asr_start = last.asr_start + last.len;
         let tail_ref_start = last.ref_start + last.len;
@@ -833,8 +811,6 @@ fn align_edge_gap(
         quality >= 0.45 || short_fix
     };
 
-    // For leading edge, align reversed so trailing unmatched reference header notes are free to skip.
-    // For trailing edge, align forward so trailing unmatched reference footer notes are free to skip.
     if side == EdgeSide::Leading {
         let rev_asr: Vec<AsrToken> = asr.iter().rev().cloned().collect();
         let rev_ref: Vec<RefToken> = reference.iter().rev().cloned().collect();
@@ -843,7 +819,6 @@ fn align_edge_gap(
         if !accepts_edge(matched_count, used_ref_prefix) {
             return None;
         }
-        // Map back to forward order over the exact suffix of `reference` used.
         let ref_start = reference.len() - used_ref_prefix;
         let used_ref = &reference[ref_start..];
         let mut ref_spans: Vec<Option<(u64, u64)>> = vec![None; used_ref.len()];
@@ -887,10 +862,6 @@ fn align_internal_gap(
     let asr_ratio = matched_count as f32 / asr.len() as f32;
     let ref_ratio = matched_count as f32 / reference.len() as f32;
 
-    // Accept either:
-    // 1. Short local substitution between exact anchors (e.g. ASR "Massimo" vs ref "Masimo",
-    //    or ASR "SOC Radar" vs ref "SOCRadar", or 1-4 mismatched words).
-    // 2. Longer gap with solid bidirectional word overlap.
     let short_local_repair = asr.len() <= 4 && reference.len() <= 4;
     let solid_overlap = asr_ratio >= 0.40 && ref_ratio >= 0.35;
     if !short_local_repair && !solid_overlap {
@@ -941,8 +912,6 @@ fn global_gap_dp(asr: &[AsrToken], reference: &[RefToken]) -> GapAlignment {
     backtrack_dp(asr, reference, &trace, reference.len(), asr.len())
 }
 
-/// Semi-global alignment where `asr` (cols 1..=m) must be consumed completely,
-/// while trailing extra `reference` words (after row `best_i`) are free to skip.
 fn semi_global_dp(
     asr: &[AsrToken],
     reference: &[RefToken],
@@ -1142,8 +1111,6 @@ fn materialize_aligned_transcript(
     for block in blocks {
         match block {
             OutputBlock::Aligned(items) => {
-                // Group by explicit paragraph breaks from the reference text; if a single
-                // paragraph is very long, let `into_readable_paragraphs` balance it cleanly.
                 let mut current: Vec<Word> = Vec::new();
                 for (mut word, break_before) in items {
                     if break_before && !current.is_empty() {
@@ -1180,7 +1147,6 @@ fn materialize_aligned_transcript(
         }
     }
 
-    // Ensure every segment's first word has `space_before = false` and valid start/end bounds.
     for segment in &mut segments {
         if let Some(first) = segment.words.first_mut() {
             first.space_before = false;
@@ -1201,7 +1167,6 @@ fn push_aligned_paragraph(segments: &mut Vec<Segment>, words: Vec<Word>, duratio
     let start = first.start;
     let end = last.end;
     let seg = Segment { start, end, words };
-    // Keep short/medium user paragraphs intact; only auto-split giant unparagraphed walls (> 120 words).
     if seg.words.len() > 120 {
         let split = Transcript {
             duration,
@@ -1365,7 +1330,6 @@ Show Notes & Takeaways:
         assert!(!text.contains("Host:"), "speaker label must be stripped: {text}");
         assert!(!text.contains("Takeaways"), "trailing notes must be excluded: {text}");
 
-        // Timestamps remain strictly monotonic.
         let mut prev_start = Duration::ZERO;
         for seg in &transcript.segments {
             for word in &seg.words {

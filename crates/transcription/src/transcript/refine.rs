@@ -737,7 +737,6 @@ fn refine_honorific_surnames(
         let code = phonetic_code(&norm);
         let pair_min_conf = min_confidence(&segment.words[idx..=idx + 1]).unwrap_or(1.0);
 
-        // Require exact phonetic match so unrelated surnames like "Mr. Long" are never altered.
         let Some(candidate) = pool.surnames.iter().find(|candidate| {
             candidate.norm != norm
                 && candidate.phonetic == code
@@ -1302,18 +1301,11 @@ fn clear_overlapping_alternatives(words: &mut [Word], start: usize, end: usize) 
     }
 }
 
-/// English ASR-oriented Metaphone-like phonetic encoder.
-///
-/// Maps phonetically confusable spellings to comparable consonant skeletons:
-/// - `Huang` / `Wong` -> `WNK`
-/// - `Darrell` / `Daryl` -> `TRL`
-/// - `Nvidia` (`ANFT`) vs `Ed Vidia` (`ATFT`) -> edit distance 1
 pub(super) fn phonetic_code(word: &str) -> String {
     let mut s = normalized_letters(word);
     if s.is_empty() {
         return String::new();
     }
-    // Spoken letter-N prefix before consonant ("Nvidia" = "en-vidia", "NFL" = "en-ef-el").
     if s.starts_with('n') && s.as_bytes().get(1).is_some_and(|b| !is_vowel(*b)) {
         s.insert(0, 'e');
     }

@@ -591,7 +591,6 @@ pub(super) fn download_x(
     let request = YtDlpRequest {
         url: &url,
         format: "b[ext=mp4][height<=720]/bv[height<=720]+ba/b[ext=mp4]/bv+ba/b",
-        // Default to the first video on multi-video posts unless a specific /video/N was requested.
         playlist_item: Some(video_index.unwrap_or(1)),
         subtitle_lang: options.subtitle_lang.as_deref(),
         platform: SourcePlatform::X,
@@ -1166,7 +1165,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id_path = dir.path().join(DOWNLOAD_ID_FILE);
 
-        // Missing expected ID should succeed even if yt-dlp wrote null or no ID file.
         let unpinned = WebSelection {
             index: 1,
             media_id: None,

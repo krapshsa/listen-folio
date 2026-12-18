@@ -92,7 +92,6 @@ pub(super) fn remove(pack: DictionaryPack) -> Result<()> {
 }
 
 fn remove_from_dir(pack: DictionaryPack, dir: &Path) -> Result<()> {
-    // Remove the marker first so a partial cleanup never leaves a broken pack looking installed.
     remove_if_exists(&meta_path(pack, dir))?;
     remove_if_exists(&data_path(pack, dir))?;
     if pack.has_forms_file() {
@@ -119,7 +118,6 @@ pub(super) fn write_pack_to_dir(
     fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     ensure!(!entries.is_empty(), "Dictionary index is empty");
 
-    // Invalidate any previous marker before replacing files so partial writes never look ready.
     remove_if_exists(&meta_path(pack, dir))?;
     write_tsv_atomically(&data_path(pack, dir), entries)?;
     if pack.has_forms_file() {

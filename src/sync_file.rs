@@ -6,8 +6,6 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Synchronous `std::fs::File` adapter for `async_zip` under `block_on` on
-/// background threads, avoiding `async_fs` blocking-pool dispatch per read.
 pub(crate) struct SyncFile(pub File);
 
 impl AsyncRead for SyncFile {

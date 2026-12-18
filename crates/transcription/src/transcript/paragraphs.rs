@@ -75,7 +75,6 @@ impl Transcript {
                         paragraph_characters = 0;
                         sentences = 0;
                     } else if index == 0 {
-                        // The recognition fragment drops its leading separator.
                         word.space_before = needs_joining_space(&previous.text, &word.text);
                     }
                 }
@@ -711,7 +710,6 @@ mod tests {
                 alternative: None,
             })
             .collect();
-        // Place a 4-word disagreement span right around the midpoint where a split wants to land.
         for offset in 0..4 {
             words[42 + offset].alternative = Some(WordAlternative {
                 text: "other words".to_owned(),

@@ -1207,7 +1207,6 @@ fn youtube_icon() -> AnyElement {
                 point(snap(bounds.right()), snap(bounds.bottom())),
             );
             window.paint_quad(fill(snapped, red).corner_radii(px(3.5)));
-            // Nudge slightly up so the small play mark sits at optical center across fractional DPI scales.
             let center = snapped.center() - point(px(0.), px(0.35));
             let mut play = PathBuilder::fill();
             play.add_polygon(

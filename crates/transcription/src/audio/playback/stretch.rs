@@ -58,8 +58,6 @@ impl StretchControl {
     }
 }
 
-/// Real-time WSOLA (Waveform Similarity Overlap-Add) time-stretcher that changes
-/// playback speed while preserving voice pitch and tracking exact source-media position.
 pub(super) struct TimeStretch<S> {
     source: S,
     channel_count: ChannelCount,
@@ -493,7 +491,6 @@ mod tests {
     #[test]
     fn half_speed_near_eof_does_not_fade_from_silence() {
         let sample_rate = NonZero::new(16_000).unwrap();
-        // 3500 frames (~218.75ms) leaves a partial tail near EOF at 0.5x speed.
         let source = SineSource {
             samples: vec![0.8; 3_500],
             index: 0,

@@ -440,7 +440,6 @@ impl Entry {
                 .file_name()
                 .context("Missing transcript folder name")?;
             metadata.title = metadata.title_in(&self.folder).to_owned();
-            // Until the move finishes, readers still see the title of the original folder.
             metadata.pending_title = Some(title.clone());
             write_json(&self.folder.join(METADATA), &metadata)
                 .context("Failed to save new title; ensure the folder is writable.")?;
@@ -453,7 +452,6 @@ impl Entry {
         if folder == self.folder {
             result.context("Failed to save new title; ensure the folder is writable.")?;
         } else if let Err(error) = result {
-            // A matching pending title already records the move if this write fails.
             log::warn!(target: "History", "{error:#}");
         }
         Ok(Self { folder, metadata })
@@ -484,7 +482,6 @@ impl Entry {
         let staging = tempfile::Builder::new()
             .prefix(".deleted-")
             .tempdir_in(&root)?;
-        // Move the archive out of the history list before recursive cleanup can fail.
         rename::move_folder(&folder, &staging.path().join("archive"))
             .context("Failed to remove transcript folder; close programs using it and try again.")?;
         Ok(staging)
@@ -625,7 +622,6 @@ pub(in crate::app) fn store(
     copy_original(source, audio.video.as_deref(), folder.path())?;
     write_json(&folder.path().join(TRANSCRIPT), transcript)?;
     let metadata = Metadata::new(source, transcript.duration, audio.hints.clone(), user_context);
-    // A concurrent scan can discover the entry only after all of its files are ready.
     write_json(&folder.path().join(METADATA), &metadata)?;
     Ok(Entry {
         folder: folder.keep(),
@@ -2005,7 +2001,6 @@ mod tests {
             Some("targetword")
         );
 
-        // Reloading from disk reflects the persisted split and remapped vocabulary.
         let reloaded_doc = entry.load_document()?;
         let reloaded_vocab = entry.load_vocabulary()?;
         assert_eq!(reloaded_doc.paragraphs.len(), doc.paragraphs.len());

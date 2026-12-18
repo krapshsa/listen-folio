@@ -60,8 +60,6 @@ impl TranscriptSearch {
         self.return_focus = None;
     }
 
-    /// Recomputes matches for `query` against `document`, returning the row of
-    /// the selected active match (if any) so the list can scroll to reveal it.
     pub(super) fn update_query(
         &mut self,
         query: &str,
@@ -77,8 +75,6 @@ impl TranscriptSearch {
         self.active_match().map(|matched| matched.row)
     }
 
-    /// Re-evaluates the current query after the document text has changed
-    /// (for example after committing a word correction).
     pub(super) fn refresh_document(&mut self, document: &Document, preferred_row: usize) {
         if !self.open {
             return;
@@ -106,7 +102,6 @@ impl TranscriptSearch {
         self.matches.get(next).map(|matched| matched.row)
     }
 
-    /// Returns `(first_global_index, matches_slice)` for all matches in `row`.
     pub(super) fn row_matches(&self, row: usize) -> (usize, &[SearchMatch]) {
         if !self.open || self.matches.is_empty() {
             return (0, &[]);
@@ -116,7 +111,6 @@ impl TranscriptSearch {
         (start, &self.matches[start..end])
     }
 
-    /// Collects distinct matched rows paired with whether each row holds the active match.
     pub(super) fn scrollbar_markers(&self) -> Vec<(usize, bool)> {
         if !self.open || self.matches.is_empty() {
             return Vec::new();
@@ -277,8 +271,6 @@ impl Workspace {
     }
 }
 
-/// Finds all non-overlapping, case-insensitive occurrences of `query` in `text`,
-/// returning exact UTF-8 char-boundary byte ranges in `text`.
 pub(super) fn find_matches_in_text(text: &str, query: &str) -> Vec<Range<usize>> {
     if text.is_empty() || query.is_empty() {
         return Vec::new();
@@ -413,23 +405,19 @@ mod tests {
             ..Default::default()
         };
 
-        // Fresh search starting at scrolled row 1 jumps straight to row 2.
         let jumped = search.update_query("audio", &doc, 1);
         assert_eq!(jumped, Some(2));
         assert_eq!(search.matches().len(), 3);
         assert_eq!(search.active_index(), Some(1));
 
-        // Next moves to second match in row 2, then wraps to row 0.
         assert_eq!(search.step(true), Some(2));
         assert_eq!(search.active_index(), Some(2));
         assert_eq!(search.step(true), Some(0));
         assert_eq!(search.active_index(), Some(0));
 
-        // Previous wraps back to the last match.
         assert_eq!(search.step(false), Some(2));
         assert_eq!(search.active_index(), Some(2));
 
-        // Row slice lookup returns exact slice and global index offset.
         assert_eq!(
             search.row_matches(2),
             (
@@ -453,12 +441,10 @@ mod tests {
         };
 
         search.update_query("w", &doc, 0);
-        // Move active match to "wonderful" (index 2).
         search.step(true);
         search.step(true);
         assert_eq!(search.active_index(), Some(2));
 
-        // Refining to "won" should stay anchored on "wonderful" (now index 0).
         search.update_query("won", &doc, 0);
         assert_eq!(search.active_index(), Some(0));
         assert_eq!(

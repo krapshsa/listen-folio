@@ -202,7 +202,6 @@ fn save_auto_check_to(directory: &Path, enabled: bool) -> io::Result<()> {
     app_dirs::write_atomic(&directory.join(AUTO_CHECK_CONFIG), value.as_bytes())
 }
 
-/// Checks GitHub Releases for a newer stable release than `CURRENT_VERSION`.
 pub(crate) fn check_for_updates() -> std::result::Result<CheckOutcome, UpdateError> {
     if !supports_updates() || !cfg!(all(windows, target_arch = "x86_64")) {
         return Ok(CheckOutcome::UpToDate);
@@ -223,8 +222,6 @@ pub(crate) fn check_for_updates() -> std::result::Result<CheckOutcome, UpdateErr
     })
 }
 
-/// Downloads and verifies the release ZIP, then extracts all package files into
-/// a staging folder inside `data/updates/`.
 pub(crate) fn download_and_stage(
     release: &ReleaseInfo,
     mut on_progress: impl FnMut(UpdateProgress),
@@ -317,8 +314,6 @@ fn prepare_staging_dir() -> std::result::Result<tempfile::TempDir, UpdateError> 
     Ok(dir)
 }
 
-/// Spawns the staged `listenfolio.exe` in `--apply-update` mode so it waits for
-/// this process to exit, swaps the binaries, and relaunches the updated app.
 pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), UpdateError> {
     let target_dir = app_dirs::executable_dir()
         .context("Failed to resolve application directory")
@@ -363,7 +358,6 @@ pub(crate) fn launch_updater(staged: &StagedUpdate) -> std::result::Result<(), U
     Ok(())
 }
 
-/// Sweeps leftover `data/updates/` staging and backup folders on normal startup.
 pub(crate) fn cleanup_stale_updates() {
     let Ok(updates_dir) = app_dirs::updates_dir() else {
         return;
@@ -424,8 +418,6 @@ fn dir_owned_by_live_process(dir: &Path, is_pid_alive: &impl Fn(u32) -> bool) ->
     pid != 0 && is_pid_alive(pid)
 }
 
-/// Runs before GPUI initializes. Returns `Some(exit_code)` if invoked in
-/// `--apply-update` helper mode, or `None` for normal application launch.
 pub(crate) fn maybe_run_updater_mode() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     if !args.iter().any(|arg| arg == APPLY_UPDATE_FLAG) {
@@ -1344,7 +1336,6 @@ mod tests {
         for name in PACKAGE_FILES {
             fs::write(target.join(name), b"MZ-original").unwrap();
         }
-        // Only stage the first file so copying the second fails.
         fs::write(staged.join(PACKAGE_FILES[0]), b"MZ-new-partial").unwrap();
 
         assert!(apply_staged_files(&staged, &target, &backup).is_err());

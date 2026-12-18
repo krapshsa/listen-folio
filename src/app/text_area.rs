@@ -434,7 +434,6 @@ impl Render for TextArea {
                                 height: h,
                                 line,
                             });
-                            // Advance past the `\n` separator between logical lines.
                             byte_offset = byte_offset.saturating_add(byte_len).saturating_add(1);
                             y += h;
                         }

@@ -412,8 +412,6 @@ impl HintCollector {
         if words.is_empty() || words.len() > MAX_TERM_WORDS {
             return;
         }
-        // Only keep tags that explicitly carry proper-noun capitalization or acronyms,
-        // skipping generic lowercase SEO tags like "news", "trending", "hollywood".
         let has_entity_casing = words.iter().all(|word| {
             starts_with_uppercase(word)
                 || is_acronym(word)
@@ -484,8 +482,6 @@ impl HintCollector {
             return;
         }
         let lone_clause_start = started_at_clause_start && run.len() == 1;
-        // Split capitalized runs around role/title tokens ("Nvidia CEO Jensen Huang") and
-        // Title-Case <-> ALL-CAPS transitions ("Jensen Huang NVIDIA GTC") so each entity stays clean.
         let mut sub_run: Vec<&ClauseToken<'_>> = Vec::new();
         for token in run.iter() {
             if is_role_word(token.core) {
@@ -509,7 +505,6 @@ impl HintCollector {
         if tokens.is_empty() {
             return;
         }
-        // Trim leading/trailing stop words that only got capitalized in Title Case headlines.
         let mut start = 0;
         let mut end = tokens.len();
         while start < end && is_stop_word(tokens[start].core) {
@@ -1615,7 +1610,6 @@ fn normalize_ocr_all_caps(segment: &str) -> String {
 }
 
 fn title_case_ocr_word(word: &str) -> String {
-    // Preserve short acronyms (<= 3 letters like SNL, CEO, GPU, NBC) and alphanumeric codes (8H, MI6).
     let has_digit = word.chars().any(|ch| ch.is_ascii_digit());
     let alpha_len = word.chars().filter(|ch| ch.is_alphabetic()).count();
     if has_digit || alpha_len <= 3 {

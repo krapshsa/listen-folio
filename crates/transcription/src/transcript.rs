@@ -145,7 +145,6 @@ pub fn split_word_pieces(text: &str) -> Vec<WordPiece> {
         }
     }
 
-    // Keep hyphenated ASCII compounds (e.g. "mixed-language", "co-op", "3-gram") together.
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
