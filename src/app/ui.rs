@@ -296,9 +296,7 @@ impl Workspace {
                     .flex_1()
                     .h_full()
                     .when(cfg!(windows), |area| {
-                        // Workspace focus would prevent GPUI's default non-client mouse handling.
-                        area.block_mouse_except_scroll()
-                            .window_control_area(WindowControlArea::Drag)
+                        area.window_control_area(WindowControlArea::Drag)
                     }),
             )
             .child(
@@ -844,7 +842,6 @@ fn caption_controls(palette: Palette, maximized: bool) -> Div {
             .flex()
             .items_center()
             .justify_center()
-            .block_mouse_except_scroll()
             .window_control_area(area)
             .hover(move |style| {
                 if matches!(area, WindowControlArea::Close) {
