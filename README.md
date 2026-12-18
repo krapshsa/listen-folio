@@ -4,23 +4,29 @@ English | [繁體中文](docs/README.zh-TW.md) | [简体中文](docs/README.zh-C
 
 A Windows desktop study tool built with Rust and GPUI. Turn audio or video into playable, editable transcripts with offline dictionary lookup and Anki export.
 
-### Click-to-Seek Playback
+### Import Preview & Transcription Setup
 
-Click any word in the transcript to jump playback immediately and follow along with word-level highlighting.
+Paste a YouTube, X, or direct MP3 link (or drop a local file) to preview metadata, align original-language subtitles or transcribe audio directly with local Windows OCR, extracted proper-noun keywords, and optional context notes.
 
-![Click any word to jump playback and follow synced word highlighting](docs/assets/click-to-seek.webp)
+![Preview a video URL, enable local OCR and extracted keywords, and start transcription](docs/assets/import-preview.webp)
 
-### Radial Dictionary & Vocabulary Cards
+### Click-to-Seek Playback & Reading Modes
 
-Right-click (or drag right on) a word to open the radial menu, look it up in the offline dictionary, and build numbered vocabulary cards ready for Anki export.
+Click any word in the transcript to jump playback immediately with synced word-level highlighting, and switch seamlessly between `Default`, `Theater` (with live subtitle overlay), `Fullscreen`, and transcript-only `Text` reading modes.
 
-![Open the radial word menu to look up offline definitions and build vocabulary cards](docs/assets/radial-dictionary.webp)
+![Click any word to jump playback and switch between Default, Text, and Theater video modes](docs/assets/click-to-seek.webp)
+
+### Radial Dictionary, Phrase Suggestions & Vocabulary Cards
+
+Right-click (or drag right on) a word to open the radial menu, look up offline definitions, upgrade single words into contextual or separable phrases in place, and build numbered vocabulary cards ready for Anki export.
+
+![Open the radial word menu to look up offline definitions, upgrade to multi-word phrases, and build vocabulary cards](docs/assets/radial-dictionary.webp)
 
 ## Features
 
-- **Import**: Local MP3 / MP4 / M4A files, direct MP3 URLs, and YouTube / X videos (with original-language subtitle alignment)
-- **Offline Transcription**: Cohere Transcribe 2.0 (`Nano` / `2B`) across 14 languages with native 10 ms word timestamps, Vulkan GPU acceleration for discrete GPUs, and automatic CPU fallback
-- **Reading & Review**: Synced audio/video playback, click-to-seek words, and a radial word menu (dictionary lookup, vocabulary cards, inline edit, copy)
+- **Import & Preview**: Local MP3 / MP4 / M4A files, direct MP3 URLs, and YouTube / X videos with rich preview cards, original-language subtitle alignment, editable metadata hints, extracted keywords, optional context notes, and one-click re-transcription
+- **Offline Transcription**: Cohere Transcribe 2.0 (`Nano` / `2B`) across 14 languages with native 10 ms word timestamps, optional local Windows OCR for on-screen proper nouns, Vulkan GPU acceleration for discrete GPUs, and automatic CPU fallback
+- **Reading & Review**: Synced audio/video playback (`Text`, `Default`, `Theater`, and `Fullscreen` modes), click-to-seek words, `Ctrl+F` transcript search, light/dark themes, and a radial word menu (dictionary lookup, in-place phrase suggestions, inline edit, copy)
 - **Offline Dictionaries**: On-demand Open English WordNet, ECDICT (Traditional & Simplified Chinese), and EJDict-hand
 - **Export**: TXT, SRT subtitles, and single or batch Anki `.apkg` decks
 - **UI Languages**: English, 繁體中文, 简体中文, 日本語
